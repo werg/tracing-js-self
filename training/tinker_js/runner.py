@@ -1722,6 +1722,23 @@ def prune_remote_checkpoints(adapter: Any, state: dict, output_dir: Path) -> Non
                 val = container.get(key)
                 if isinstance(val, str) and val.startswith("tinker://"):
                     keep.add(val)
+    val_candidates = [
+        c for c in (state.get("validation_candidates") or [])
+        if isinstance(c, dict) and c.get("split") == "validation"
+        and c.get("summary", {}).get("complete_execution_accuracy") is not None
+    ]
+    if val_candidates:
+        best_acc_candidate = max(
+            val_candidates,
+            key=lambda c: (
+                c["summary"]["complete_execution_accuracy"],
+                -(c["summary"].get("tokens_per_verified_success") or float("inf")),
+            ),
+        )
+        for key in ("training_path", "sampler_path"):
+            val = best_acc_candidate.get(key)
+            if isinstance(val, str) and val.startswith("tinker://"):
+                keep.add(val)
     pruned = set(state.get("pruned_checkpoints", []))
     entries = []
     for fname in ("checkpoints.jsonl", "recovery-checkpoints.jsonl"):

@@ -87,7 +87,7 @@
   "compression_ramp_steps": 5,
   "compression_min_accuracy": 0.78,
   "validation_every": 15,
-  "accuracy_tolerance": 0.01,
+  "accuracy_tolerance": 0.0,
   "min_token_saving": 0.05,
   "bootstrap_samples": 1000,
   "confidence_level": 0.95,
