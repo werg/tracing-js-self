@@ -11,6 +11,7 @@ import statistics
 EVAL_BUCKETS = (
     "frontend",
     "multifile",
+    "sql",
     "python",
     "hairy-real",
     "hard-effectful",
@@ -52,6 +53,8 @@ def task_eval_bucket(row_or_record: dict) -> str:
         or meta.get("language")
         or task_meta.get("language")
     )
+    if language == "sql" or task_id.startswith("sql-") or "sql" in features:
+        return "sql"
     if language == "py" or task_id.startswith("py-") or "python" in features:
         return "python"
     if "hairy-real" in features:
