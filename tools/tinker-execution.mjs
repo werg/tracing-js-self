@@ -13,7 +13,7 @@ const keyOf = value => createHash('sha256').update(JSON.stringify(value)).digest
 function cachePrepared(inputKey, prepared) {
   // Retain only the lightweight outcome/effects needed for grading sessions,
   // never the multi-MB runtime journal bundle or private trace turns.
-  const {bundle: _bundle, traceTurns: _traceTurns, ...lightweight} = prepared;
+  const {bundle: _bundle, traceTurns: _traceTurns, turnTraces: _turnTraces, wasmBytes: _wasmBytes, ...lightweight} = prepared;
   preparedSessions.set(inputKey, lightweight);
   preparedSessions.set(keyOf(prepared.task), lightweight);
   while (preparedSessions.size > MAX_PREPARED_CACHE * 2) {
@@ -45,6 +45,12 @@ async function dispatch(request) {
         if (traceFormat !== 'full') throw new TypeError('Trace ablations apply to executor teachers; supplied agent decisions have their own supervision');
         const {exportAgentTinkerExample} = await import('../src/training/tinker-import.js');
         return await exportAgentTinkerExample(request.task.agentTrajectory, request.task);
+      }
+      if (request.task?.language === 'wasm') {
+        const key = keyOf(request.task);
+        const prepared = await prepareTinkerTask(request.task, {traceFormat});
+        cachePrepared(key, prepared);
+        return await exportTinkerExample(request.task, {traceFormat, reasoningChannel});
       }
       const key = keyOf(request.task);
       const prepared = await prepareTinkerTask(request.task, {traceFormat});
