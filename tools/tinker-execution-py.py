@@ -105,6 +105,8 @@ def dispatch(request: dict[str, Any]) -> Any:
     if op == "export":
         trace_format = request.get("traceFormat") or "compact"
         reasoning_channel = request.get("reasoningChannel") or "thinking"
+        batch_parallel_reads = bool(request.get("batchParallelReads", False))
+        max_batch_size = int(request.get("maxBatchSize", 6))
         task = request.get("task")
         if _is_sql_task(task):
             inner = task.get("task") if isinstance(task.get("task"), dict) else task
@@ -121,12 +123,16 @@ def dispatch(request: dict[str, Any]) -> Any:
             prepared,
             trace_format=trace_format,
             reasoning_channel=reasoning_channel,
+            batch_parallel_reads=batch_parallel_reads,
+            max_batch_size=max_batch_size,
         )
         trace_audit = audit_python_conversation(
             prepared,
             messages,
             trace_format=trace_format,
             reasoning_channel=reasoning_channel,
+            batch_parallel_reads=batch_parallel_reads,
+            max_batch_size=max_batch_size,
         )
         meta: dict[str, Any] = dict(task.get("metadata") or {})
         if task.get("features") is not None:
@@ -147,6 +153,9 @@ def dispatch(request: dict[str, Any]) -> Any:
             "exceptionProfile": "declared-error/name-message/1",
             "optimizerSteps": 0,
         })
+        if batch_parallel_reads:
+            meta["batchParallelReads"] = True
+            meta["maxBatchSize"] = max_batch_size
         return {
             "schema": TINKER_PY_EXECUTION_SCHEMA,
             "id": prepared["id"],
