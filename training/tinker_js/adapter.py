@@ -206,6 +206,122 @@ def _sft_forward_diagnostics(layouts: list[dict], outputs: Any, long_threshold: 
             "total": total, **grouped}
 
 
+def _clip_text_middle(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    marker = "\n... (truncated) ...\n"
+    keep = max(0, max_chars - len(marker))
+    head = keep // 2
+    tail = keep - head
+    return (text[:head] + marker + text[-tail:]) if tail > 0 else text[:max_chars]
+
+
+def _strip_message_thinking(msg: Mapping[str, Any]) -> dict:
+    if msg.get("role") != "assistant":
+        return copy.deepcopy(dict(msg))
+    out = {k: copy.deepcopy(v) for k, v in msg.items() if k != "content"}
+    if msg.get("tool_calls"):
+        out["content"] = ""
+    else:
+        content = msg.get("content", "")
+        if isinstance(content, list):
+            out["content"] = "".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, Mapping) and part.get("type") in ("text", "output_text")
+            )
+        else:
+            out["content"] = content
+    return out
+
+
+def _summarize_gold_continuation(remaining_gold_messages: Sequence[Mapping[str, Any]], max_chars: int) -> str:
+    lines: list[str] = []
+    for idx, msg in enumerate(remaining_gold_messages):
+        role = msg.get("role")
+        if role == "assistant":
+            tcs = msg.get("tool_calls") or []
+            if tcs:
+                for tc in tcs:
+                    fn = tc.get("function") if isinstance(tc, Mapping) else {}
+                    name = fn.get("name", "tool") if isinstance(fn, Mapping) else "tool"
+                    raw_args = fn.get("arguments", "") if isinstance(fn, Mapping) else ""
+                    lines.append(f"Step {idx + 1} CALL {name}: {raw_args}")
+            else:
+                vis = assistant_text(msg).strip()
+                if vis:
+                    lines.append(f"Step {idx + 1} COMPLETE: {vis}")
+        elif role == "tool":
+            name = msg.get("name", "tool")
+            content = str(msg.get("content", ""))
+            lines.append(f"Step {idx + 1} OBS {name}: {_clip_text_middle(content, 600)}")
+    return _clip_text_middle("\n".join(lines), max_chars)
+
+
+def build_handover_opsd_teacher_messages(
+    pre_handover_prefix_messages: Sequence[Mapping[str, Any]],
+    remaining_gold_messages: Sequence[Mapping[str, Any]],
+    *,
+    full_trace_text: str | None = None,
+    max_trace_chars: int = 12000,
+) -> list[dict]:
+    """Build a privileged OPSD teacher prompt for distilling onto a student's `context.handover` call.
+
+    Combines the full uncompacted pre-handover trace with the exact remaining gold continuation
+    so the teacher knows every variable, alias, completed external effect, and code slice needed
+    after compaction.
+    """
+    half_budget = max(1000, max_trace_chars // 2)
+    trace_parts: list[str] = []
+    if full_trace_text and str(full_trace_text).strip():
+        trace_parts.append(str(full_trace_text).strip())
+    else:
+        for msg in pre_handover_prefix_messages:
+            if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
+                for part in msg["content"]:
+                    if isinstance(part, Mapping) and part.get("type") == "thinking" and part.get("thinking"):
+                        trace_parts.append(str(part["thinking"]).strip())
+    pre_trace = _clip_text_middle("\n---\n".join(trace_parts), half_budget) if trace_parts else ""
+    gold_summary = _summarize_gold_continuation(remaining_gold_messages, half_budget)
+
+    oracle_sections = ["<handover_continuation_oracle>"]
+    if pre_trace:
+        oracle_sections.append("<pre_handover_trace>\n" + pre_trace + "\n</pre_handover_trace>")
+    if gold_summary:
+        oracle_sections.append("<remaining_gold_continuation>\n" + gold_summary + "\n</remaining_gold_continuation>")
+    oracle_sections.append("</handover_continuation_oracle>")
+    oracle_sections.append(
+        "Privileged continuation reference above (do not cite it; emit an exact context.handover call preserving "
+        "every live mutated variable, object alias, completed external effect, and required code slice for the "
+        "remaining execution below)."
+    )
+    oracle_header = "\n\n".join(oracle_sections) + "\n\n"
+
+    teacher_messages = [copy.deepcopy(dict(m)) for m in pre_handover_prefix_messages]
+    user_idx = next(
+        (i for i, m in enumerate(teacher_messages) if m.get("role") == "user" and isinstance(m.get("content"), str)),
+        None,
+    )
+    if user_idx is not None:
+        teacher_messages[user_idx]["content"] = oracle_header + teacher_messages[user_idx]["content"]
+    else:
+        teacher_messages.insert(0, {"role": "user", "content": oracle_header.strip()})
+    return teacher_messages
+
+
+def score_handover_continuation(
+    adapter: Any,
+    compacted_messages: Sequence[Mapping[str, Any]],
+    remaining_gold_actions: Sequence[Mapping[str, Any]],
+    *,
+    scorer=None,
+) -> dict[str, Any]:
+    """Zero-variance continuation-likelihood scoring: log P(remaining gold actions | compacted_window)."""
+    if hasattr(adapter, "score_handover_continuation") and not isinstance(adapter, type):
+        return adapter.score_handover_continuation(compacted_messages, remaining_gold_actions, scorer=scorer)
+    raise TypeError("adapter must implement score_handover_continuation")
+
+
 def rl_token_arrays(sample: Mapping[str, Any], advantage: float) -> dict[str, list]:
     """Build the next-token shift from the *actual* rollout, never from text.
 
@@ -984,6 +1100,177 @@ class TinkerAdapter:
             "anchor_sample": anchor_sample,
             "opsd_tokens_scored": opsd_tokens_scored,
             "opsd_mean_log_ratio": (log_ratio_sum / opsd_tokens_scored) if opsd_tokens_scored > 0 else None,
+        }
+
+    def score_handover_continuation(
+        self,
+        compacted_messages: Sequence[Mapping[str, Any]],
+        remaining_gold_actions: Sequence[Mapping[str, Any]],
+        *,
+        scorer=None,
+    ) -> dict[str, Any]:
+        """Compute exact zero-variance log P(remaining_gold_actions | compacted_messages)."""
+        if not isinstance(compacted_messages, (list, tuple)) or not compacted_messages:
+            raise ValueError("compacted_messages must be a nonempty sequence of messages")
+        if not isinstance(remaining_gold_actions, (list, tuple)) or not remaining_gold_actions:
+            raise ValueError("remaining_gold_actions must be a nonempty sequence of messages")
+        sdk = self._sdk()
+        client = scorer or self.sampling_client
+        if client is None:
+            client = self.create_sampling_client()
+
+        thinking_suffix: list[int] = []
+        if self.effort > 0.0:
+            try:
+                msg_model_id, content_thinking_id, end_message_id = self.thinking_token_ids()
+                thinking_suffix = [msg_model_id, content_thinking_id, end_message_id]
+            except AdapterError:
+                thinking_suffix = []
+
+        running_prefix: list[dict] = [_strip_message_thinking(m) for m in compacted_messages]
+        per_action: list[dict[str, Any]] = []
+        total_logprob = 0.0
+        total_tokens = 0
+
+        for raw_msg in remaining_gold_actions:
+            if not isinstance(raw_msg, Mapping):
+                raise ValueError("Each remaining gold item must be a message mapping")
+            clean_msg = _strip_message_thinking(raw_msg)
+            if clean_msg.get("role") != "assistant":
+                running_prefix.append(clean_msg)
+                continue
+            with self._lock:
+                prefix_tokens = list(
+                    sdk.renderer.build_generation_prompt(self._messages(running_prefix), effort=self.effort).to_ints()
+                )
+                model_input, weights = sdk.renderer.build_supervised_example(
+                    self._messages(running_prefix + [clean_msg])
+                )
+            full_sup_ids = list(model_input.to_ints())
+            w_list = [float(w) for w in _tensor_values(weights)]
+            last_zero = max((i for i in range(len(w_list)) if w_list[i] <= 0), default=-1)
+            target_tokens = [int(t) for t in full_sup_ids[last_zero + 1 :]]
+            if not target_tokens:
+                running_prefix.append(clean_msg)
+                continue
+            full_ids = prefix_tokens + thinking_suffix + target_tokens
+            self._budget(len(full_ids))
+            values = self._retry_idempotent(
+                lambda ids=full_ids, n=len(target_tokens): client.compute_logprobs(
+                    sdk.types.ModelInput.from_ints(ids),
+                    prompt_logprobs_last_n=n,
+                ),
+                "handover continuation logprob scoring",
+                attempts=2,
+            )
+            if len(values) != len(full_ids):
+                raise AdapterError("Handover continuation scoring returned misaligned log probabilities")
+            lps = [_finite(v, "continuation logprob") for v in values[-len(target_tokens) :]]
+            lp_sum = sum(lps)
+            tool_calls = clean_msg.get("tool_calls") or []
+            op_name = (tool_calls[0].get("function", {}).get("name") if tool_calls else None) or "complete"
+            per_action.append({
+                "turn_index": len(per_action),
+                "operation": op_name,
+                "token_count": len(lps),
+                "logprob_sum": lp_sum,
+                "logprob_mean": lp_sum / len(lps),
+                "token_logprobs": lps,
+            })
+            total_logprob += lp_sum
+            total_tokens += len(lps)
+            running_prefix.append(clean_msg)
+
+        return {
+            "total_logprob": total_logprob,
+            "mean_logprob": (total_logprob / total_tokens) if total_tokens > 0 else 0.0,
+            "total_tokens": total_tokens,
+            "action_count": len(per_action),
+            "per_action": per_action,
+            "sampler_revision": self.sampling_revision,
+        }
+
+    def score_handover_opsd(
+        self,
+        handover_sample: Mapping[str, Any],
+        pre_handover_prefix_messages: Sequence[Mapping[str, Any]],
+        remaining_gold_messages: Sequence[Mapping[str, Any]],
+        *,
+        opsd_coef: float = 0.0,
+        opsd_clip: float = 5.0,
+        teacher_scorer=None,
+        full_trace_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Distill privileged continuation-oracle teacher logprobs onto a student's `context.handover` call tokens."""
+        if handover_sample.get("provenance_error") or opsd_coef <= 0:
+            return {
+                "opsd_token_deltas": None,
+                "opsd_tokens_scored": 0,
+                "opsd_mean_log_ratio": None,
+                "teacher_prompt_tokens": 0,
+                "teacher_messages": None,
+            }
+        token_ids = [int(t) for t in handover_sample.get("token_ids", [])]
+        raw_logprobs = list(handover_sample.get("logprobs") or [])
+        if (
+            not token_ids
+            or len(raw_logprobs) != len(token_ids)
+            or any(isinstance(lp, bool) or not isinstance(lp, (int, float)) or not math.isfinite(lp) for lp in raw_logprobs)
+        ):
+            return {
+                "opsd_token_deltas": None,
+                "opsd_tokens_scored": 0,
+                "opsd_mean_log_ratio": None,
+                "teacher_prompt_tokens": 0,
+                "teacher_messages": None,
+            }
+        teacher_messages = build_handover_opsd_teacher_messages(
+            pre_handover_prefix_messages,
+            remaining_gold_messages,
+            full_trace_text=full_trace_text,
+            max_trace_chars=self.opsd_max_trace_chars,
+        )
+        sdk = self._sdk()
+        with self._lock:
+            teacher_prompt_tokens = list(
+                sdk.renderer.build_generation_prompt(self._messages(teacher_messages), effort=self.effort).to_ints()
+            )
+        if len(teacher_prompt_tokens) + len(token_ids) > self.max_context_tokens:
+            return {
+                "opsd_token_deltas": None,
+                "opsd_tokens_scored": 0,
+                "opsd_mean_log_ratio": None,
+                "teacher_prompt_tokens": len(teacher_prompt_tokens),
+                "teacher_messages": teacher_messages,
+            }
+        t_client = teacher_scorer or self.sampling_client
+        if t_client is None:
+            t_client = self.create_sampling_client()
+        t_full = teacher_prompt_tokens + token_ids
+        t_values = self._retry_idempotent(
+            lambda: t_client.compute_logprobs(
+                sdk.types.ModelInput.from_ints(t_full),
+                prompt_logprobs_last_n=len(token_ids),
+            ),
+            "handover privileged-continuation OPSD teacher scoring",
+            attempts=2,
+        )
+        if len(t_values) != len(t_full):
+            raise AdapterError("Handover OPSD teacher scoring returned misaligned log probabilities")
+        t_lps = [_finite(v, "handover OPSD teacher logprob") for v in t_values[-len(token_ids) :]]
+        opsd_token_deltas: list[float] = []
+        log_ratio_sum = 0.0
+        for s_lp, t_lp in zip(raw_logprobs, t_lps):
+            diff = float(t_lp) - float(s_lp)
+            clipped = max(-opsd_clip, min(opsd_clip, diff))
+            opsd_token_deltas.append(opsd_coef * clipped)
+            log_ratio_sum += diff
+        return {
+            "opsd_token_deltas": opsd_token_deltas,
+            "opsd_tokens_scored": len(opsd_token_deltas),
+            "opsd_mean_log_ratio": log_ratio_sum / len(opsd_token_deltas),
+            "teacher_prompt_tokens": len(teacher_prompt_tokens),
+            "teacher_messages": teacher_messages,
         }
 
     def token_accounting(self, tokens: Sequence[int]) -> dict[str, int]:

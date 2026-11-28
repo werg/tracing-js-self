@@ -40,6 +40,47 @@ from .codec import decode_readable, describe_graph, encode_readable, realize_gra
 TINKER_PY_EXECUTION_SCHEMA = "readable-py-execution/1"
 TINKER_TRACE_FORMATS = ("full", "compact", "actions-only")
 TINKER_REASONING_CHANNELS = ("thinking", "text")
+CONTEXT_HANDOVER_OPERATION = "context.handover"
+
+CONTEXT_HANDOVER_TOOL_SPEC: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": CONTEXT_HANDOVER_OPERATION,
+        "description": (
+            "Compact conversation history mid-episode into a fresh lean window while preserving all live runtime/world "
+            "state and completed external effects. "
+            'Pass {"state": "...", "load": [...], "drop_previous_code": true} '
+            '(or {"arguments": [{"state": "...", "load": [...], "drop_previous_code": true}]}). '
+            "state must describe active call stack, line/phase, live mutated variables & aliases, completed external "
+            "effects, and exact next step; load is an optional array of code.load directives "
+            '({path, mode: "file"|"range"|"outline"|"imports", startLine?, endLine?, symbol?}) to preload.'
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "description": (
+                        "Structured prose describing active call stack, line/phase, live mutated variables & aliases, "
+                        "completed external effects, and exact next step."
+                    ),
+                },
+                "load": {
+                    "type": "array",
+                    "description": (
+                        "Optional list of code.load directives ({path, mode?, startLine?, endLine?, symbol?}) "
+                        "to preload into the compacted window."
+                    ),
+                },
+                "drop_previous_code": {
+                    "type": "boolean",
+                    "description": "Whether to drop previously loaded code from the compacted window (default true).",
+                },
+            },
+            "required": ["state"],
+        },
+    },
+}
 
 PY_HOST_METHODS: dict[str, str] = {
     "fs_read_text": "fs.readText",
@@ -552,10 +593,16 @@ def _build_system_prompt(
     if multifile or CODE_LOAD_OPERATION in operations:
         extra.append(
             '- Multi-file repository mode: only the entry file is shown initially. Call code.load with '
-            '{"arguments":[{"path":"..."}]} (whole file for small files) or '
-            '{"arguments":[{"path":"...","symbol":"..."}]} (symbol snippet for large files) or '
-            '{"arguments":[{"path":"...","start_line":N,"end_line":M}]} whenever you need code from another file; '
+            '{"arguments":[{"path":"...","mode":"file"|"range"|"outline"|"imports"}]} or '
+            '{"arguments":[{"path":"...","symbol":"..."}]} or '
+            '{"arguments":[{"path":"...","startLine":N,"endLine":M}]} whenever you need code from another file; '
             "you may batch multiple requests."
+        )
+    if CONTEXT_HANDOVER_OPERATION in operations:
+        extra.append(
+            '- Context compaction: you may invoke context.handover with {"state":"...","load":[...],"drop_previous_code":true} '
+            "to compact conversation history into a fresh lean window while preserving all completed external effects "
+            "and mutable virtual world state."
         )
     return base_prompt + ("\n" + "\n".join(extra) if extra else "")
 
@@ -1029,7 +1076,23 @@ def _scan_public_source_tools_uncached(
     return sorted(names), uses_random
 
 
+def _is_handover_enabled(prepared: dict[str, Any]) -> bool:
+    task = prepared.get("task") or {}
+    pressure = prepared.get("handoverPressureTokens")
+    if pressure is None:
+        pressure = task.get("handoverPressureTokens")
+    declared = prepared.get("declaredTools") or task.get("declaredTools") or []
+    return bool(
+        prepared.get("enableHandover")
+        or task.get("enableHandover")
+        or (isinstance(pressure, int) and not isinstance(pressure, bool) and pressure > 0)
+        or (isinstance(declared, list) and CONTEXT_HANDOVER_OPERATION in declared)
+    )
+
+
 def _tool_declaration(operation: str, native_bindings: list[dict[str, Any]]) -> dict[str, Any]:
+    if operation == CONTEXT_HANDOVER_OPERATION:
+        return copy.deepcopy(CONTEXT_HANDOVER_TOOL_SPEC)
     if operation == CODE_SEARCH_OPERATION:
         return copy.deepcopy(CODE_SEARCH_TOOL_SPEC)
     if operation == CODE_LIST_OPERATION:
@@ -1045,7 +1108,10 @@ def _tool_declaration(operation: str, native_bindings: list[dict[str, Any]]) -> 
                     "properties": {
                         "arguments": {
                             "type": "array",
-                            "description": "One or more code.load request objects ({path, symbol?, start_line?, end_line?}).",
+                            "description": (
+                                "One or more code.load request objects "
+                                '({path, mode?: "file"|"range"|"outline"|"imports", symbol?, startLine?, endLine?, start_line?, end_line?}).'
+                            ),
                         }
                     },
                     "required": ["arguments"],
@@ -1106,6 +1172,8 @@ def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
     declared = prepared.get("declaredTools")
     if isinstance(declared, list):
         tools.update(t for t in declared if isinstance(t, str) and t)
+    if _is_handover_enabled(prepared):
+        tools.add(CONTEXT_HANDOVER_OPERATION)
     return tools
 
 
@@ -1266,6 +1334,16 @@ def normalize_python_task(input_task: dict[str, Any]) -> dict[str, Any]:
         )
         declared_tools = list(declared_tools_raw)
 
+    enable_handover = bool(input_task.get("enableHandover", False))
+    handover_pressure_tokens = input_task.get("handoverPressureTokens")
+    if handover_pressure_tokens is not None:
+        _demand(
+            isinstance(handover_pressure_tokens, int)
+            and not isinstance(handover_pressure_tokens, bool)
+            and handover_pressure_tokens > 0,
+            "handoverPressureTokens must be a positive integer",
+        )
+
     argv: list[str] | None = None
     stdin: str = ""
     expected_cli: dict[str, Any] | None = None
@@ -1322,10 +1400,11 @@ def normalize_python_task(input_task: dict[str, Any]) -> dict[str, Any]:
     if input_task.get("expectedOutcome") is not None:
         eo = input_task["expectedOutcome"]
         _demand(isinstance(eo, dict) and eo.get("kind") in ("return", "throw"), "Invalid expectedOutcome")
-        eo_args = decode_readable(eo["arguments"]) if "arguments" in eo else copy.deepcopy(args)
+        raw_eo_args = eo["arguments"] if "arguments" in eo else encode_readable(args)
+        decoded_eo = decode_readable({"arguments": raw_eo_args, "value": eo.get("value")})
+        eo_args = decoded_eo["arguments"]
         _demand(isinstance(eo_args, list) and len(eo_args) == len(args), "expectedOutcome.arguments arity mismatch")
-        eo_val = decode_readable(eo.get("value"))
-        expected_outcome = {"kind": eo["kind"], "graph": describe_graph([*eo_args, eo_val])}
+        expected_outcome = {"kind": eo["kind"], "graph": describe_graph([*eo_args, decoded_eo["value"]])}
 
     random_mode = input_task.get("randomMode", "seeded")
     _demand(random_mode in ("seeded", "tool"), "randomMode must be seeded or tool")
@@ -1432,6 +1511,10 @@ def normalize_python_task(input_task: dict[str, Any]) -> dict[str, Any]:
         canonical_task["expectedFinalWorld"] = _encode_world_spec(expected_final_world)
     if declared_tools is not None:
         canonical_task["declaredTools"] = declared_tools
+    if enable_handover:
+        canonical_task["enableHandover"] = True
+    if handover_pressure_tokens is not None:
+        canonical_task["handoverPressureTokens"] = handover_pressure_tokens
     if random_mode != "seeded":
         canonical_task["randomMode"] = random_mode
     if multifile:
@@ -1468,6 +1551,10 @@ def normalize_python_task(input_task: dict[str, Any]) -> dict[str, Any]:
         normalized_result["expectedFinalWorld"] = expected_final_world
     if declared_tools is not None:
         normalized_result["declaredTools"] = declared_tools
+    if enable_handover:
+        normalized_result["enableHandover"] = True
+    if handover_pressure_tokens is not None:
+        normalized_result["handoverPressureTokens"] = handover_pressure_tokens
     if expected_outcome is not None:
         normalized_result["expectedOutcome"] = expected_outcome
     if multifile:
@@ -1708,6 +1795,8 @@ def _validate_action_object(action: Any) -> dict[str, Any]:
     if action_type == "call":
         fields = ",".join(sorted(action.keys()))
         _demand(fields == "arguments,operation,type" and isinstance(action.get("operation"), str), "Invalid external call action")
+        if action["operation"] == CONTEXT_HANDOVER_OPERATION and isinstance(action.get("arguments"), dict):
+            return {**action, "arguments": [action["arguments"]]}
         return action
     if (action_type == "complete" or "type" not in action) and action.get("kind") == "cli":
         keys = ",".join(sorted(action.keys()))
@@ -1758,6 +1847,15 @@ def _parse_tool_call(tc: Any) -> dict[str, Any]:
     ):
         args = [raw_args["arguments"]]
     elif fn["name"] == CODE_LOAD_OPERATION and isinstance(raw_args, dict) and "path" in raw_args:
+        args = [raw_args]
+    elif (
+        fn["name"] == CONTEXT_HANDOVER_OPERATION
+        and isinstance(raw_args, dict)
+        and len(raw_args) == 1
+        and isinstance(raw_args.get("arguments"), dict)
+    ):
+        args = [raw_args["arguments"]]
+    elif fn["name"] == CONTEXT_HANDOVER_OPERATION and isinstance(raw_args, dict) and isinstance(raw_args.get("state"), str):
         args = [raw_args]
     elif isinstance(raw_args, dict) and len(raw_args) == 0:
         args = []
@@ -2038,13 +2136,81 @@ def _external_effects_only(effects: list[dict[str, Any]], *, exclude_world: bool
     return out
 
 
+def _build_compact_initial_user_message(
+    prepared: dict[str, Any],
+    base_user_message: dict[str, Any],
+    drop_previous_code: bool,
+) -> dict[str, Any]:
+    if not drop_previous_code or not is_multifile_task(prepared):
+        return copy.deepcopy(base_user_message)
+    execution_kind = prepared.get("executionKind") or (prepared.get("task") or {}).get("executionKind") or "function"
+    files = prepared["files"]
+    entry_file = prepared["entryFile"]
+    manifest = render_repo_manifest(files, entry_file, [])
+    parts = [
+        (
+            "Execute this multi-file Python CLI repository (compacted window; use code.load for additional slices):"
+            if execution_kind == "cli"
+            else "Execute this multi-file Python repository (compacted window; use code.load for additional slices):"
+        ),
+        manifest,
+    ]
+    if execution_kind == "cli":
+        parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
+        parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
+    else:
+        parts.append(
+            "Entry: "
+            + prepared["entry"]
+            + " in "
+            + entry_file
+            + " with arguments "
+            + _json_compact(encode_readable(prepared["args"]))
+        )
+    return {"role": "user", "content": "\n".join(parts)}
+
+
+def _format_handover_continuation_message(
+    handover_count: int,
+    state: str,
+    load_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    sections = [
+        f"[Context Handover #{handover_count}]",
+        "Continue execution from this exact handover checkpoint. All completed external effects and mutable virtual world state remain intact—do NOT repeat already-completed external calls.",
+        "",
+        "### Handover State",
+        state.strip(),
+    ]
+    if load_results:
+        sections.extend(["", "### Preloaded Code Slices"])
+        for item in load_results:
+            if "error" in item:
+                sections.append(f"- {item.get('path') or '(unknown)'}: ERROR: {item['error']}")
+                continue
+            mode = item.get("mode", "file")
+            s_ln = item.get("start_line") if "start_line" in item else item.get("startLine")
+            e_ln = item.get("end_line") if "end_line" in item else item.get("endLine")
+            if s_ln is not None and e_ln is not None:
+                range_tag = f", L{s_ln}-L{e_ln}"
+            elif item.get("symbol"):
+                range_tag = f", symbol={item['symbol']}"
+            else:
+                range_tag = ""
+            fence = "text" if mode in ("outline", "imports") else "python"
+            sections.append(f"File: {item.get('path', '')} ({mode}{range_tag})")
+            sections.append(f"```{fence}\n{item.get('content', '')}\n```")
+    return {"role": "user", "content": "\n".join(sections)}
+
+
 class PythonExecutionSession:
     """Stateful live grading session for Python execution tasks.
 
     Independent pure reads within the current causal epoch (before the next barrier)
     may execute in any order, while barriers and cross-epoch ordering remain strict.
-    Supports opt-in live stateful virtual world mode (`worldMode: "stateful"`)
-    and first-class CLI execution mode (`executionKind: "cli"`).
+    Supports opt-in live stateful virtual world mode (`worldMode: "stateful"`),
+    first-class CLI execution mode (`executionKind: "cli"`), and opt-in
+    mid-episode `context.handover` compaction (`enableHandover: True`).
     """
 
     def __init__(self, prepared: dict[str, Any]) -> None:
@@ -2052,6 +2218,7 @@ class PythonExecutionSession:
         self._execution_kind: str = prepared.get("executionKind") or (prepared.get("task") or {}).get("executionKind") or "function"
         self._world_mode: str = prepared.get("worldMode") or (prepared.get("task") or {}).get("worldMode") or "scripted"
         self._is_stateful = self._world_mode == "stateful"
+        self._handover_enabled = _is_handover_enabled(prepared)
         self._world: StatefulVirtualWorld | None = (
             StatefulVirtualWorld(prepared.get("initialWorld") or (prepared.get("task") or {}).get("initialWorld") or {})
             if self._is_stateful
@@ -2062,7 +2229,8 @@ class PythonExecutionSession:
             if self._is_stateful
             else None
         )
-        self.messages = initial_messages(prepared)
+        self._base_messages = initial_messages(prepared)
+        self.messages = copy.deepcopy(self._base_messages)
         self._done = False
         self._completed = False
         self._success = False
@@ -2074,6 +2242,7 @@ class PythonExecutionSession:
         self._total_tool_calls = 0
         self._code_load_calls = 0
         self._code_load_bytes = 0
+        self._handover_count = 0
         self._turns = 0
         raw_fixture_calls = prepared["fixture"]["calls"]
         self._fixture_calls: list[dict[str, Any]] = (
@@ -2163,6 +2332,8 @@ class PythonExecutionSession:
         if self._is_stateful and self._world is not None:
             result["worldCalls"] = self._world_calls
             result["finalWorld"] = self._world.snapshot()
+        if self._handover_enabled or self._handover_count > 0:
+            result["handoverCount"] = self._handover_count
         return result
 
     def _reject(self, why: str, category: str | None = None) -> dict[str, Any]:
@@ -2317,9 +2488,72 @@ class PythonExecutionSession:
         try:
             batch = action["calls"] if action["type"] == "calls" else [action]
             observations: list[dict[str, Any]] = []
+            compacted = False
+            compacted_messages: list[dict[str, Any]] | None = None
             for item in batch:
                 args = decode_readable(item["arguments"])
                 _demand(isinstance(args, list), "Call arguments must be a list")
+                if item["operation"] == CONTEXT_HANDOVER_OPERATION:
+                    _demand(self._handover_enabled, "context.handover is not enabled for this task")
+                    payload = args[0] if len(args) == 1 and isinstance(args[0], dict) else None
+                    _demand(
+                        isinstance(payload, dict)
+                        and isinstance(payload.get("state"), str)
+                        and len(payload["state"].strip()) > 0
+                        and len(payload["state"]) <= 65536,
+                        "context.handover requires a non-empty bounded state string",
+                    )
+                    assert isinstance(payload, dict)
+                    raw_load = payload.get("load")
+                    if raw_load is None:
+                        raw_load = []
+                    _demand(isinstance(raw_load, list), "context.handover load must be a list of code.load directives")
+                    drop_prev = payload.get("drop_previous_code")
+                    if drop_prev is None:
+                        drop_prev = payload.get("dropPreviousCode", True)
+                    _demand(isinstance(drop_prev, bool), "context.handover drop_previous_code must be a boolean")
+                    load_results: list[dict[str, Any]] = []
+                    if raw_load:
+                        if is_multifile_task(self._prepared):
+                            load_results = serve_code_load(self._prepared["files"], raw_load)
+                            self._code_load_calls += 1
+                            self._code_load_bytes += sum(
+                                int(it.get("bytes", 0)) for it in load_results if isinstance(it, dict) and isinstance(it.get("bytes"), int)
+                            )
+                        else:
+                            load_results = [
+                                {"path": str(r.get("path", "") if isinstance(r, dict) else ""), "error": "No multi-file codebase attached"}
+                                for r in raw_load
+                            ]
+                    self._handover_count += 1
+                    self._total_tool_calls += 1
+                    sys_msg = next(m for m in self._base_messages if m.get("role") == "system")
+                    td_msg = next((m for m in self._base_messages if m.get("role") == "tool_declare"), None)
+                    base_user = next(m for m in self._base_messages if m.get("role") == "user")
+                    compact_task = _build_compact_initial_user_message(self._prepared, base_user, drop_prev)
+                    cont_msg = _format_handover_continuation_message(self._handover_count, payload["state"], load_results)
+                    compacted = True
+                    compacted_messages = [
+                        copy.deepcopy(sys_msg),
+                        *([copy.deepcopy(td_msg)] if td_msg is not None else []),
+                        compact_task,
+                        cont_msg,
+                    ]
+                    tool_call_id = item.get("toolCallId") or f"handover_{self._handover_count}"
+                    observations.append(
+                        _observation(
+                            CONTEXT_HANDOVER_OPERATION,
+                            "fulfilled",
+                            {
+                                "compacted": True,
+                                "handoverCount": self._handover_count,
+                                "drop_previous_code": drop_prev,
+                                "loaded": load_results,
+                            },
+                            tool_call_id,
+                        )
+                    )
+                    continue
                 if item["operation"] == CODE_LOAD_OPERATION:
                     _demand(is_multifile_task(self._prepared), "code.load is only available on multi-file tasks")
                     result_items = serve_code_load(self._prepared["files"], args)
@@ -2379,6 +2613,14 @@ class PythonExecutionSession:
                 self._total_tool_calls += 1
                 tool_call_id = item.get("toolCallId") or f"call_{self._total_tool_calls}"
                 observations.append(_observation(item["operation"], status, value, tool_call_id))
+            if compacted:
+                return {
+                    "messages": observations,
+                    "done": False,
+                    "compacted": True,
+                    "handoverCount": self._handover_count,
+                    "compactedMessages": compacted_messages,
+                }
             return {"messages": observations, "done": False}
         except Exception:
             return self._reject("external-request-mismatch", "incorrect-external-request")

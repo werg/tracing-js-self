@@ -734,8 +734,493 @@ function buildSymbolSnippet(analysis, sym) {
   return chunks.join('\n// ...\n');
 }
 
+function compactHeaderFromLine(lineArray, startLine, maxChars = 110) {
+  const raw = (lineArray[startLine - 1] ?? '').trim().replace(/\s*\{\s*$/, '').replace(/\s+/g, ' ');
+  return raw.length > maxChars ? raw.slice(0, maxChars - 3) + '...' : raw;
+}
+
+function formatParamsAcorn(params, code) {
+  if (!Array.isArray(params) || params.length === 0) return '';
+  return params.map(p => code.slice(p.start, p.end).replace(/\s+/g, ' ').trim()).join(', ');
+}
+
+function extractClassMethodsAcorn(classBody, code, lineStarts) {
+  const methods = [];
+  if (!classBody?.body) return methods;
+  for (const member of classBody.body) {
+    const startLine = member.loc?.start?.line ?? offsetToLine(lineStarts, member.start);
+    const endLine = member.loc?.end?.line ?? offsetToLine(lineStarts, Math.max(member.start, member.end - 1));
+    if (member.type === 'MethodDefinition') {
+      const keyName = member.key?.type === 'Identifier' ? member.key.name
+        : (member.key?.type === 'PrivateIdentifier' ? '#' + member.key.name : code.slice(member.key.start, member.key.end));
+      const prefix = [
+        member.static ? 'static' : '',
+        member.value?.async ? 'async' : '',
+        member.kind === 'get' || member.kind === 'set' ? member.kind : '',
+      ].filter(Boolean).join(' ');
+      const params = formatParamsAcorn(member.value?.params, code);
+      const sig = `${prefix ? prefix + ' ' : ''}${keyName}(${params})`;
+      methods.push({name: keyName, kind: member.kind === 'constructor' ? 'constructor' : 'method', signature: sig, startLine, endLine});
+    } else if (member.type === 'PropertyDefinition' && member.value &&
+      (member.value.type === 'FunctionExpression' || member.value.type === 'ArrowFunctionExpression')) {
+      const keyName = member.key?.type === 'Identifier' ? member.key.name
+        : (member.key?.type === 'PrivateIdentifier' ? '#' + member.key.name : code.slice(member.key.start, member.key.end));
+      const params = formatParamsAcorn(member.value.params, code);
+      const sig = `${member.static ? 'static ' : ''}${member.value.async ? 'async ' : ''}${keyName}(${params})`;
+      methods.push({name: keyName, kind: 'method', signature: sig, startLine, endLine});
+    }
+  }
+  return methods;
+}
+
+function extractOutlineWithAcorn(ast, code, lineStarts, lineArray) {
+  const entries = [];
+  const importSpans = [];
+  const span = node => ({
+    startLine: node.loc?.start?.line ?? offsetToLine(lineStarts, node.start),
+    endLine: node.loc?.end?.line ?? offsetToLine(lineStarts, Math.max(node.start, node.end - 1)),
+  });
+
+  function pushDecl(decl, outerNode, exported) {
+    const node = outerNode ?? decl;
+    const {startLine, endLine} = span(node);
+    const expPrefix = exported ? 'export ' : '';
+    if (decl.type === 'FunctionDeclaration' && decl.id?.name) {
+      const params = formatParamsAcorn(decl.params, code);
+      const sig = `${expPrefix}${decl.async ? 'async ' : ''}function${decl.generator ? '*' : ''} ${decl.id.name}(${params})`;
+      entries.push({name: decl.id.name, kind: 'function', exported, signature: sig, startLine, endLine});
+      return;
+    }
+    if (decl.type === 'ClassDeclaration' && decl.id?.name) {
+      const sup = decl.superClass ? ' extends ' + code.slice(decl.superClass.start, decl.superClass.end).trim() : '';
+      const methods = extractClassMethodsAcorn(decl.body, code, lineStarts);
+      entries.push({name: decl.id.name, kind: 'class', exported, signature: `${expPrefix}class ${decl.id.name}${sup}`, startLine, endLine, methods});
+      return;
+    }
+    if (decl.type === 'VariableDeclaration') {
+      const allReq = !exported && decl.declarations.length > 0 && decl.declarations.every(d => isRequireExpression(d.init));
+      if (allReq) {
+        importSpans.push([startLine, endLine]);
+        return;
+      }
+      for (const d of decl.declarations) {
+        if (d.id?.type !== 'Identifier') continue;
+        const name = d.id.name;
+        const init = d.init;
+        if (init && (init.type === 'FunctionExpression' || init.type === 'ArrowFunctionExpression')) {
+          const params = formatParamsAcorn(init.params, code);
+          const sig = `${expPrefix}${decl.kind} ${name} = ${init.async ? 'async ' : ''}(${params}) => ...`;
+          entries.push({name, kind: 'function', exported, signature: sig, startLine, endLine});
+        } else if (init && init.type === 'ClassExpression') {
+          const methods = extractClassMethodsAcorn(init.body, code, lineStarts);
+          entries.push({name, kind: 'class', exported, signature: `${expPrefix}${decl.kind} ${name} = class`, startLine, endLine, methods});
+        } else {
+          const header = compactHeaderFromLine(lineArray, startLine, 96);
+          entries.push({name, kind: decl.kind === 'const' ? 'const' : 'var', exported, signature: header, startLine, endLine});
+        }
+      }
+    }
+  }
+
+  for (const stmt of ast.body) {
+    const {startLine, endLine} = span(stmt);
+    if (stmt.type === 'ImportDeclaration') {
+      importSpans.push([startLine, endLine]);
+    } else if (stmt.type === 'ExportNamedDeclaration') {
+      if (stmt.declaration) {
+        pushDecl(stmt.declaration, stmt, true);
+      } else {
+        const header = compactHeaderFromLine(lineArray, startLine, 100);
+        const names = (stmt.specifiers ?? []).map(s => s.exported?.name ?? s.exported?.value).filter(Boolean);
+        entries.push({name: names.join(', ') || 'export', kind: 'export', exported: true, signature: header, startLine, endLine});
+      }
+    } else if (stmt.type === 'ExportDefaultDeclaration') {
+      const decl = stmt.declaration;
+      const name = decl?.id?.name ?? 'default';
+      if (decl?.type === 'ClassDeclaration' || decl?.type === 'ClassExpression') {
+        const methods = extractClassMethodsAcorn(decl.body, code, lineStarts);
+        entries.push({name, kind: 'class', exported: true, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine, methods});
+      } else {
+        const kind = (decl?.type === 'FunctionDeclaration' || decl?.type === 'FunctionExpression' || decl?.type === 'ArrowFunctionExpression')
+          ? 'function' : 'export';
+        entries.push({name, kind, exported: true, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine});
+      }
+    } else if (stmt.type === 'ExportAllDeclaration') {
+      entries.push({name: '*', kind: 'export', exported: true, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine});
+    } else if (stmt.type === 'FunctionDeclaration' || stmt.type === 'ClassDeclaration' || stmt.type === 'VariableDeclaration') {
+      pushDecl(stmt, stmt, false);
+    } else if (stmt.type === 'ExpressionStatement' && stmt.expression?.type === 'AssignmentExpression' && stmt.expression.operator === '=') {
+      const {left, right} = stmt.expression;
+      if (left.type === 'MemberExpression' && !left.computed && left.property?.type === 'Identifier') {
+        const propName = left.property.name;
+        const isExportsProp = (left.object.type === 'Identifier' && left.object.name === 'exports') ||
+          (left.object.type === 'MemberExpression' && !left.object.computed &&
+            left.object.object?.type === 'Identifier' && left.object.object.name === 'module' &&
+            left.object.property?.type === 'Identifier' && left.object.property.name === 'exports');
+        const isModuleExports = left.object.type === 'Identifier' && left.object.name === 'module' && propName === 'exports';
+        if (isExportsProp) {
+          const kind = ['FunctionExpression', 'ArrowFunctionExpression'].includes(right.type)
+            ? 'function' : right.type === 'ClassExpression' ? 'class' : 'export';
+          const methods = right.type === 'ClassExpression' ? extractClassMethodsAcorn(right.body, code, lineStarts) : undefined;
+          entries.push({name: propName, kind, exported: true, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine, ...(methods ? {methods} : {})});
+        } else if (isModuleExports) {
+          entries.push({name: 'module.exports', kind: 'export', exported: true, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine});
+        }
+      }
+    }
+  }
+  return {importSpans, entries};
+}
+
+function extractOutlineWithTypeScript(code, filePath, lineStarts, lineArray) {
+  const scriptKind = filePath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(filePath, code, ts.ScriptTarget.Latest, true, scriptKind);
+  const entries = [];
+  const importSpans = [];
+  const hasModifier = (node, kind) => Boolean(node.modifiers?.some(m => m.kind === kind));
+  const span = node => {
+    const start = node.getStart(sf);
+    const end = node.getEnd();
+    return {
+      startLine: offsetToLine(lineStarts, start),
+      endLine: offsetToLine(lineStarts, Math.max(start, end - 1)),
+    };
+  };
+  const isTsRequire = expr => {
+    if (!expr) return false;
+    if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'require') return true;
+    if (ts.isPropertyAccessExpression(expr)) return isTsRequire(expr.expression);
+    return false;
+  };
+  const extractClassMethodsTs = clsNode => {
+    const methods = [];
+    for (const member of clsNode.members ?? []) {
+      const mSpan = span(member);
+      if (ts.isConstructorDeclaration(member)) {
+        methods.push({name: 'constructor', kind: 'constructor', signature: compactHeaderFromLine(lineArray, mSpan.startLine, 100), ...mSpan});
+      } else if (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) {
+        const mName = member.name ? member.name.getText(sf) : 'method';
+        methods.push({name: mName, kind: 'method', signature: compactHeaderFromLine(lineArray, mSpan.startLine, 100), ...mSpan});
+      } else if (ts.isPropertyDeclaration(member) && member.initializer &&
+        (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))) {
+        const mName = member.name ? member.name.getText(sf) : 'method';
+        methods.push({name: mName, kind: 'method', signature: compactHeaderFromLine(lineArray, mSpan.startLine, 100), ...mSpan});
+      }
+    }
+    return methods;
+  };
+
+  for (const stmt of sf.statements) {
+    const {startLine, endLine} = span(stmt);
+    if (ts.isImportDeclaration(stmt) || ts.isImportEqualsDeclaration(stmt)) {
+      importSpans.push([startLine, endLine]);
+      continue;
+    }
+    const exported = hasModifier(stmt, ts.SyntaxKind.ExportKeyword);
+    if (ts.isFunctionDeclaration(stmt)) {
+      const name = stmt.name?.text ?? 'default';
+      entries.push({name, kind: 'function', exported, signature: compactHeaderFromLine(lineArray, startLine, 110), startLine, endLine});
+    } else if (ts.isClassDeclaration(stmt)) {
+      const name = stmt.name?.text ?? 'default';
+      const methods = extractClassMethodsTs(stmt);
+      entries.push({name, kind: 'class', exported, signature: compactHeaderFromLine(lineArray, startLine, 110), startLine, endLine, methods});
+    } else if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+      const name = stmt.name?.text ?? 'type';
+      const kind = ts.isInterfaceDeclaration(stmt) ? 'interface' : (ts.isEnumDeclaration(stmt) ? 'enum' : 'type');
+      entries.push({name, kind, exported, signature: compactHeaderFromLine(lineArray, startLine, 110), startLine, endLine});
+    } else if (ts.isVariableStatement(stmt)) {
+      const decls = stmt.declarationList.declarations;
+      const isConst = Boolean(stmt.declarationList.flags & ts.NodeFlags.Const);
+      if (!exported && decls.length > 0 && decls.every(d => isTsRequire(d.initializer))) {
+        importSpans.push([startLine, endLine]);
+        continue;
+      }
+      for (const d of decls) {
+        if (!ts.isIdentifier(d.name)) continue;
+        const init = d.initializer;
+        const isFn = init && (ts.isFunctionExpression(init) || ts.isArrowFunction(init));
+        const isCls = init && ts.isClassExpression(init);
+        const kind = isFn ? 'function' : isCls ? 'class' : isConst ? 'const' : 'var';
+        const methods = isCls ? extractClassMethodsTs(init) : undefined;
+        entries.push({name: d.name.text, kind, exported, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine, ...(methods ? {methods} : {})});
+      }
+    } else if (ts.isExportDeclaration(stmt) || ts.isExportAssignment(stmt)) {
+      entries.push({name: 'export', kind: 'export', exported: true, signature: compactHeaderFromLine(lineArray, startLine, 100), startLine, endLine});
+    }
+  }
+  return {importSpans, entries};
+}
+
+/** Build a compact structural outline of a JS/TS/JSON file with exact 1-based line ranges. */
+export function buildCodeOutline(code, relPath) {
+  const bytes = Buffer.byteLength(code, 'utf8');
+  const lineArray = code.length === 0 ? [] : code.split(/\r?\n/);
+  const totalLines = lineArray.length;
+  if (relPath.toLowerCase().endsWith('.json')) {
+    const entries = [];
+    try {
+      const parsed = JSON.parse(code);
+      if (plain(parsed)) {
+        for (const key of Object.keys(parsed)) {
+          const idx = lineArray.findIndex(l => l.includes(JSON.stringify(key) + ':'));
+          const ln = idx >= 0 ? idx + 1 : 1;
+          entries.push({name: key, kind: 'json_key', exported: true, signature: key, startLine: ln, endLine: ln});
+        }
+      }
+    } catch { /* ignore malformed JSON */ }
+    const outLines = [`# Outline: ${relPath} (${totalLines} lines, ${bytes} bytes)`];
+    for (const e of entries.slice(0, 60)) outLines.push(`${e.name} [L${e.startLine}]`);
+    const content = outLines.join('\n');
+    return {entries, content, totalLines, fullBytes: bytes, bytes: Buffer.byteLength(content, 'utf8')};
+  }
+  const lineStarts = buildLineStarts(code);
+  let extracted = null;
+  if (!isTsFilePath(relPath)) {
+    const ast = parseWithAcorn(code);
+    if (ast) extracted = extractOutlineWithAcorn(ast, code, lineStarts, lineArray);
+  }
+  if (!extracted) {
+    try {
+      extracted = extractOutlineWithTypeScript(code, relPath, lineStarts, lineArray);
+    } catch {
+      extracted = {importSpans: [], entries: []};
+    }
+  }
+  const outLines = [`# Outline: ${relPath} (${totalLines} lines, ${bytes} bytes)`];
+  if (extracted.importSpans.length) {
+    const merged = mergeLineRanges(extracted.importSpans);
+    const spanText = merged.map(([s, e]) => (s === e ? `L${s}` : `L${s}-L${e}`)).join(', ');
+    outLines.push(`imports [${spanText}]`);
+  }
+  for (const entry of extracted.entries) {
+    const rng = entry.startLine === entry.endLine ? `L${entry.startLine}` : `L${entry.startLine}-L${entry.endLine}`;
+    outLines.push(`${entry.signature} [${rng}]`);
+    if (Array.isArray(entry.methods)) {
+      for (const m of entry.methods) {
+        const mRng = m.startLine === m.endLine ? `L${m.startLine}` : `L${m.startLine}-L${m.endLine}`;
+        outLines.push(`  ${m.signature} [${mRng}]`);
+      }
+    }
+  }
+  const content = outLines.join('\n');
+  return {
+    entries: extracted.entries,
+    content,
+    totalLines,
+    fullBytes: bytes,
+    bytes: Buffer.byteLength(content, 'utf8'),
+  };
+}
+
+/** Extract imports & exports with resolved repo-relative paths for dependency graph inspection. */
+export function buildCodeImports(files, code, relPath) {
+  const lineArray = code.length === 0 ? [] : code.split(/\r?\n/);
+  const totalLines = lineArray.length;
+  const lineStarts = buildLineStarts(code);
+  const imports = [];
+  const exportsList = [];
+
+  const pushImport = (specifier, kind, names, startLine, endLine) => {
+    const resolvedPath = resolveVirtualModulePath(files, relPath, specifier);
+    imports.push({specifier, resolvedPath, kind, names, startLine, endLine});
+  };
+
+  let parsedOk = false;
+  if (!isTsFilePath(relPath) && !relPath.toLowerCase().endsWith('.json')) {
+    const ast = parseWithAcorn(code);
+    if (ast) {
+      parsedOk = true;
+      const span = node => ({
+        startLine: node.loc?.start?.line ?? offsetToLine(lineStarts, node.start),
+        endLine: node.loc?.end?.line ?? offsetToLine(lineStarts, Math.max(node.start, node.end - 1)),
+      });
+      const collectRequireInInit = (init, boundNames, nodeSpan) => {
+        if (!init || typeof init !== 'object') return;
+        if (init.type === 'CallExpression' && init.callee?.type === 'Identifier' && init.callee.name === 'require' &&
+            init.arguments?.[0]?.type === 'Literal' && typeof init.arguments[0].value === 'string') {
+          pushImport(init.arguments[0].value, 'require', boundNames, nodeSpan.startLine, nodeSpan.endLine);
+          return;
+        }
+        if (init.type === 'MemberExpression') {
+          collectRequireInInit(init.object, boundNames, nodeSpan);
+        }
+      };
+      for (const stmt of ast.body) {
+        const stSpan = span(stmt);
+        if (stmt.type === 'ImportDeclaration' && typeof stmt.source?.value === 'string') {
+          const names = (stmt.specifiers ?? []).map(s => {
+            if (s.type === 'ImportDefaultSpecifier') return `default as ${s.local.name}`;
+            if (s.type === 'ImportNamespaceSpecifier') return `* as ${s.local.name}`;
+            return s.imported?.name === s.local?.name ? s.local.name : `${s.imported?.name} as ${s.local?.name}`;
+          });
+          pushImport(stmt.source.value, 'import', names, stSpan.startLine, stSpan.endLine);
+        } else if (stmt.type === 'VariableDeclaration') {
+          for (const d of stmt.declarations) {
+            if (isRequireExpression(d.init)) {
+              const bound = d.id?.type === 'Identifier' ? [d.id.name]
+                : d.id?.type === 'ObjectPattern' ? d.id.properties.map(p => p.key?.name).filter(Boolean) : [];
+              collectRequireInInit(d.init, bound, stSpan);
+            }
+          }
+        } else if (stmt.type === 'ExportNamedDeclaration') {
+          const fromSpec = typeof stmt.source?.value === 'string' ? stmt.source.value : null;
+          const resolvedFrom = fromSpec ? resolveVirtualModulePath(files, relPath, fromSpec) : null;
+          if (fromSpec) {
+            const names = (stmt.specifiers ?? []).map(s => s.exported?.name ?? s.local?.name).filter(Boolean);
+            pushImport(fromSpec, 're-export', names, stSpan.startLine, stSpan.endLine);
+          }
+          if (stmt.declaration) {
+            if (stmt.declaration.id?.name) {
+              exportsList.push({name: stmt.declaration.id.name, kind: stmt.declaration.type === 'ClassDeclaration' ? 'class' : 'function', ...stSpan});
+            } else if (stmt.declaration.type === 'VariableDeclaration') {
+              for (const d of stmt.declaration.declarations) {
+                if (d.id?.type === 'Identifier') exportsList.push({name: d.id.name, kind: stmt.declaration.kind, ...stSpan});
+              }
+            }
+          } else {
+            for (const spec of stmt.specifiers ?? []) {
+              const expName = spec.exported?.name ?? spec.exported?.value;
+              if (expName) {
+                exportsList.push({name: expName, kind: fromSpec ? 're-export' : 'export', ...stSpan, ...(fromSpec ? {from: fromSpec, resolvedPath: resolvedFrom} : {})});
+              }
+            }
+          }
+        } else if (stmt.type === 'ExportAllDeclaration' && typeof stmt.source?.value === 'string') {
+          const fromSpec = stmt.source.value;
+          const resolvedFrom = resolveVirtualModulePath(files, relPath, fromSpec);
+          pushImport(fromSpec, 're-export', ['*'], stSpan.startLine, stSpan.endLine);
+          exportsList.push({name: stmt.exported?.name ? `* as ${stmt.exported.name}` : '*', kind: 're-export', from: fromSpec, resolvedPath: resolvedFrom, ...stSpan});
+        } else if (stmt.type === 'ExportDefaultDeclaration') {
+          exportsList.push({name: 'default', kind: 'default', ...stSpan});
+        } else if (stmt.type === 'ExpressionStatement' && stmt.expression?.type === 'AssignmentExpression' && stmt.expression.operator === '=') {
+          const {left, right} = stmt.expression;
+          if (left.type === 'MemberExpression' && !left.computed && left.property?.type === 'Identifier') {
+            const propName = left.property.name;
+            const isExportsProp = (left.object.type === 'Identifier' && left.object.name === 'exports') ||
+              (left.object.type === 'MemberExpression' && !left.object.computed &&
+                left.object.object?.type === 'Identifier' && left.object.object.name === 'module' &&
+                left.object.property?.type === 'Identifier' && left.object.property.name === 'exports');
+            const isModuleExports = left.object.type === 'Identifier' && left.object.name === 'module' && propName === 'exports';
+            if (isExportsProp) {
+              exportsList.push({name: propName, kind: 'cjs', ...stSpan});
+            } else if (isModuleExports) {
+              if (right.type === 'ObjectExpression') {
+                for (const p of right.properties) {
+                  if (p.type === 'Property' && !p.computed && (p.key?.type === 'Identifier' || p.key?.type === 'Literal')) {
+                    const keyName = p.key.type === 'Identifier' ? p.key.name : String(p.key.value);
+                    exportsList.push({name: keyName, kind: 'cjs', ...stSpan});
+                  }
+                }
+              } else {
+                exportsList.push({name: 'default', kind: 'cjs', ...stSpan});
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!parsedOk && !relPath.toLowerCase().endsWith('.json')) {
+    try {
+      const scriptKind = relPath.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+      const sf = ts.createSourceFile(relPath, code, ts.ScriptTarget.Latest, true, scriptKind);
+      const hasModifier = (node, kind) => Boolean(node.modifiers?.some(m => m.kind === kind));
+      const span = node => {
+        const start = node.getStart(sf);
+        const end = node.getEnd();
+        return {
+          startLine: offsetToLine(lineStarts, start),
+          endLine: offsetToLine(lineStarts, Math.max(start, end - 1)),
+        };
+      };
+      for (const stmt of sf.statements) {
+        const stSpan = span(stmt);
+        if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+          const names = [];
+          const clause = stmt.importClause;
+          if (clause?.name) names.push(`default as ${clause.name.text}`);
+          if (clause?.namedBindings) {
+            if (ts.isNamespaceImport(clause.namedBindings)) {
+              names.push(`* as ${clause.namedBindings.name.text}`);
+            } else if (ts.isNamedImports(clause.namedBindings)) {
+              for (const el of clause.namedBindings.elements) {
+                names.push(el.propertyName ? `${el.propertyName.text} as ${el.name.text}` : el.name.text);
+              }
+            }
+          }
+          pushImport(stmt.moduleSpecifier.text, 'import', names, stSpan.startLine, stSpan.endLine);
+        } else if (ts.isExportDeclaration(stmt)) {
+          const fromSpec = stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : null;
+          const resolvedFrom = fromSpec ? resolveVirtualModulePath(files, relPath, fromSpec) : null;
+          if (stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+            const names = stmt.exportClause.elements.map(el => el.name.text);
+            if (fromSpec) pushImport(fromSpec, 're-export', names, stSpan.startLine, stSpan.endLine);
+            for (const n of names) {
+              exportsList.push({name: n, kind: fromSpec ? 're-export' : 'export', ...stSpan, ...(fromSpec ? {from: fromSpec, resolvedPath: resolvedFrom} : {})});
+            }
+          } else if (fromSpec) {
+            pushImport(fromSpec, 're-export', ['*'], stSpan.startLine, stSpan.endLine);
+            exportsList.push({name: '*', kind: 're-export', from: fromSpec, resolvedPath: resolvedFrom, ...stSpan});
+          }
+        } else if (ts.isExportAssignment(stmt)) {
+          exportsList.push({name: 'default', kind: 'default', ...stSpan});
+        } else if (hasModifier(stmt, ts.SyntaxKind.ExportKeyword)) {
+          if (ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt) || ts.isInterfaceDeclaration(stmt) ||
+              ts.isTypeAliasDeclaration(stmt) || ts.isEnumDeclaration(stmt)) {
+            exportsList.push({name: stmt.name?.text ?? 'default', kind: ts.isClassDeclaration(stmt) ? 'class' : ts.isFunctionDeclaration(stmt) ? 'function' : 'type', ...stSpan});
+          } else if (ts.isVariableStatement(stmt)) {
+            for (const d of stmt.declarationList.declarations) {
+              if (ts.isIdentifier(d.name)) exportsList.push({name: d.name.text, kind: 'const', ...stSpan});
+            }
+          }
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            const init = d.initializer;
+            if (init && ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === 'require' &&
+                init.arguments?.[0] && ts.isStringLiteral(init.arguments[0])) {
+              const bound = ts.isIdentifier(d.name) ? [d.name.text] : [];
+              pushImport(init.arguments[0].text, 'require', bound, stSpan.startLine, stSpan.endLine);
+            }
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  const lines = [`# Imports & Exports: ${relPath} (${totalLines} lines)`];
+  if (imports.length) {
+    lines.push('Imports:');
+    for (const imp of imports) {
+      const target = imp.resolvedPath ?? '(external)';
+      const namesStr = imp.names.length ? ` {${imp.names.join(', ')}}` : '';
+      lines.push(`- L${imp.startLine}: ${imp.kind}${namesStr} from "${imp.specifier}" -> ${target}`);
+    }
+  } else {
+    lines.push('Imports: (none)');
+  }
+  if (exportsList.length) {
+    lines.push('Exports:');
+    for (const exp of exportsList) {
+      const rng = exp.startLine === exp.endLine ? `L${exp.startLine}` : `L${exp.startLine}-L${exp.endLine}`;
+      const via = exp.from ? ` (from "${exp.from}" -> ${exp.resolvedPath ?? '(external)'})` : '';
+      lines.push(`- ${rng}: ${exp.kind} ${exp.name}${via}`);
+    }
+  } else {
+    lines.push('Exports: (none)');
+  }
+  const content = lines.join('\n');
+  return {
+    imports,
+    exports: exportsList,
+    totalLines,
+    bytes: Buffer.byteLength(content, 'utf8'),
+    content,
+  };
+}
+
 /** Serve one or a batch of flexible `code.load` requests without throwing on
- * missing files or missing symbols. */
+ * missing files or missing symbols. Supports modes: file, range, symbol, outline, imports. */
 export function serveCodeLoad(files, requests) {
   const list = Array.isArray(requests) ? requests : (plain(requests) ? [requests] : null);
   if (!list || list.length === 0) {
@@ -768,8 +1253,45 @@ export function serveCodeLoad(files, requests) {
     const content = files[normPath];
     const info = getAnalysis(normPath);
 
+    const rawMode = req.mode === undefined || req.mode === null ? null : String(req.mode).trim().toLowerCase();
+    if (rawMode !== null && !['file', 'range', 'symbol', 'outline', 'imports'].includes(rawMode)) {
+      return {
+        path: normPath,
+        error: `Invalid code.load mode '${req.mode}'; expected 'file', 'range', 'symbol', 'outline', or 'imports'`,
+        availableSymbols: info.symbolNames,
+      };
+    }
+
+    // 0a. Structural outline mode
+    if (rawMode === 'outline') {
+      const outlined = buildCodeOutline(content, normPath);
+      return {
+        path: normPath,
+        mode: 'outline',
+        totalLines: outlined.totalLines,
+        bytes: outlined.bytes,
+        fullBytes: outlined.fullBytes,
+        entries: outlined.entries,
+        content: outlined.content,
+      };
+    }
+
+    // 0b. Imports & exports dependency mode
+    if (rawMode === 'imports') {
+      const impInfo = buildCodeImports(files, content, normPath);
+      return {
+        path: normPath,
+        mode: 'imports',
+        totalLines: impInfo.totalLines,
+        bytes: impInfo.bytes,
+        imports: impInfo.imports,
+        exports: impInfo.exports,
+        content: impInfo.content,
+      };
+    }
+
     // 1. Symbol snippet mode
-    if (typeof req.symbol === 'string' && req.symbol.trim().length > 0) {
+    if ((rawMode === null || rawMode === 'symbol') && typeof req.symbol === 'string' && req.symbol.trim().length > 0) {
       const symbolName = req.symbol.trim();
       const sym = info.symbols.get(symbolName);
       if (!sym) {
@@ -795,7 +1317,7 @@ export function serveCodeLoad(files, requests) {
     // 2. Line range mode (accepts startLine/endLine or start_line/end_line)
     const rawStart = req.startLine ?? req.start_line;
     const rawEnd = req.endLine ?? req.end_line;
-    if (rawStart !== undefined || rawEnd !== undefined) {
+    if (rawMode === 'range' || (rawMode === null && (rawStart !== undefined || rawEnd !== undefined))) {
       const startLine = rawStart === undefined ? 1 : Number(rawStart);
       const endLine = rawEnd === undefined ? info.lines : Number(rawEnd);
       if (!Number.isInteger(startLine) || !Number.isInteger(endLine) || startLine < 1 || endLine < startLine) {
