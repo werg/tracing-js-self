@@ -173,6 +173,7 @@ def implementation_identity(repo: Path) -> dict:
     paths: set[Path] = set()
     paths.update((repo / "training/tinker_js").glob("*.py"))
     paths.update((repo / "training/tinker_py").glob("*.py"))
+    paths.update((repo / "training/tinker_sql").glob("*.py"))
     paths.update((repo / "src/training").glob("tinker-*.js"))
     paths.update((repo / "src/host").glob("*.js"))
     for relative in (
@@ -553,7 +554,7 @@ class Bridge:
         if not isinstance(task, dict):
             return False
         inner = task.get("task") if isinstance(task.get("task"), dict) else task
-        return inner.get("language") == "py"
+        return inner.get("language") in ("py", "sql")
 
     def _worker_for(self, backend: str) -> _JsonlWorker:
         if backend == "py":
@@ -603,7 +604,7 @@ class Bridge:
                         "causalPairs": [*js_res.get("causalPairs", []), *py_res.get("causalPairs", [])],
                     }
                 return self._worker_for("js").request(op, payload)
-            if op == "health" and payload.get("language") == "py":
+            if op == "health" and payload.get("language") in ("py", "sql"):
                 return self._worker_for("py").request(op, payload)
             return self._worker_for("js").request(op, payload)
 

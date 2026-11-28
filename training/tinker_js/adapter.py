@@ -132,7 +132,11 @@ def _supervised_action_kind(text: str) -> str:
     if (set(action) == {"type", "operation", "arguments"} and action.get("type") == "call"
             and isinstance(action.get("operation"), str)):
         return "call_request"
-    if (set(action) == {"type", "kind", "value", "arguments"} and action.get("type") == "complete"
+    if (set(action) == {"type", "calls"} and action.get("type") == "calls"
+            and isinstance(action.get("calls"), list) and len(action["calls"]) > 0):
+        return "call_request"
+    if (set(action) in ({"type", "kind", "value", "arguments"}, {"type", "kind", "value"})
+            and action.get("type") == "complete"
             and isinstance(action.get("kind"), str) and action["kind"] in {"return", "throw"}):
         return "completion"
     return "unknown"
