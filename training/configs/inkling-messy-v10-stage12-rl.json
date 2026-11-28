@@ -96,8 +96,8 @@
   "evaluation_only": false,
   "diagnostic_only": false,
   "initial_sft_checkpoint": {
-    "training_path": "tinker://a51745d8-116c-5011-89aa-5362082bf2e4:train:0/weights/rl-000015",
-    "sampler_path": "tinker://a51745d8-116c-5011-89aa-5362082bf2e4:train:0/sampler_weights/rl-000015"
+    "training_path": "tinker://6367d275-bc30-52bb-8089-26b11e44c317:train:0/weights/rl-000075",
+    "sampler_path": "tinker://6367d275-bc30-52bb-8089-26b11e44c317:train:0/sampler_weights/rl-000075"
   },
   "trace_format": "compact",
   "reasoning_channel": "auto",
