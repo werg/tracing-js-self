@@ -108,12 +108,243 @@ def _record_code_load_calls(record: dict) -> int:
     return raw
 
 
-def execution_advantages(records: list[dict], config: dict, coefficient: float | None = None) -> dict:
+EXTERNAL_CALL_TRACE_UNIT_ALLOWANCE = 64.0
+CODE_LOAD_CALL_TRACE_UNIT_ALLOWANCE = 96.0
+
+
+def _first_positive_number(sources: list[dict], keys: tuple[str, ...]) -> float | None:
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
+        for key in keys:
+            raw = source.get(key)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                continue
+            val = float(raw)
+            if math.isfinite(val) and val > 0.0:
+                return val
+    return None
+
+
+def estimate_trace_length_units(row_or_record: Any, *, turn_target: dict | None = None) -> float:
+    """Deterministically estimate nonnegative computational trace length units for a task/row.
+
+    Priority order:
+      1. Explicit ``trace_length_units`` on ``row_or_record`` (if present and nonnegative).
+      2. ``metadata.traceChars`` / ``metadata.trace_chars`` / ``metadata.traceSteps`` /
+         ``metadata.trace_steps`` (checking merged task + row metadata, then top-level) if > 0.
+      3. Total assistant thinking + content chars in exported ``messages`` (or ``turn_target``
+         reference trace/target chars), plus a small deterministic allowance for
+         ``externalCalls`` and ``codeLoadCalls`` when explicit trace/thinking chars are absent
+         (e.g., ``actions-only`` rows).
+    """
+    if not isinstance(row_or_record, dict):
+        row_or_record = {}
+
+    raw_explicit = row_or_record.get("trace_length_units")
+    if (raw_explicit is not None and not isinstance(raw_explicit, bool)
+            and isinstance(raw_explicit, (int, float))
+            and math.isfinite(raw_explicit) and float(raw_explicit) >= 0.0):
+        return float(raw_explicit)
+
+    task = row_or_record.get("task") if isinstance(row_or_record.get("task"), dict) else {}
+    grade = row_or_record.get("grade") if isinstance(row_or_record.get("grade"), dict) else {}
+    meta: dict[str, Any] = {}
+    if isinstance(task.get("metadata"), dict):
+        meta.update(task["metadata"])
+    if isinstance(row_or_record.get("metadata"), dict):
+        meta.update(row_or_record["metadata"])
+
+    # 1. Explicit trace metadata (chars preferred over steps).
+    trace_chars = _first_positive_number([meta, row_or_record], ("traceChars", "trace_chars"))
+    if trace_chars is not None:
+        return trace_chars
+    trace_steps = _first_positive_number([meta, row_or_record], ("traceSteps", "trace_steps"))
+    if trace_steps is not None:
+        return trace_steps
+
+    # 2. Assistant trace/thinking + content chars in exported messages (or turn_target).
+    thinking_chars = 0
+    content_chars = 0
+    msg_ext_calls = 0
+    msg_code_load_calls = 0
+    messages = row_or_record.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str):
+                content_chars += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    part_type = part.get("type")
+                    if part_type == "thinking" and isinstance(part.get("thinking"), str):
+                        thinking_chars += len(part["thinking"])
+                    elif part_type in ("text", "output_text") and isinstance(part.get("text"), str):
+                        content_chars += len(part["text"])
+                    elif isinstance(part.get("thinking"), str):
+                        thinking_chars += len(part["thinking"])
+                    elif isinstance(part.get("text"), str):
+                        content_chars += len(part["text"])
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    name = fn.get("name") or tc.get("name")
+                    if name == "code.load":
+                        msg_code_load_calls += 1
+                    elif name:
+                        msg_ext_calls += 1
+
+    active_turn_target = turn_target if isinstance(turn_target, dict) else (
+        row_or_record.get("turn_target") if isinstance(row_or_record.get("turn_target"), dict) else None
+    )
+    if thinking_chars == 0 and content_chars == 0 and active_turn_target is not None:
+        trace_text = active_turn_target.get("trace_text")
+        if isinstance(trace_text, str) and trace_text:
+            thinking_chars += len(trace_text)
+        else:
+            target_text = active_turn_target.get("target_text")
+            if isinstance(target_text, str) and target_text:
+                content_chars += len(target_text)
+            else:
+                target_tokens = active_turn_target.get("target_action_tokens")
+                if isinstance(target_tokens, list) and target_tokens:
+                    content_chars += 4 * len(target_tokens)
+
+    total_units = float(thinking_chars + content_chars)
+
+    # 3. Deterministic allowance for externalCalls / codeLoadCalls when trace chars are absent
+    #    (e.g., actions-only rows without thinking blocks).
+    if thinking_chars == 0:
+        ext_calls = _first_positive_number(
+            [meta, row_or_record, grade],
+            ("externalCalls", "external_calls", "expectedExternalCalls", "expected_external_calls"),
+        )
+        if ext_calls is None:
+            fixture_calls = (task.get("fixture") or {}).get("calls") if isinstance(task.get("fixture"), dict) else None
+            if isinstance(fixture_calls, list) and fixture_calls:
+                ext_calls = float(len(fixture_calls))
+            elif msg_ext_calls > 0:
+                ext_calls = float(msg_ext_calls)
+            else:
+                ext_calls = 0.0
+
+        code_load_calls = _first_positive_number(
+            [meta, row_or_record, grade],
+            ("codeLoadCalls", "code_load_calls"),
+        )
+        if code_load_calls is None:
+            code_load_calls = float(msg_code_load_calls)
+
+        total_units += (
+            EXTERNAL_CALL_TRACE_UNIT_ALLOWANCE * ext_calls
+            + CODE_LOAD_CALL_TRACE_UNIT_ALLOWANCE * code_load_calls
+        )
+
+    return max(0.0, total_units)
+
+
+def _validate_trace_length_config(config: dict) -> tuple[float, float, float, float]:
+    raw_log_scale = config.get("length_trace_log_scale", 0.0)
+    if (isinstance(raw_log_scale, bool) or not isinstance(raw_log_scale, (int, float))
+            or not math.isfinite(raw_log_scale) or float(raw_log_scale) < 0.0):
+        raise ValueError("length_trace_log_scale must be finite and nonnegative")
+    raw_free_frac = config.get("length_trace_free_budget_fraction", 0.0)
+    if (isinstance(raw_free_frac, bool) or not isinstance(raw_free_frac, (int, float))
+            or not math.isfinite(raw_free_frac) or not 0.0 <= float(raw_free_frac) <= 2.0):
+        raise ValueError("length_trace_free_budget_fraction must be finite in [0, 2]")
+    raw_decay = config.get("length_trace_penalty_decay", 0.0)
+    if (isinstance(raw_decay, bool) or not isinstance(raw_decay, (int, float))
+            or not math.isfinite(raw_decay) or float(raw_decay) < 0.0):
+        raise ValueError("length_trace_penalty_decay must be finite and nonnegative")
+    raw_ref = config.get("length_trace_ref_units", 256.0)
+    if (isinstance(raw_ref, bool) or not isinstance(raw_ref, (int, float))
+            or not math.isfinite(raw_ref) or float(raw_ref) <= 0.0):
+        raise ValueError("length_trace_ref_units must be finite and positive")
+    return float(raw_log_scale), float(raw_free_frac), float(raw_decay), float(raw_ref)
+
+
+def _resolve_group_trace_units(records: list[dict], trace_length_units: float | None) -> float:
+    if trace_length_units is not None:
+        if (isinstance(trace_length_units, bool) or not isinstance(trace_length_units, (int, float))
+                or not math.isfinite(trace_length_units) or float(trace_length_units) < 0.0):
+            raise ValueError("trace_length_units must be finite and nonnegative")
+        return float(trace_length_units)
+    record_units: list[float] = []
+    for record in records:
+        if isinstance(record, dict) and record.get("trace_length_units") is not None:
+            raw = record["trace_length_units"]
+            if (isinstance(raw, bool) or not isinstance(raw, (int, float))
+                    or not math.isfinite(raw) or float(raw) < 0.0):
+                raise ValueError("record trace_length_units must be finite and nonnegative")
+            record_units.append(float(raw))
+    if record_units:
+        return statistics.fmean(record_units)
+    return 0.0
+
+
+def trace_length_scaling_params(
+    config: dict,
+    coefficient: float,
+    trace_length_units: float = 0.0,
+) -> dict[str, Any]:
+    """Compute effective length scale, free budget, and decayed coefficient for a trace length.
+
+    Uses ``log_term = math.log1p(trace_units / length_trace_ref_units)``:
+      - ``scale_factor = 1.0 + length_trace_log_scale * log_term``
+      - ``effective_scale = length_scale_tokens * scale_factor``
+      - ``free_budget = length_trace_free_budget_fraction * effective_scale``
+      - ``effective_coefficient = coefficient / (1.0 + length_trace_penalty_decay * log_term)``
+    When all scaling controls are 0.0, reduces exactly to the legacy fixed-scale behavior.
+    """
+    log_scale, free_budget_fraction, penalty_decay, ref_units = _validate_trace_length_config(config)
+    scale = config["length_scale_tokens"]
+    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("length_scale_tokens must be finite and positive")
+    if (isinstance(trace_length_units, bool) or not isinstance(trace_length_units, (int, float))
+            or not math.isfinite(trace_length_units) or float(trace_length_units) < 0.0):
+        raise ValueError("trace_length_units must be finite and nonnegative")
+    units = float(trace_length_units)
+    log_term = math.log1p(units / ref_units)
+    scale_factor = 1.0 + log_scale * log_term
+    effective_scale = float(scale) * scale_factor
+    free_budget = free_budget_fraction * effective_scale
+    decay_factor = 1.0 + penalty_decay * log_term
+    effective_coefficient = float(coefficient) / decay_factor
+    enabled = (log_scale > 0.0) or (free_budget_fraction > 0.0) or (penalty_decay > 0.0)
+    return {
+        "enabled": enabled,
+        "trace_length_units": units,
+        "log_term": log_term,
+        "scale_factor": scale_factor,
+        "effective_scale": effective_scale,
+        "free_budget": free_budget,
+        "decay_factor": decay_factor,
+        "effective_coefficient": effective_coefficient,
+        "cost_clip": 2.0 if enabled else 1.0,
+    }
+
+
+def execution_advantages(
+    records: list[dict],
+    config: dict,
+    coefficient: float | None = None,
+    *,
+    trace_length_units: float | None = None,
+) -> dict:
     """Separate correctness and success-conditional length credit.
 
-    Length uses a fixed token scale, clipped to [0,1], and is centered only
-    among successes. Failure gets no length credit. Both components have zero
-    group mean. A single successful sample has no within-success length signal.
+    Length uses a fixed token scale (optionally scaled by ``log1p(trace_units / ref)``),
+    clipped to [0,1] by default (or [0,2] with optional excess-only hinge when trace
+    scaling is enabled), and is centered only among successes. Failure gets no length
+    credit. Both components have zero group mean. A single successful sample has no
+    within-success length signal.
     In ``decoupled`` mode only correctness is standardized; in ``centered``
     mode both components retain fixed raw scale. Changing coefficient changes
     the length contribution linearly in every group, including all-success.
@@ -128,11 +359,14 @@ def execution_advantages(records: list[dict], config: dict, coefficient: float |
     if not records:
         raise ValueError("execution advantages require at least one rollout")
     coefficient = config["length_penalty"] if coefficient is None else coefficient
-    if not math.isfinite(coefficient) or not 0 <= coefficient < 1:
+    if isinstance(coefficient, bool) or not isinstance(coefficient, (int, float)) or not math.isfinite(coefficient) or not 0 <= coefficient < 1:
         raise ValueError("compression coefficient must be finite in [0, 1)")
-    scale = config["length_scale_tokens"]
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("length_scale_tokens must be finite and positive")
+    resolved_trace_units = _resolve_group_trace_units(records, trace_length_units)
+    scaling = trace_length_scaling_params(config, float(coefficient), resolved_trace_units)
+    effective_scale = scaling["effective_scale"]
+    free_budget = scaling["free_budget"]
+    effective_coefficient = scaling["effective_coefficient"]
+    cost_clip = scaling["cost_clip"]
     raw_latency = config.get("code_load_latency_tokens", 0.0)
     if isinstance(raw_latency, bool) or not isinstance(raw_latency, (int, float)) or not math.isfinite(raw_latency) or raw_latency < 0:
         raise ValueError("code_load_latency_tokens must be finite and nonnegative")
@@ -169,24 +403,39 @@ def execution_advantages(records: list[dict], config: dict, coefficient: float |
         correctness = centered(correct, standardize=False)
     length = [0.0] * len(records)
     if successful and (not compress_only_accurate or len(successful) == len(records)):
-        costs = [min((tokens[index] + latency_tokens * code_loads[index]) / scale, 1.0) for index in successful]
+        costs = [
+            min(max(0.0, (tokens[index] + latency_tokens * code_loads[index]) - free_budget) / effective_scale, cost_clip)
+            for index in successful
+        ]
         mean_cost = statistics.fmean(costs)
         for index, cost in zip(successful, costs):
             length[index] = mean_cost - cost
-    advantages = [accuracy + coefficient * saving for accuracy, saving in zip(correctness, length)]
+    advantages = [accuracy + effective_coefficient * saving for accuracy, saving in zip(correctness, length)]
     successes = len(successful)
     kind = "all_failure" if successes == 0 else "all_success" if successes == len(records) else "mixed_success"
     return {"advantages": advantages, "correctness_advantages": correctness,
-            "length_advantages": length, "length_contributions": [coefficient * value for value in length],
+            "length_advantages": length, "length_contributions": [effective_coefficient * value for value in length],
             "prefix_shaping_rewards": prefix_shaping,
             "prefix_shaping_signal": any(value > 0.0 for value in prefix_shaping) and any(abs(value) > 1e-12 for value in correctness),
-            "compression_coefficient": coefficient, "group_kind": kind,
+            "compression_coefficient": effective_coefficient,
+            "base_compression_coefficient": float(coefficient),
+            "effective_compression_coefficient": effective_coefficient,
+            "effective_length_scale": effective_scale,
+            "length_free_budget": free_budget,
+            "trace_length_units": resolved_trace_units,
+            "group_kind": kind,
             "zero_advantage_group": not any(abs(value) > 1e-12 for value in advantages),
             "length_signal": any(abs(value) > 1e-12 for value in length),
             "correctness_signal": any(abs(value) > 1e-12 for value in correctness)}
 
 
-def likelihood_advantages(records: list[dict], config: dict, coefficient: float | None = None) -> dict:
+def likelihood_advantages(
+    records: list[dict],
+    config: dict,
+    coefficient: float | None = None,
+    *,
+    trace_length_units: float | None = None,
+) -> dict:
     """Group-relative thinking advantages from target tool-call / completion log-likelihood.
 
     For each sampled thinking block z_i conditioned on prefix x, reward is the
@@ -196,19 +445,24 @@ def likelihood_advantages(records: list[dict], config: dict, coefficient: float 
     Within the high-confidence subset (terminated thoughts within 0.5 nats of the
     best thought and >= -1.0 nats, optionally gated by `compression_ll_threshold`
     and `compress_only_accurate_groups`), shorter thoughts receive a standardized
-    length saving bonus scaled by `coefficient`, preventing compression from ever
-    rewarding wrong shortcuts. Target action tokens y receive a posterior-weighted
-    EM anchor advantage proportional to softmax(ll_i) (optionally overridden for
-    external tool-call turns via `tool_turn_anchor_weight`).
+    length saving bonus scaled by `effective_coefficient` (optionally attenuated
+    and budget-hinged via `log1p(trace_units / length_trace_ref_units)`),
+    preventing compression from ever rewarding wrong shortcuts. Target action
+    tokens y receive a posterior-weighted EM anchor advantage proportional to
+    softmax(ll_i) (optionally overridden for external tool-call turns via
+    `tool_turn_anchor_weight`).
     """
     if not records:
         raise ValueError("likelihood advantages require at least one rollout")
     coefficient = config["length_penalty"] if coefficient is None else coefficient
-    if not math.isfinite(coefficient) or not 0 <= coefficient < 1:
+    if isinstance(coefficient, bool) or not isinstance(coefficient, (int, float)) or not math.isfinite(coefficient) or not 0 <= coefficient < 1:
         raise ValueError("compression coefficient must be finite in [0, 1)")
-    scale = config["length_scale_tokens"]
-    if not math.isfinite(scale) or scale <= 0:
-        raise ValueError("length_scale_tokens must be finite and positive")
+    resolved_trace_units = _resolve_group_trace_units(records, trace_length_units)
+    scaling = trace_length_scaling_params(config, float(coefficient), resolved_trace_units)
+    effective_scale = scaling["effective_scale"]
+    scale_factor = scaling["scale_factor"]
+    free_budget = scaling["free_budget"]
+    effective_coefficient = scaling["effective_coefficient"]
     anchor_weight = float(config.get("target_anchor_weight", 0.25))
     if not math.isfinite(anchor_weight) or anchor_weight < 0:
         raise ValueError("target_anchor_weight must be finite and nonnegative")
@@ -294,13 +548,14 @@ def likelihood_advantages(records: list[dict], config: dict, coefficient: float 
             if ll >= best_ll - 0.5 and ll >= min_rollout_ll
         ]
         if len(confident) >= 2:
-            toks = [float(records[idx]["generated_tokens"]) for idx in confident]
+            raw_toks = [float(records[idx]["generated_tokens"]) for idx in confident]
+            toks = [max(0.0, t - free_budget) for t in raw_toks] if free_budget > 0.0 else raw_toks
             mean_tok = statistics.fmean(toks)
             tok_dev = math.sqrt(statistics.fmean((t - mean_tok) ** 2 for t in toks))
-            tok_denom = max(tok_dev, length_std_floor)
+            tok_denom = max(tok_dev, length_std_floor) * scale_factor
             for idx, tok in zip(confident, toks):
                 length[idx] = max(-2.0, min(2.0, (mean_tok - tok) / tok_denom))
-    advantages = [acc + coefficient * saving for acc, saving in zip(ll_adv, length)]
+    advantages = [acc + effective_coefficient * saving for acc, saving in zip(ll_adv, length)]
 
     target_advantages = [0.0] * len(records)
     if valid_indices and (anchor_weight > 0 or tool_anchor_weight > 0):
@@ -377,8 +632,13 @@ def likelihood_advantages(records: list[dict], config: dict, coefficient: float 
         "opsd_token_deltas": opsd_token_deltas,
         "correctness_advantages": ll_adv,
         "length_advantages": length,
-        "length_contributions": [coefficient * value for value in length],
-        "compression_coefficient": coefficient,
+        "length_contributions": [effective_coefficient * value for value in length],
+        "compression_coefficient": effective_coefficient,
+        "base_compression_coefficient": float(coefficient),
+        "effective_compression_coefficient": effective_coefficient,
+        "effective_length_scale": effective_scale,
+        "length_free_budget": free_budget,
+        "trace_length_units": resolved_trace_units,
         "group_kind": kind,
         "zero_advantage_group": not has_signal,
         "length_signal": any(abs(value) > 1e-12 for value in length),
