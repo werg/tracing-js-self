@@ -41,6 +41,8 @@ async function dispatch(request) {
     case 'export': {
       const traceFormat = request.traceFormat ?? 'full';
       const reasoningChannel = request.reasoningChannel ?? 'thinking';
+      const batchParallelReads = Boolean(request.batchParallelReads);
+      const maxBatchSize = request.maxBatchSize ?? 6;
       if (request.task?.agentTrajectory) {
         if (traceFormat !== 'full') throw new TypeError('Trace ablations apply to executor teachers; supplied agent decisions have their own supervision');
         const {exportAgentTinkerExample} = await import('../src/training/tinker-import.js');
@@ -49,14 +51,19 @@ async function dispatch(request) {
       const key = keyOf(request.task);
       const prepared = await prepareTinkerTask(request.task, {traceFormat});
       cachePrepared(key, prepared);
-      const messages = readableMessagesFromJournal(prepared.bundle, prepared, {traceFormat, reasoningChannel});
-      const traceAudit = await auditTeacherConversation(prepared, messages, {traceFormat, reasoningChannel});
+      const messages = readableMessagesFromJournal(prepared.bundle, prepared, {
+        traceFormat, reasoningChannel, batchParallelReads, maxBatchSize,
+      });
+      const traceAudit = await auditTeacherConversation(prepared, messages, {
+        traceFormat, reasoningChannel, batchParallelReads, maxBatchSize,
+      });
       return {schema: TINKER_EXECUTION_SCHEMA, id: prepared.id, family: prepared.family, sourceHash: prepared.sourceHash,
         task: prepared.task, messages,
         metadata: {...structuredClone(request.task.metadata ?? {}),
           ...(request.task.features ? {features: structuredClone(request.task.features)} : {}),
           ...(request.task.tier !== undefined ? {tier: request.task.tier} : {}),
           sourceVerified: true, teacher: prepared.executionMode === 'native' ? 'native-v8-reference' : 'owned-runtime+native-reference', traceFormat, reasoningChannel, traceAudit,
+          ...(batchParallelReads ? {batchParallelReads: true, maxBatchSize} : {}),
           traceRenderer: 'causal-event-source', referenceNarrationScope: 'event-source-aliases-without-final-heap-inference',
           externalObservationsTrainable: false, runtimeIdentifiersInTargets: false,
           externalCalls: prepared.fixture.calls.length, profile: 'sequential-data-execution',

@@ -1651,6 +1651,8 @@ def readable_messages_from_python(
     *,
     trace_format: str = "compact",
     reasoning_channel: str = "thinking",
+    batch_parallel_reads: bool = False,
+    max_batch_size: int = 6,
 ) -> list[dict[str, Any]]:
     """Build causal readable conversation messages from a prepared Python task."""
     fmt = _validate_trace_format(trace_format)
@@ -1699,6 +1701,12 @@ def readable_messages_from_python(
             "value": completion["value"],
         }
     messages.append(_assistant_message(completion_action, final_turn, channel))
+    if batch_parallel_reads:
+        return coalesce_parallel_tool_messages(
+            messages,
+            max_batch_size=max_batch_size,
+            reasoning_channel=channel,
+        )["messages"]
     return messages
 
 
@@ -1843,7 +1851,412 @@ _PURE_COMMUTATIVE_READ_OPS: frozenset[str] = frozenset({
     "browser.storage.length",
     "browser.storage.key",
     "http.get",
+    "db.table_stats",
+    "db.index_lookup",
+    "db.scan_table",
 })
+
+_NAV_READ_OPS: frozenset[str] = frozenset({CODE_LOAD_OPERATION, CODE_SEARCH_OPERATION, CODE_LIST_OPERATION})
+_FS_PROBE_OPS: frozenset[str] = frozenset({"fs.exists", "fs.isFile", "fs.isDir", "fs.stat", "fs.readdir", "fs.listdir", "fs.list"})
+_FS_READ_OPS: frozenset[str] = frozenset({"fs.readText", "fs.readBytes", "fs.readdir", "fs.listdir", "fs.list", "fs.stat", "fs.isFile", "fs.isDir"})
+_KV_PROBE_OPS: frozenset[str] = frozenset({"kv.has", "kv.keys", "kv.list"})
+_KV_READ_OPS: frozenset[str] = frozenset({"kv.get", "kv_get", "kv.has"})
+_ENV_PROBE_OPS: frozenset[str] = frozenset({"env.has", "env.keys", "env.list"})
+_ENV_READ_OPS: frozenset[str] = frozenset({"env.get", "env.has"})
+_NAV_PROBE_OPS: frozenset[str] = frozenset({CODE_SEARCH_OPERATION, CODE_LIST_OPERATION})
+
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,}")
+_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{3,}")
+_NUM_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_CONTROL_FLOW_THINKING_RE = re.compile(r"(?:^|\n)\s*(?:branch|throw|catch)\b")
+
+
+def _extract_text_tokens(text: str, out: set[str] | None = None) -> set[str]:
+    if out is None:
+        out = set()
+    if not isinstance(text, str) or not text:
+        return out
+    for m in _IDENT_TOKEN_RE.finditer(text):
+        out.add(m.group(0))
+    for m in _PATH_TOKEN_RE.finditer(text):
+        tok = m.group(0)
+        if "/" in tok or "." in tok or ":" in tok or "-" in tok:
+            out.add(tok)
+    for m in _NUM_TOKEN_RE.finditer(text):
+        out.add(m.group(0))
+    return out
+
+
+def _extract_value_tokens(value: Any, out: set[str] | None = None, depth: int = 0) -> set[str]:
+    if out is None:
+        out = set()
+    if depth > 16 or value is None or isinstance(value, bool):
+        return out
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if len(trimmed) >= 2:
+            out.add(trimmed)
+        _extract_text_tokens(value, out)
+        for seg in value.split("/"):
+            if len(seg) >= 2:
+                out.add(seg)
+        return out
+    if isinstance(value, (int, float)):
+        out.add(str(value))
+        return out
+    if isinstance(value, list):
+        for item in value:
+            _extract_value_tokens(item, out, depth + 1)
+        return out
+    if isinstance(value, dict):
+        for v in value.values():
+            _extract_value_tokens(v, out, depth + 1)
+    return out
+
+
+def _extract_observation_tokens(obs_message: dict[str, Any], out: set[str] | None = None) -> set[str]:
+    if out is None:
+        out = set()
+    content = obs_message.get("content") if isinstance(obs_message, dict) else ""
+    if not isinstance(content, str) or not content:
+        return out
+    try:
+        parsed = json.loads(content)
+        if isinstance(parsed, dict) and "value" in parsed:
+            _extract_value_tokens(parsed["value"], out)
+            return out
+    except Exception:
+        pass
+    _extract_text_tokens(content, out)
+    return out
+
+
+def _message_all_text(message: dict[str, Any]) -> str:
+    parts: list[str] = []
+    content = message.get("content")
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "thinking" and isinstance(part.get("thinking"), str):
+                parts.append(part["thinking"])
+            elif part.get("type") in ("text", "output_text") and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                fn = tc["function"]
+                if isinstance(fn.get("name"), str):
+                    parts.append(fn["name"])
+                if isinstance(fn.get("arguments"), str):
+                    parts.append(fn["arguments"])
+    return "\n".join(parts)
+
+
+def is_coalesceable_read_call(operation: Any, args: Any = None) -> bool:
+    if not isinstance(operation, str):
+        return False
+    return operation in _NAV_READ_OPS or is_commutative_read_call(operation, args)
+
+
+def _parse_call_entry(tc: Any) -> dict[str, Any] | None:
+    try:
+        parsed = _parse_tool_call(tc)
+        canon_op = canonicalize_operation_name(parsed["operation"])
+        return {
+            "tc": tc,
+            "parsed": parsed,
+            "canonOp": canon_op,
+            "signature": f"{canon_op}:{_json_compact(parsed['arguments'])}",
+        }
+    except Exception:
+        return None
+
+
+def _is_control_dependent_probe(
+    batch_entries: list[dict[str, Any]],
+    batch_obs: list[dict[str, Any]],
+    next_entry: dict[str, Any],
+) -> bool:
+    next_op = next_entry["canonOp"]
+    next_args = next_entry["parsed"]["arguments"]
+    next_target = next_args[0] if next_args and isinstance(next_args[0], str) else None
+    for idx, prev in enumerate(batch_entries):
+        prev_op = prev["canonOp"]
+        prev_args = prev["parsed"]["arguments"]
+        prev_target = prev_args[0] if prev_args and isinstance(prev_args[0], str) else None
+        if prev_op in _FS_PROBE_OPS and next_op in _FS_READ_OPS:
+            if prev_op in ("fs.readdir", "fs.listdir", "fs.list"):
+                return True
+            if prev_target is not None and next_target is not None:
+                try:
+                    if _normalize_virtual_path(prev_target) == _normalize_virtual_path(next_target):
+                        return True
+                except Exception:
+                    if prev_target == next_target:
+                        return True
+        if prev_op in _KV_PROBE_OPS and next_op in _KV_READ_OPS:
+            if prev_op in ("kv.keys", "kv.list"):
+                return True
+            if prev_target is not None and prev_target == next_target:
+                return True
+        if prev_op in _ENV_PROBE_OPS and next_op in _ENV_READ_OPS:
+            if prev_op in ("env.keys", "env.list"):
+                return True
+            if prev_target is not None and prev_target == next_target:
+                return True
+        if prev_op in _NAV_PROBE_OPS and next_op == CODE_LOAD_OPERATION:
+            obs_text = batch_obs[idx].get("content", "") if idx < len(batch_obs) else ""
+            if isinstance(obs_text, str):
+                for req in next_args:
+                    if isinstance(req, dict):
+                        req_path = req.get("path")
+                        req_sym = req.get("symbol")
+                        if isinstance(req_path, str) and req_path and req_path in obs_text:
+                            return True
+                        if isinstance(req_sym, str) and req_sym and req_sym in obs_text:
+                            return True
+    return False
+
+
+def _extract_turn_reasoning(message: dict[str, Any]) -> str:
+    thinking = assistant_thinking_text(message).strip()
+    if thinking:
+        return thinking
+    if isinstance(message.get("tool_calls"), list) and message["tool_calls"] and isinstance(message.get("content"), str):
+        return message["content"].strip()
+    return ""
+
+
+def _prepend_deferred_thinking(
+    message: dict[str, Any],
+    deferred_lines: list[str],
+    channel: str,
+) -> dict[str, Any]:
+    if not deferred_lines:
+        return message
+    prefix = "\n".join(deferred_lines).strip()
+    if not prefix:
+        return message
+    out = copy.deepcopy(message)
+    has_tools = isinstance(out.get("tool_calls"), list) and len(out["tool_calls"]) > 0
+    content = out.get("content")
+    if isinstance(content, list):
+        think_part = next((p for p in content if isinstance(p, dict) and p.get("type") == "thinking"), None)
+        if think_part is not None:
+            existing_t = think_part.get("thinking", "")
+            think_part["thinking"] = f"{prefix}\n{existing_t}" if existing_t else prefix
+        else:
+            content.insert(0, {"type": "thinking", "thinking": prefix})
+        return out
+    existing = content if isinstance(content, str) else ""
+    if channel == "thinking":
+        if has_tools:
+            combined = f"{prefix}\n{existing.strip()}" if existing.strip() else prefix
+            out["content"] = [{"type": "thinking", "thinking": combined}]
+        else:
+            out["content"] = [
+                {"type": "thinking", "thinking": prefix},
+                {"type": "text", "text": existing},
+            ]
+        return out
+    out["content"] = f"{prefix}\n{existing}" if existing else prefix
+    return out
+
+
+def coalesce_parallel_tool_messages(
+    messages: list[dict[str, Any]],
+    *,
+    max_batch_size: int = 6,
+    reasoning_channel: str | None = None,
+) -> dict[str, Any]:
+    """Coalesce consecutive independent pure-read / navigation tool calls in the same causal epoch.
+
+    Preserves strict causality:
+    1. Never merges across mutating/nondeterministic barriers or control-flow branches.
+    2. Never merges when a later call's arguments reference any novel token that appeared
+       only in an earlier observation of the same candidate batch.
+    3. Never merges guard-then-read probes (e.g. fs.exists -> fs.readText on same path,
+       code.search -> code.load on returned file/symbol).
+    4. Defers any intermediate post-observation thinking lines to the next assistant turn
+       after the batch's observations arrive so no future observation ever leaks.
+    """
+    _demand(isinstance(messages, list), "messages must be a list")
+    _demand(
+        isinstance(max_batch_size, int) and not isinstance(max_batch_size, bool) and 2 <= max_batch_size <= 64,
+        "max_batch_size must be an integer in [2, 64]",
+    )
+    if reasoning_channel is not None:
+        channel = reasoning_channel
+    elif any(
+        isinstance(m, dict)
+        and m.get("role") == "assistant"
+        and isinstance(m.get("tool_calls"), list)
+        and m["tool_calls"]
+        and isinstance(m.get("content"), str)
+        and m["content"].strip()
+        for m in messages
+    ):
+        channel = "text"
+    else:
+        channel = "thinking"
+    first_assistant = next((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "assistant"), -1)
+    if first_assistant < 0:
+        return {
+            "messages": copy.deepcopy(messages),
+            "turns_before": 0,
+            "turns_after": 0,
+            "parallel_turns": 0,
+            "coalesced_calls": 0,
+        }
+
+    known_tokens: set[str] = set()
+    output: list[dict[str, Any]] = []
+    for i in range(first_assistant):
+        msg_copy = copy.deepcopy(messages[i])
+        output.append(msg_copy)
+        _extract_text_tokens(_message_all_text(msg_copy), known_tokens)
+
+    turns: list[dict[str, Any]] = []
+    idx = first_assistant
+    while idx < len(messages):
+        msg = messages[idx]
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            turns.append({"kind": "passthrough", "message": copy.deepcopy(msg), "entries": [], "observations": []})
+            idx += 1
+            continue
+        tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+        obs: list[dict[str, Any]] = []
+        idx += 1
+        while idx < len(messages) and isinstance(messages[idx], dict) and messages[idx].get("role") == "tool":
+            obs.append(copy.deepcopy(messages[idx]))
+            idx += 1
+        entries = [_parse_call_entry(tc) for tc in tool_calls] if tool_calls else []
+        valid_tools = len(tool_calls) > 0 and all(e is not None for e in entries) and len(obs) == len(tool_calls)
+        turns.append({
+            "kind": "tool" if valid_tools else "other",
+            "message": copy.deepcopy(msg),
+            "entries": [e for e in entries if e is not None],
+            "observations": obs,
+        })
+
+    turns_before = sum(1 for t in turns if t["kind"] != "passthrough")
+    turns_after = 0
+    parallel_turns = 0
+    coalesced_calls = 0
+
+    deferred_thinking: list[str] = []
+    cursor = 0
+    while cursor < len(turns):
+        first = turns[cursor]
+        if first["kind"] == "passthrough":
+            output.append(first["message"])
+            _extract_text_tokens(_message_all_text(first["message"]), known_tokens)
+            cursor += 1
+            continue
+
+        start_msg = _prepend_deferred_thinking(first["message"], deferred_thinking, channel)
+        deferred_thinking = []
+        if first["kind"] != "tool" or not all(
+            is_coalesceable_read_call(e["canonOp"], e["parsed"]["arguments"]) for e in first["entries"]
+        ):
+            output.append(start_msg)
+            _extract_text_tokens(_message_all_text(start_msg), known_tokens)
+            for o in first["observations"]:
+                output.append(o)
+                _extract_observation_tokens(o, known_tokens)
+            turns_after += 1
+            if isinstance(start_msg.get("tool_calls"), list) and len(start_msg["tool_calls"]) > 1:
+                parallel_turns += 1
+            cursor += 1
+            continue
+
+        batch_entries = list(first["entries"])
+        batch_obs = list(first["observations"])
+        batch_signatures = {e["signature"] for e in batch_entries}
+        batch_obs_tokens: set[str] = set()
+        for o in batch_obs:
+            _extract_observation_tokens(o, batch_obs_tokens)
+        next_deferred: list[str] = []
+        merged_count = 1
+
+        while cursor + merged_count < len(turns):
+            nxt = turns[cursor + merged_count]
+            if nxt["kind"] != "tool":
+                break
+            if len(batch_entries) + len(nxt["entries"]) > max_batch_size:
+                break
+            if not all(is_coalesceable_read_call(e["canonOp"], e["parsed"]["arguments"]) for e in nxt["entries"]):
+                break
+            nxt_thinking = _extract_turn_reasoning(nxt["message"])
+            if nxt_thinking and _CONTROL_FLOW_THINKING_RE.search(nxt_thinking):
+                break
+            can_merge = True
+            for entry in nxt["entries"]:
+                if entry["signature"] in batch_signatures:
+                    can_merge = False
+                    break
+                if _is_control_dependent_probe(batch_entries, batch_obs, entry):
+                    can_merge = False
+                    break
+                arg_tokens = _extract_value_tokens(entry["parsed"]["arguments"])
+                if any(tok in batch_obs_tokens and tok not in known_tokens for tok in arg_tokens):
+                    can_merge = False
+                    break
+            if not can_merge:
+                break
+            if nxt_thinking:
+                next_deferred.append(nxt_thinking)
+            for entry in nxt["entries"]:
+                batch_entries.append(entry)
+                batch_signatures.add(entry["signature"])
+            for o in nxt["observations"]:
+                batch_obs.append(o)
+                _extract_observation_tokens(o, batch_obs_tokens)
+            merged_count += 1
+
+        seen_ids: set[str] = set()
+        merged_tool_calls: list[dict[str, Any]] = []
+        merged_obs: list[dict[str, Any]] = []
+        for i, entry in enumerate(batch_entries):
+            tc = copy.deepcopy(entry["tc"])
+            o = copy.deepcopy(batch_obs[i])
+            cid = tc.get("id") or o.get("tool_call_id") or f"call_{i + 1}"
+            if cid in seen_ids:
+                suffix = 2
+                while f"{cid}_{suffix}" in seen_ids:
+                    suffix += 1
+                cid = f"{cid}_{suffix}"
+            seen_ids.add(cid)
+            tc["id"] = cid
+            o["tool_call_id"] = cid
+            merged_tool_calls.append(tc)
+            merged_obs.append(o)
+
+        emitted_msg = {**start_msg, "tool_calls": merged_tool_calls}
+        output.append(emitted_msg)
+        _extract_text_tokens(_message_all_text(emitted_msg), known_tokens)
+        for o in merged_obs:
+            output.append(o)
+            _extract_observation_tokens(o, known_tokens)
+        turns_after += 1
+        if len(merged_tool_calls) > 1:
+            parallel_turns += 1
+        if merged_count > 1:
+            coalesced_calls += len(merged_tool_calls)
+        deferred_thinking = next_deferred
+        cursor += merged_count
+
+    return {
+        "messages": output,
+        "turns_before": turns_before,
+        "turns_after": turns_after,
+        "parallel_turns": parallel_turns,
+        "coalesced_calls": coalesced_calls,
+    }
 
 _HTTP_METHOD_CHECKED_OPS: frozenset[str] = frozenset({"http.request", "browser.fetch"})
 _READ_ONLY_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD"})
@@ -2410,6 +2823,8 @@ def audit_python_conversation(
     *,
     trace_format: str = "compact",
     reasoning_channel: str = "thinking",
+    batch_parallel_reads: bool = False,
+    max_batch_size: int = 6,
 ) -> dict[str, Any]:
     """Replay teacher conversation through a fresh student session and verify exact match."""
     fmt = _validate_trace_format(trace_format)
@@ -2421,6 +2836,8 @@ def audit_python_conversation(
         prepared,
         trace_format=fmt,
         reasoning_channel=channel,
+        batch_parallel_reads=batch_parallel_reads,
+        max_batch_size=max_batch_size,
     )
     _demand(
         messages == expected_messages,
@@ -2494,6 +2911,8 @@ def export_python_example(
     *,
     trace_format: str = "compact",
     reasoning_channel: str = "thinking",
+    batch_parallel_reads: bool = False,
+    max_batch_size: int = 6,
 ) -> dict[str, Any]:
     """Run isolated Python worker, generate causal conversation, and verify via replay audit."""
     fmt = _validate_trace_format(trace_format)
@@ -2503,12 +2922,16 @@ def export_python_example(
         prepared,
         trace_format=fmt,
         reasoning_channel=channel,
+        batch_parallel_reads=batch_parallel_reads,
+        max_batch_size=max_batch_size,
     )
     trace_audit = audit_python_conversation(
         prepared,
         messages,
         trace_format=fmt,
         reasoning_channel=channel,
+        batch_parallel_reads=batch_parallel_reads,
+        max_batch_size=max_batch_size,
     )
     meta: dict[str, Any] = copy.deepcopy(task.get("metadata") or {})
     if task.get("features") is not None:
@@ -2529,6 +2952,9 @@ def export_python_example(
         "exceptionProfile": "declared-error/name-message/1",
         "optimizerSteps": 0,
     })
+    if batch_parallel_reads:
+        meta["batchParallelReads"] = True
+        meta["maxBatchSize"] = max_batch_size
     if is_multifile_task(prepared):
         meta["multifile"] = True
         meta["fileCount"] = len(prepared["files"])

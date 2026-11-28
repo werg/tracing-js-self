@@ -1931,6 +1931,7 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                         sample_kwargs["teacher_scorer"] = adapter.reference_client
                 sample = adapter.sample_thinking_and_score_target(turn_target, **sample_kwargs)
                 terminated = bool(sample["terminated"] and sample["target_logprob_sum"] is not None)
+                tool_call_count = int(turn_target.get("tool_call_count", 1 if turn_target["is_tool_call"] else 0))
                 record = {
                     "seed": seed,
                     "samples": [sample],
@@ -1938,6 +1939,12 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                     "turns": 1,
                     "turn_index": turn_target["turn_index"],
                     "operation": turn_target["operation"],
+                    "operations": list(
+                        turn_target.get("operations")
+                        or ([turn_target["operation"]] if turn_target["is_tool_call"] and turn_target.get("operation") else [])
+                    ),
+                    "tool_call_count": tool_call_count,
+                    "is_parallel_tool_call": bool(turn_target.get("is_parallel_tool_call", tool_call_count > 1)),
                     "is_tool_call": turn_target["is_tool_call"],
                     "terminated": terminated,
                     "truncated": not terminated,
@@ -1949,7 +1956,7 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                         "reason": "likelihood-scored" if terminated else "thinking-truncated",
                         "failureCategory": None if terminated else "truncation",
                         "generatedTokens": sample["generated_tokens"],
-                        "externalCalls": 1 if turn_target["is_tool_call"] else 0,
+                        "externalCalls": tool_call_count,
                         "complete": terminated,
                     },
                     "token_categories": sample["token_categories"],
@@ -2144,17 +2151,68 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                             )
                     else:
                         if row_has_tools and all("message_index" in t for t in turns):
-                            tool_count_so_far = sum(1 for m in prefix_messages if m.get("role") == "tool")
-                            if tool_count_so_far >= k:
+                            prefix_tool_obs = [
+                                (m.get("name"), m.get("content"))
+                                for m in prefix_messages
+                                if m.get("role") == "tool"
+                            ]
+                            tool_count_so_far = len(prefix_tool_obs)
+                            row_has_multi_tool = any(
+                                m.get("role") == "assistant"
+                                and isinstance(m.get("tool_calls"), list)
+                                and len(m["tool_calls"]) > 1
+                                for m in row["messages"]
+                            )
+                            rec_has_multi_tool = any(
+                                m.get("role") == "assistant"
+                                and isinstance(m.get("tool_calls"), list)
+                                and len(m["tool_calls"]) > 1
+                                for m in prefix_messages
+                            )
+                            if row_has_multi_tool or rec_has_multi_tool:
+                                from collections import Counter
+                                prefix_counter = Counter(prefix_tool_obs)
                                 turn_target = next(
                                     (
                                         t for t in turns
-                                        if sum(1 for m in row["messages"][:t["message_index"]] if m.get("role") == "tool")
-                                        == tool_count_so_far
+                                        if [
+                                            (m.get("name"), m.get("content"))
+                                            for m in row["messages"][:t["message_index"]]
+                                            if m.get("role") == "tool"
+                                        ] == prefix_tool_obs
                                     ),
                                     None,
                                 )
-                        if turn_target is None and k < len(turns):
+                                if turn_target is None:
+                                    turn_target = next(
+                                        (
+                                            t for t in turns
+                                            if Counter(
+                                                (m.get("name"), m.get("content"))
+                                                for m in row["messages"][:t["message_index"]]
+                                                if m.get("role") == "tool"
+                                            ) == prefix_counter
+                                        ),
+                                        None,
+                                    )
+                            else:
+                                if tool_count_so_far >= k:
+                                    turn_target = next(
+                                        (
+                                            t for t in turns
+                                            if sum(1 for m in row["messages"][:t["message_index"]] if m.get("role") == "tool")
+                                            == tool_count_so_far
+                                        ),
+                                        None,
+                                    )
+                                if turn_target is None and k < len(turns):
+                                    cand = turns[k]
+                                    cand_tool_count = sum(
+                                        1 for m in row["messages"][:cand["message_index"]] if m.get("role") == "tool"
+                                    )
+                                    if tool_count_so_far == 0 or cand_tool_count == tool_count_so_far:
+                                        turn_target = cand
+                        elif k < len(turns):
                             turn_target = turns[k]
                     if turn_target is None:
                         continue

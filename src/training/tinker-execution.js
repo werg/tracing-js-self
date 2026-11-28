@@ -1467,6 +1467,11 @@ function completionActionFromOutcome(outcome) {
  * text and values rather than event IDs, heap IDs, hashes, or controller state. */
 export function readableMessagesFromJournal(bundle, prepared, options = {}) {
   const format = traceFormat(options), channel = reasoningChannel(options);
+  const batchParallelReads = Boolean(options.batchParallelReads);
+  const maxBatchSize = options.maxBatchSize ?? 6;
+  const finalize = msgs => batchParallelReads
+    ? coalesceParallelToolMessages(msgs, {maxBatchSize, reasoningChannel: channel}).messages
+    : msgs;
   const messages = initialMessages(prepared);
   const dispatches = prepared.effects.filter(row => row.kind === 'dispatch');
   const settlements = new Map(prepared.effects.filter(row => row.kind === 'settlement').map(row => [row.call, row]));
@@ -1497,7 +1502,7 @@ export function readableMessagesFromJournal(bundle, prepared, options = {}) {
       }
       demand(emittedDispatches === dispatches.length, 'Multi-file turnEvents/dispatch count mismatch');
       messages.push(assistantMessage(completionActionFromOutcome(prepared.outcome), turns?.[prepared.turnEvents.length] ?? [], channel));
-      return messages;
+      return finalize(messages);
     }
     for (let index = 0; index < dispatches.length; index++) {
       const receipt = dispatches[index];
@@ -1509,7 +1514,7 @@ export function readableMessagesFromJournal(bundle, prepared, options = {}) {
       messages.push(observation(call.operation, settlement.status, graphRoots(settlement.result)[0], callId));
     }
     messages.push(assistantMessage(completionActionFromOutcome(prepared.outcome), turns?.[dispatches.length] ?? [], channel));
-    return messages;
+    return finalize(messages);
   }
   const nodes = format === 'actions-only' ? null : sourceNodes(prepared.source);
   const rows = normalizeJournal(bundle).events;
@@ -1538,19 +1543,26 @@ export function readableMessagesFromJournal(bundle, prepared, options = {}) {
   const completion = encodeReadable({arguments: roots, value});
   messages.push(assistantMessage({type: 'complete', kind: prepared.outcome.kind,
     arguments: completion.arguments, value: completion.value}, trace, channel));
-  return messages;
+  return finalize(messages);
 }
 
 export async function exportTinkerExample(input, options = {}) {
   const format = traceFormat(options), channel = reasoningChannel(options);
+  const batchParallelReads = Boolean(options.batchParallelReads);
+  const maxBatchSize = options.maxBatchSize ?? 6;
   const prepared = await prepareTinkerTask(input, {traceFormat: format});
-  const messages = readableMessagesFromJournal(prepared.bundle, prepared, {traceFormat: format, reasoningChannel: channel});
-  const traceAudit = await auditTeacherConversation(prepared, messages, {traceFormat: format, reasoningChannel: channel});
+  const messages = readableMessagesFromJournal(prepared.bundle, prepared, {
+    traceFormat: format, reasoningChannel: channel, batchParallelReads, maxBatchSize,
+  });
+  const traceAudit = await auditTeacherConversation(prepared, messages, {
+    traceFormat: format, reasoningChannel: channel, batchParallelReads, maxBatchSize,
+  });
   return {schema: TINKER_EXECUTION_SCHEMA, id: prepared.id, family: prepared.family, sourceHash: prepared.sourceHash,
     task: prepared.task, messages,
     metadata: {...clone(input.metadata ?? {}),
       ...(input.features ? {features: clone(input.features)} : {}), ...(input.tier !== undefined ? {tier: input.tier} : {}),
       sourceVerified: true, teacher: prepared.executionMode === 'native' ? 'native-v8-reference' : 'owned-runtime+native-reference', traceFormat: format, reasoningChannel: channel, traceAudit,
+      ...(batchParallelReads ? {batchParallelReads: true, maxBatchSize} : {}),
       traceRenderer: 'causal-event-source', referenceNarrationScope: 'event-source-aliases-without-final-heap-inference',
       externalObservationsTrainable: false, runtimeIdentifiersInTargets: false,
       externalCalls: prepared.fixture.calls.length,
@@ -1566,10 +1578,14 @@ export async function exportTinkerExample(input, options = {}) {
  * format and reasoning channel. */
 export async function auditTeacherConversation(prepared, messages, options = {}) {
   const format = traceFormat(options), channel = reasoningChannel(options);
+  const batchParallelReads = Boolean(options.batchParallelReads);
+  const maxBatchSize = options.maxBatchSize ?? 6;
   demand(Array.isArray(messages), 'Teacher conversation must be an array');
   const initial = initialMessages(prepared);
   demand(isDeepStrictEqual(messages.slice(0, initial.length), initial), 'Teacher initial prompt differs from live prompt');
-  demand(isDeepStrictEqual(messages, readableMessagesFromJournal(prepared.bundle, prepared, {traceFormat: format, reasoningChannel: channel})),
+  demand(isDeepStrictEqual(messages, readableMessagesFromJournal(prepared.bundle, prepared, {
+    traceFormat: format, reasoningChannel: channel, batchParallelReads, maxBatchSize,
+  })),
     'Teacher narration or observations differ from causal source events');
   const session = createTinkerSession(prepared);
   let index = initial.length, calls = 0, narrationLines = 0, assistantBytes = 0, observationBytes = 0;
@@ -1591,6 +1607,7 @@ export async function auditTeacherConversation(prepared, messages, options = {})
       const next = await session.step(message, 0);
       demand(!next.done || next.grade.success, 'Teacher replay failed complete execution');
       if (action.type === 'call') calls++;
+      else if (action.type === 'calls') calls += action.calls.length;
       for (const obs of next.messages) {
         demand(isDeepStrictEqual(messages[index++], obs), 'Teacher observation differs from the actual environment');
         observationBytes += Buffer.byteLength(obs.content);
@@ -1695,7 +1712,327 @@ const PURE_COMMUTATIVE_READ_OPS = new Set([
   'kv_get', 'kv.get', 'kv.has', 'kv.list', 'kv.keys',
   'browser.storageGet', 'browser.storage.getItem', 'browser.storage.length', 'browser.storage.key',
   'http.get',
+  'db.table_stats', 'db.index_lookup', 'db.scan_table',
 ]);
+
+const NAV_READ_OPS = new Set(['code.load', 'code.search', 'code.list']);
+const FS_PROBE_OPS = new Set(['fs.exists', 'fs.isFile', 'fs.isDir', 'fs.stat', 'fs.readdir', 'fs.listdir', 'fs.list']);
+const FS_READ_OPS = new Set(['fs.readText', 'fs.readBytes', 'fs.readdir', 'fs.listdir', 'fs.list', 'fs.stat', 'fs.isFile', 'fs.isDir']);
+const KV_PROBE_OPS = new Set(['kv.has', 'kv.keys', 'kv.list']);
+const KV_READ_OPS = new Set(['kv.get', 'kv_get', 'kv.has']);
+const ENV_PROBE_OPS = new Set(['env.has', 'env.keys', 'env.list']);
+const ENV_READ_OPS = new Set(['env.get', 'env.has']);
+const NAV_PROBE_OPS = new Set(['code.search', 'code.list']);
+
+function extractTextTokens(text, out = new Set()) {
+  if (typeof text !== 'string' || !text) return out;
+  for (const m of text.matchAll(/[A-Za-z_][A-Za-z0-9_]{1,}/g)) out.add(m[0]);
+  for (const m of text.matchAll(/[A-Za-z0-9_./:-]{3,}/g)) {
+    const tok = m[0];
+    if (tok.includes('/') || tok.includes('.') || tok.includes(':') || tok.includes('-')) out.add(tok);
+  }
+  for (const m of text.matchAll(/\b\d+(?:\.\d+)?\b/g)) out.add(m[0]);
+  return out;
+}
+
+function extractValueTokens(value, out = new Set(), depth = 0) {
+  if (depth > 16 || value === null || value === undefined) return out;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length >= 2) out.add(trimmed);
+    extractTextTokens(value, out);
+    for (const seg of value.split('/')) {
+      if (seg.length >= 2) out.add(seg);
+    }
+    return out;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    out.add(String(value));
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractValueTokens(item, out, depth + 1);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const v of Object.values(value)) extractValueTokens(v, out, depth + 1);
+  }
+  return out;
+}
+
+function extractObservationTokens(obsMessage, out = new Set()) {
+  const content = typeof obsMessage?.content === 'string' ? obsMessage.content : '';
+  if (!content) return out;
+  try {
+    const parsed = JSON.parse(content);
+    if (plain(parsed) && own(parsed, 'value')) {
+      extractValueTokens(parsed.value, out);
+      return out;
+    }
+  } catch { /* fall back to raw text */ }
+  extractTextTokens(content, out);
+  return out;
+}
+
+function messageAllText(message) {
+  const parts = [];
+  if (typeof message?.content === 'string') parts.push(message.content);
+  else if (Array.isArray(message?.content)) {
+    for (const part of message.content) {
+      if (part?.type === 'thinking' && typeof part.thinking === 'string') parts.push(part.thinking);
+      else if (part?.type === 'text' && typeof part.text === 'string') parts.push(part.text);
+    }
+  }
+  if (Array.isArray(message?.tool_calls)) {
+    for (const tc of message.tool_calls) {
+      if (tc?.function?.name) parts.push(tc.function.name);
+      if (typeof tc?.function?.arguments === 'string') parts.push(tc.function.arguments);
+    }
+  }
+  return parts.join('\n');
+}
+
+function isCoalesceableCall(operation, args) {
+  return NAV_READ_OPS.has(operation) || isCommutativeReadCall(operation, args);
+}
+
+function parseCallEntry(tc) {
+  try {
+    const parsed = parseToolCall(tc);
+    const canonOp = canonicalizeOperationName(parsed.operation);
+    return {tc, parsed, canonOp, signature: canonOp + ':' + JSON.stringify(parsed.arguments)};
+  } catch {
+    return null;
+  }
+}
+
+function isControlDependentProbe(batchEntries, batchObsList, nextEntry) {
+  const nextOp = nextEntry.canonOp;
+  const nextArgs = nextEntry.parsed.arguments;
+  const nextTarget = typeof nextArgs[0] === 'string' ? nextArgs[0] : null;
+  for (let i = 0; i < batchEntries.length; i++) {
+    const prev = batchEntries[i];
+    const prevOp = prev.canonOp;
+    const prevArgs = prev.parsed.arguments;
+    const prevTarget = typeof prevArgs[0] === 'string' ? prevArgs[0] : null;
+    if (FS_PROBE_OPS.has(prevOp) && FS_READ_OPS.has(nextOp)) {
+      if (prevOp === 'fs.readdir' || prevOp === 'fs.listdir' || prevOp === 'fs.list') return true;
+      if (prevTarget !== null && nextTarget !== null &&
+          normalizeVirtualPath(prevTarget) === normalizeVirtualPath(nextTarget)) return true;
+    }
+    if (KV_PROBE_OPS.has(prevOp) && KV_READ_OPS.has(nextOp)) {
+      if (prevOp === 'kv.keys' || prevOp === 'kv.list') return true;
+      if (prevTarget !== null && prevTarget === nextTarget) return true;
+    }
+    if (ENV_PROBE_OPS.has(prevOp) && ENV_READ_OPS.has(nextOp)) {
+      if (prevOp === 'env.keys' || prevOp === 'env.list') return true;
+      if (prevTarget !== null && prevTarget === nextTarget) return true;
+    }
+    if (NAV_PROBE_OPS.has(prevOp) && nextOp === 'code.load') {
+      const obsText = typeof batchObsList[i]?.content === 'string' ? batchObsList[i].content : '';
+      for (const req of nextArgs) {
+        if (plain(req)) {
+          if (typeof req.path === 'string' && req.path && obsText.includes(req.path)) return true;
+          if (typeof req.symbol === 'string' && req.symbol && obsText.includes(req.symbol)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasControlFlowThinking(thinkingText) {
+  if (!thinkingText) return false;
+  return /(?:^|\n)\s*(?:branch|throw|catch)\b/.test(thinkingText);
+}
+
+function extractTurnReasoning(message) {
+  const thinking = assistantThinkingText(message).trim();
+  if (thinking) return thinking;
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length && typeof message.content === 'string') {
+    return message.content.trim();
+  }
+  return '';
+}
+
+function prependDeferredThinking(message, deferredLines, channel) {
+  if (!deferredLines.length) return message;
+  const prefix = deferredLines.join('\n').trim();
+  if (!prefix) return message;
+  const out = clone(message);
+  const hasTools = Array.isArray(out.tool_calls) && out.tool_calls.length > 0;
+  if (Array.isArray(out.content)) {
+    const thinkPart = out.content.find(p => p?.type === 'thinking');
+    if (thinkPart) {
+      thinkPart.thinking = thinkPart.thinking ? prefix + '\n' + thinkPart.thinking : prefix;
+    } else {
+      out.content.unshift({type: 'thinking', thinking: prefix});
+    }
+    return out;
+  }
+  const existing = typeof out.content === 'string' ? out.content : '';
+  if (channel === 'thinking') {
+    if (hasTools) {
+      const combined = existing.trim() ? prefix + '\n' + existing.trim() : prefix;
+      out.content = [{type: 'thinking', thinking: combined}];
+    } else {
+      out.content = [{type: 'thinking', thinking: prefix}, {type: 'text', text: existing}];
+    }
+    return out;
+  }
+  out.content = existing ? prefix + '\n' + existing : prefix;
+  return out;
+}
+
+/** Deterministically coalesce consecutive independent pure-read / navigation
+ * tool-call turns in the same causal epoch into parallel multi-tool_calls turns,
+ * deferring intermediate post-observation reasoning to the next turn so no
+ * future observation ever leaks into an earlier assistant turn. */
+export function coalesceParallelToolMessages(messages, {maxBatchSize = 6, reasoningChannel: optChannel} = {}) {
+  demand(Array.isArray(messages), 'messages must be an array');
+  demand(Number.isSafeInteger(maxBatchSize) && maxBatchSize >= 2 && maxBatchSize <= 64,
+    'maxBatchSize must be an integer in [2, 64]');
+  const inferredChannel = optChannel ?? (messages.some(m =>
+    m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0 &&
+    typeof m.content === 'string' && m.content.trim().length > 0)
+    ? 'text' : 'thinking');
+  const firstAssistant = messages.findIndex(m => m?.role === 'assistant');
+  if (firstAssistant < 0) {
+    return {messages: clone(messages), turnsBefore: 0, turnsAfter: 0, parallelTurns: 0, coalescedCalls: 0};
+  }
+  const knownTokens = new Set();
+  const output = [];
+  for (let i = 0; i < firstAssistant; i++) {
+    output.push(clone(messages[i]));
+    extractTextTokens(messageAllText(messages[i]), knownTokens);
+  }
+  // Parse assistant turns paired with their consecutive tool observations.
+  const turns = [];
+  let idx = firstAssistant;
+  while (idx < messages.length) {
+    const msg = messages[idx];
+    if (msg?.role !== 'assistant') {
+      turns.push({kind: 'passthrough', message: clone(msg), observations: []});
+      idx++;
+      continue;
+    }
+    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    const obs = [];
+    idx++;
+    while (idx < messages.length && messages[idx]?.role === 'tool') {
+      obs.push(clone(messages[idx]));
+      idx++;
+    }
+    const entries = toolCalls.length ? toolCalls.map(parseCallEntry) : [];
+    const validTools = toolCalls.length > 0 && entries.every(Boolean) && obs.length === toolCalls.length;
+    turns.push({kind: validTools ? 'tool' : 'other', message: clone(msg), entries, observations: obs});
+  }
+
+  let turnsBefore = 0, turnsAfter = 0, parallelTurns = 0, coalescedCalls = 0;
+  for (const t of turns) if (t.kind !== 'passthrough') turnsBefore++;
+
+  let deferredThinking = [];
+  let cursor = 0;
+  while (cursor < turns.length) {
+    const first = turns[cursor];
+    if (first.kind === 'passthrough') {
+      output.push(first.message);
+      extractTextTokens(messageAllText(first.message), knownTokens);
+      cursor++;
+      continue;
+    }
+    const startMsg = prependDeferredThinking(first.message, deferredThinking, inferredChannel);
+    deferredThinking = [];
+    if (first.kind !== 'tool' || !first.entries.every(e => isCoalesceableCall(e.canonOp, e.parsed.arguments))) {
+      output.push(startMsg);
+      extractTextTokens(messageAllText(startMsg), knownTokens);
+      for (const o of first.observations) {
+        output.push(o);
+        extractObservationTokens(o, knownTokens);
+      }
+      turnsAfter++;
+      if (Array.isArray(startMsg.tool_calls) && startMsg.tool_calls.length > 1) parallelTurns++;
+      cursor++;
+      continue;
+    }
+
+    const batchEntries = [...first.entries];
+    const batchObs = [...first.observations];
+    const batchSignatures = new Set(batchEntries.map(e => e.signature));
+    const batchObsTokens = new Set();
+    for (const o of batchObs) extractObservationTokens(o, batchObsTokens);
+    const nextDeferred = [];
+    let mergedCount = 1;
+
+    while (cursor + mergedCount < turns.length) {
+      const next = turns[cursor + mergedCount];
+      if (next.kind !== 'tool') break;
+      if (batchEntries.length + next.entries.length > maxBatchSize) break;
+      if (!next.entries.every(e => isCoalesceableCall(e.canonOp, e.parsed.arguments))) break;
+      const nextThinking = extractTurnReasoning(next.message);
+      if (hasControlFlowThinking(nextThinking)) break;
+      let canMerge = true;
+      for (const entry of next.entries) {
+        if (batchSignatures.has(entry.signature)) { canMerge = false; break; }
+        if (isControlDependentProbe(batchEntries, batchObs, entry)) { canMerge = false; break; }
+        const argTokens = extractValueTokens(entry.parsed.arguments);
+        for (const tok of argTokens) {
+          if (batchObsTokens.has(tok) && !knownTokens.has(tok)) {
+            canMerge = false;
+            break;
+          }
+        }
+        if (!canMerge) break;
+      }
+      if (!canMerge) break;
+      if (nextThinking) nextDeferred.push(nextThinking);
+      for (const entry of next.entries) {
+        batchEntries.push(entry);
+        batchSignatures.add(entry.signature);
+      }
+      for (const o of next.observations) {
+        batchObs.push(o);
+        extractObservationTokens(o, batchObsTokens);
+      }
+      mergedCount++;
+    }
+
+    // Ensure unique tool_call_ids inside the merged turn.
+    const seenIds = new Set();
+    const mergedToolCalls = [];
+    const mergedObs = [];
+    for (let i = 0; i < batchEntries.length; i++) {
+      const tc = clone(batchEntries[i].tc);
+      const o = clone(batchObs[i]);
+      let cid = tc.id || o.tool_call_id || ('call_' + (i + 1));
+      if (seenIds.has(cid)) {
+        let suffix = 2;
+        while (seenIds.has(`${cid}_${suffix}`)) suffix++;
+        cid = `${cid}_${suffix}`;
+      }
+      seenIds.add(cid);
+      tc.id = cid;
+      o.tool_call_id = cid;
+      mergedToolCalls.push(tc);
+      mergedObs.push(o);
+    }
+
+    const emittedMsg = {...startMsg, tool_calls: mergedToolCalls};
+    output.push(emittedMsg);
+    extractTextTokens(messageAllText(emittedMsg), knownTokens);
+    for (const o of mergedObs) {
+      output.push(o);
+      extractObservationTokens(o, knownTokens);
+    }
+    turnsAfter++;
+    if (mergedToolCalls.length > 1) parallelTurns++;
+    if (mergedCount > 1) coalescedCalls += mergedToolCalls.length;
+    deferredThinking = nextDeferred;
+    cursor += mergedCount;
+  }
+
+  return {messages: output, turnsBefore, turnsAfter, parallelTurns, coalescedCalls};
+}
 
 const HTTP_METHOD_CHECKED_OPS = new Set(['http.request', 'browser.fetch']);
 const READ_ONLY_HTTP_METHODS = new Set(['GET', 'HEAD']);

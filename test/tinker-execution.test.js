@@ -7,6 +7,7 @@ import {encodeReadable, decodeReadable, prepareTinkerTask, exportTinkerExample,
   createTinkerSession, createCliSession, createStatefulWorld,
   parseStudentAction, normalizedSourceHash,
   assistantVisibleText, assistantThinkingText, isCommutativeReadCall,
+  coalesceParallelToolMessages,
   canonicalizeOperationName, canonicalizeHttpRequestArgs, BUILTIN_OPERATIONS} from '../src/training/tinker-execution.js';
 import {describeGraph, realizeGraph} from '../src/training/graph.js';
 import {auditCausalPrefixPair} from '../src/training/tinker-supervision.js';
@@ -1743,4 +1744,54 @@ test('executionKind: "cli" renders CLI prompt, grades exitCode/stdout/stderr str
     assert.equal(r.grade.success, false);
     assert.equal(r.grade.failureCategory, expectedCat, `expected ${expectedCat}`);
   }
+});
+
+test('batchParallelReads coalesces independent reads safely and preserves causal audit', async () => {
+  for (const op of ['db.table_stats', 'db.index_lookup', 'db.scan_table']) {
+    assert.equal(isCommutativeReadCall(op, ['users']), true);
+  }
+  const exported = await exportTinkerExample({
+    id: 'js-batch-reads-1',
+    family: 'js-batch-reads',
+    executionMode: 'native',
+    source: `const fs = require('node:fs');
+    function run() {
+      const a = process.env.A;
+      const b = process.env.B;
+      fs.writeFileSync('/out.txt', a + b);
+      const c = fs.readFileSync('/after1.txt', 'utf8');
+      const d = fs.readFileSync('/after2.txt', 'utf8');
+      return a + b + ':' + c + d;
+    }`,
+    args: [],
+    fixture: {
+      calls: [
+        {operation: 'env.get', arguments: ['A'], result: '1'},
+        {operation: 'env.get', arguments: ['B'], result: '2'},
+        {operation: 'fs.writeText', arguments: ['/out.txt', '12'], result: {$js: 'undefined'}},
+        {operation: 'fs.readText', arguments: ['/after1.txt'], result: 'X'},
+        {operation: 'fs.readText', arguments: ['/after2.txt'], result: 'Y'},
+      ],
+    },
+  }, {traceFormat: 'compact', reasoningChannel: 'thinking', batchParallelReads: true, maxBatchSize: 6});
+
+  const toolTurns = exported.messages.filter(m => m.role === 'assistant' && Array.isArray(m.tool_calls));
+  // Epoch 0: [env.get A, env.get B] (2), Barrier: [fs.writeText] (1), Epoch 1: [fs.readText after1, after2] (2)
+  assert.deepEqual(toolTurns.map(m => m.tool_calls.length), [2, 1, 2]);
+  assert.equal(exported.metadata.batchParallelReads, true);
+  assert.equal(exported.metadata.traceAudit.replayVerified, true);
+  assert.equal(exported.metadata.traceAudit.calls, 5);
+
+  // Causal dependency guard: dependent search -> load must NOT coalesce!
+  const dep = coalesceParallelToolMessages([
+    {role: 'system', content: 'Execute.'},
+    {role: 'user', content: 'Find calc'},
+    {role: 'assistant', content: '', tool_calls: [{type: 'function', id: 'c1', function: {name: 'code.search', arguments: '{"arguments":[{"query":"calc"}]}'}}]},
+    {role: 'tool', tool_call_id: 'c1', name: 'code.search', content: '{"status":"fulfilled","value":[{"path":"src/calc.js","line":1}]}'},
+    {role: 'assistant', content: '', tool_calls: [{type: 'function', id: 'c2', function: {name: 'code.load', arguments: '{"arguments":[{"path":"src/calc.js"}]}'}}]},
+    {role: 'tool', tool_call_id: 'c2', name: 'code.load', content: '{"status":"fulfilled","value":[{"path":"src/calc.js","content":"export const calc=()=>1;"}]}'},
+    {role: 'assistant', content: '```json\n{"type":"complete","kind":"return","arguments":[],"value":1}\n```'},
+  ]);
+  assert.equal(dep.parallelTurns, 0);
+  assert.equal(dep.turnsAfter, 3);
 });

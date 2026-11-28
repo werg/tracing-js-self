@@ -653,7 +653,14 @@ class TinkerAdapter:
                     if len(candidate_teacher) + 256 < self.max_context_tokens:
                         teacher_thinking_prompt_tokens = candidate_teacher
                 tool_calls = msg.get("tool_calls") or []
-                op_name = (tool_calls[0].get("function", {}).get("name") if tool_calls else None) or "complete"
+                op_names = [
+                    tc.get("function", {}).get("name")
+                    for tc in tool_calls
+                    if isinstance(tc, Mapping)
+                    and isinstance(tc.get("function"), Mapping)
+                    and isinstance(tc["function"].get("name"), str)
+                ]
+                op_name = op_names[0] if op_names else "complete"
                 turns.append({
                     "turn_index": len(turns),
                     "message_index": idx,
@@ -665,6 +672,9 @@ class TinkerAdapter:
                     "target_action_tokens": target_action_tokens,
                     "is_tool_call": bool(tool_calls),
                     "operation": op_name,
+                    "operations": op_names,
+                    "tool_call_count": len(tool_calls),
+                    "is_parallel_tool_call": len(tool_calls) > 1,
                 })
         return turns
 
@@ -797,6 +807,12 @@ class TinkerAdapter:
             "generated_tokens": len(z_tokens),
             "sampler_revision": revision,
             "operation": turn_target.get("operation"),
+            "operations": list(
+                turn_target.get("operations")
+                or ([turn_target["operation"]] if turn_target.get("is_tool_call") and turn_target.get("operation") else [])
+            ),
+            "tool_call_count": int(turn_target.get("tool_call_count", 1 if turn_target.get("is_tool_call") else 0)),
+            "is_parallel_tool_call": bool(turn_target.get("is_parallel_tool_call", False)),
             "is_tool_call": bool(turn_target.get("is_tool_call")),
             "turn_index": turn_target.get("turn_index", 0),
             "token_categories": {
@@ -976,6 +992,12 @@ class TinkerAdapter:
                     "is_target_anchor": True,
                     "turn_index": turn_target.get("turn_index", 0),
                     "operation": turn_target.get("operation"),
+                    "operations": list(
+                        turn_target.get("operations")
+                        or ([turn_target["operation"]] if turn_target.get("is_tool_call") and turn_target.get("operation") else [])
+                    ),
+                    "tool_call_count": int(turn_target.get("tool_call_count", 1 if turn_target.get("is_tool_call") else 0)),
+                    "is_parallel_tool_call": bool(turn_target.get("is_parallel_tool_call", False)),
                     "is_tool_call": bool(turn_target.get("is_tool_call")),
                 }
 
