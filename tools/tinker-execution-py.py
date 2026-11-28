@@ -36,6 +36,15 @@ from tinker_sql.execution import (  # noqa: E402
     export_sql_example,
     prepare_sql_task,
 )
+from tinker_multilang.execution import (  # noqa: E402
+    TINKER_MULTILANG_EXECUTION_SCHEMA,
+    audit_multilang_conversation,
+    audit_multilang_supervision,
+    create_multilang_session,
+    export_multilang_example,
+    is_multilang_language,
+    prepare_multilang_task,
+)
 
 
 def _is_sql_task(task: Any) -> bool:
@@ -69,6 +78,14 @@ def _cache_prepared(input_key: str, prepared: dict[str, Any]) -> dict[str, Any]:
     return lightweight
 
 
+def _task_language(task: Any) -> str:
+    if not isinstance(task, dict):
+        return "py"
+    inner = task.get("task") if isinstance(task.get("task"), dict) else task
+    lang = inner.get("language") or task.get("language")
+    return str(lang) if isinstance(lang, str) and lang else "py"
+
+
 def _prepare_for_session(task: dict[str, Any]) -> dict[str, Any]:
     key = _key_of(task)
     cached = _prepared_cache.get(key)
@@ -77,6 +94,8 @@ def _prepare_for_session(task: dict[str, Any]) -> dict[str, Any]:
     if _is_sql_task(task):
         inner = task.get("task") if isinstance(task.get("task"), dict) else task
         prepared = prepare_sql_task(inner, trace_format="actions-only")
+    elif is_multilang_language(_task_language(task)):
+        prepared = prepare_multilang_task(task, trace_format="actions-only", verify_native=False)
     else:
         prepared = prepare_python_task(task, trace_format="actions-only")
     return _cache_prepared(key, prepared)
@@ -92,7 +111,8 @@ def _get_session(session_id: Any) -> Any:
 def dispatch(request: dict[str, Any]) -> Any:
     op = request.get("op")
     if op == "health":
-        if request.get("language") == "sql":
+        lang = request.get("language")
+        if lang == "sql":
             import sqlite3
 
             return {
@@ -100,7 +120,18 @@ def dispatch(request: dict[str, Any]) -> Any:
                 "python": platform.python_version(),
                 "sqlite": sqlite3.sqlite_version,
             }
-        return {"schema": TINKER_PY_EXECUTION_SCHEMA, "python": platform.python_version()}
+        if is_multilang_language(lang):
+            return {
+                "schema": TINKER_MULTILANG_EXECUTION_SCHEMA,
+                "language": lang,
+                "languages": ["java", "rust", "c"],
+                "python": platform.python_version(),
+            }
+        return {
+            "schema": TINKER_PY_EXECUTION_SCHEMA,
+            "languages": ["py", "sql", "java", "rust", "c"],
+            "python": platform.python_version(),
+        }
 
     if op == "export":
         trace_format = request.get("traceFormat") or "compact"
@@ -117,6 +148,15 @@ def dispatch(request: dict[str, Any]) -> Any:
             )
             return exported
         key = _key_of(task)
+        if is_multilang_language(_task_language(task)):
+            exported = export_multilang_example(
+                task,
+                trace_format=trace_format,
+                reasoning_channel=reasoning_channel,
+            )
+            prepared_cached = prepare_multilang_task(exported["task"], trace_format="actions-only", verify_native=False)
+            _cache_prepared(key, prepared_cached)
+            return exported
         prepared = prepare_python_task(task, trace_format=trace_format)
         _cache_prepared(key, prepared)
         messages = readable_messages_from_python(
@@ -169,25 +209,34 @@ def dispatch(request: dict[str, Any]) -> Any:
     if op == "audit":
         tasks = request.get("tasks") or []
         opts = request.get("options") or {}
-        sql_tasks = [t for t in tasks if _is_sql_task(t)]
-        py_tasks = [t for t in tasks if not _is_sql_task(t)]
-        if sql_tasks and not py_tasks:
-            return audit_sql_supervision(sql_tasks, opts)
-        if py_tasks and not sql_tasks:
-            return audit_python_supervision(py_tasks, opts)
         if not tasks:
             return audit_python_supervision([], opts)
-        py_res = audit_python_supervision(py_tasks, opts)
-        sql_res = audit_sql_supervision(sql_tasks, opts)
+        sql_tasks = [t for t in tasks if _is_sql_task(t)]
+        ml_tasks = [t for t in tasks if not _is_sql_task(t) and is_multilang_language(_task_language(t))]
+        py_tasks = [t for t in tasks if not _is_sql_task(t) and not is_multilang_language(_task_language(t))]
+        results: list[dict[str, Any]] = []
+        if py_tasks:
+            results.append(audit_python_supervision(py_tasks, opts))
+        if sql_tasks:
+            results.append(audit_sql_supervision(sql_tasks, opts))
+        if ml_tasks:
+            results.append(audit_multilang_supervision(ml_tasks, opts))
+        if len(results) == 1:
+            return results[0]
+        combined_rows: list[Any] = []
+        combined_pairs: list[Any] = []
+        for res in results:
+            combined_rows.extend(res.get("rows", []))
+            combined_pairs.extend(res.get("causalPairs", []))
         return {
-            **py_res,
-            "valid": bool(py_res.get("valid") and sql_res.get("valid")),
-            "success": bool(py_res.get("success") and sql_res.get("success")),
-            "allReplayed": bool(py_res.get("allReplayed") and sql_res.get("allReplayed")),
+            **results[0],
+            "valid": all(bool(r.get("valid")) for r in results),
+            "success": all(bool(r.get("success")) for r in results),
+            "allReplayed": all(bool(r.get("allReplayed")) for r in results),
             "inputTasks": len(tasks),
-            "sampleTasks": py_res.get("sampleTasks", 0) + sql_res.get("sampleTasks", 0),
-            "rows": [*py_res.get("rows", []), *sql_res.get("rows", [])],
-            "causalPairs": [*py_res.get("causalPairs", []), *sql_res.get("causalPairs", [])],
+            "sampleTasks": sum(r.get("sampleTasks", 0) for r in results),
+            "rows": combined_rows,
+            "causalPairs": combined_pairs,
         }
 
     if op == "start":
@@ -195,7 +244,12 @@ def dispatch(request: dict[str, Any]) -> Any:
             raise RuntimeError("Too many live execution sessions")
         task = request.get("task")
         prepared = _prepare_for_session(task)
-        live = create_sql_session(prepared) if _is_sql_task(task) else create_python_session(prepared)
+        if _is_sql_task(task):
+            live = create_sql_session(prepared)
+        elif is_multilang_language(_task_language(task)):
+            live = create_multilang_session(prepared)
+        else:
+            live = create_python_session(prepared)
         session_id = str(uuid.uuid4())
         _sessions[session_id] = live
         return {"sessionId": session_id, "messages": live.messages}

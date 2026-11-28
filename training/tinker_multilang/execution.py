@@ -1,0 +1,3599 @@
+"""Multi-language native execution runtime, succinct semantic trace export,
+live grading session, and supervision audit for Java, Rust, and C.
+
+Integrates seamlessly with tools/tinker-execution-py.py, training/tinker_js/runner.py,
+and training/tinker_js/metrics.py using the exact pre-exported JSONL + live bridge wire protocol.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+from typing import Any
+
+from tinker_py.codec import decode_readable, describe_graph, encode_readable, realize_graph
+from tinker_py.execution import (
+    PY_HOST_OPERATIONS,
+    StatefulVirtualWorld,
+    TINKER_REASONING_CHANNELS,
+    TINKER_TRACE_FORMATS,
+    assistant_thinking_text,
+    assistant_visible_text,
+    canonicalize_operation_name,
+    is_commutative_read_call,
+    is_stateful_world_operation,
+    parse_student_action,
+    _audit_causal_prefix_pair,
+    _expected_arguments_match,
+    _external_effects_only,
+    _initial_prefix_length,
+)
+
+from .codebase import (
+    ADAPTIVE_MANIFEST_FILE_THRESHOLD,
+    CODE_LIST_OPERATION,
+    CODE_LIST_TOOL_SPEC,
+    CODE_LOAD_OPERATION,
+    CODE_SEARCH_OPERATION,
+    CODE_SEARCH_TOOL_SPEC,
+    MULTILANG_CODE_LOAD_TOOL_DESCRIPTION,
+    is_multifile_task,
+    normalize_codebase_files,
+    normalized_multilang_multifile_hash,
+    normalized_multilang_source_digest,
+    render_multilang_manifest,
+    serve_code_list,
+    serve_code_search,
+    serve_multilang_code_load,
+)
+from .tracers import (
+    C_TRACE_HEADER,
+    JAVA_TRACE_HELPER_CLASS,
+    RUST_TRACE_MODULE,
+    instrument_c_source,
+    instrument_java_source,
+    instrument_rust_source,
+    parse_trace_turns,
+)
+
+MULTILANG_LANGUAGES = ("java", "rust", "c")
+TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
+
+_LANG_LABELS = {"java": "Java", "rust": "Rust", "c": "C"}
+_LANG_FENCES = {"java": "java", "rust": "rust", "c": "c"}
+
+
+def is_multilang_language(lang: Any) -> bool:
+    return isinstance(lang, str) and lang in MULTILANG_LANGUAGES
+
+
+def _demand(condition: bool, message: str) -> None:
+    if not condition:
+        raise TypeError(message)
+
+
+def _json_compact(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _sha256(value: Any) -> str:
+    text = value if isinstance(value, str) else _json_compact(value)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _validate_trace_format(trace_format: str) -> str:
+    _demand(trace_format in TINKER_TRACE_FORMATS, "traceFormat must be full, compact, or actions-only")
+    return trace_format
+
+
+def _validate_reasoning_channel(channel: str) -> str:
+    _demand(channel in TINKER_REASONING_CHANNELS, "reasoningChannel must be thinking or text")
+    return channel
+
+
+# ---------------------------------------------------------------------------
+# Public Source Tool Scanner (strictly from public source, NEVER from fixture)
+# ---------------------------------------------------------------------------
+
+_JAVA_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bHost\.envGet\s*\("), "env.get"),
+    (re.compile(r"\bHost\.fsReadText\s*\("), "fs.readText"),
+    (re.compile(r"\bHost\.fsWriteText\s*\("), "fs.writeText"),
+    (re.compile(r"\bHost\.fsExists\s*\("), "fs.exists"),
+    (re.compile(r"\bHost\.kvGet\s*\("), "kv.get"),
+    (re.compile(r"\bHost\.kvSet\s*\("), "kv.set"),
+    (re.compile(r"\bHost\.http(?:Get|Request)\s*\("), "http.request"),
+]
+
+_RUST_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bhost::env_get\s*\("), "env.get"),
+    (re.compile(r"\bhost::fs_read_text\s*\("), "fs.readText"),
+    (re.compile(r"\bhost::fs_write_text\s*\("), "fs.writeText"),
+    (re.compile(r"\bhost::fs_exists\s*\("), "fs.exists"),
+    (re.compile(r"\bhost::kv_get\s*\("), "kv.get"),
+    (re.compile(r"\bhost::kv_set\s*\("), "kv.set"),
+    (re.compile(r"\bhost::http_(?:get|request)\s*\("), "http.request"),
+]
+
+_C_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bhost_env_get\s*\("), "env.get"),
+    (re.compile(r"\bhost_fs_read_text\s*\("), "fs.readText"),
+    (re.compile(r"\bhost_fs_write_text\s*\("), "fs.writeText"),
+    (re.compile(r"\bhost_fs_exists\s*\("), "fs.exists"),
+    (re.compile(r"\bhost_kv_get\s*\("), "kv.get"),
+    (re.compile(r"\bhost_kv_set\s*\("), "kv.set"),
+    (re.compile(r"\bhost_http_(?:get|request)\s*\("), "http.request"),
+]
+
+
+def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
+    patterns = (
+        _JAVA_HOST_PATTERNS
+        if language == "java"
+        else (_RUST_HOST_PATTERNS if language == "rust" else _C_HOST_PATTERNS)
+    )
+    ops: set[str] = set()
+    for rx, op in patterns:
+        if rx.search(source):
+            ops.add(op)
+    return sorted(ops)
+
+
+def _uses_host_rpc(sources: list[str], language: str) -> bool:
+    return any(bool(_scan_multilang_source_tools(s, language)) for s in sources)
+
+
+# ---------------------------------------------------------------------------
+# System Prompts & Tool Declarations
+# ---------------------------------------------------------------------------
+
+def _build_multilang_system_prompt(
+    language: str,
+    operations: list[str],
+    *,
+    multifile: bool = False,
+    execution_kind: str = "function",
+    world_mode: str = "scripted",
+) -> str:
+    label = _LANG_LABELS[language]
+    if execution_kind == "cli":
+        base = (
+            f"Execute the supplied {label} CLI program directly and accurately.\n"
+            "- Never invoke undeclared tools or attempt to run the program via an external shell or compiler.\n"
+            "- When execution finishes, end with one JSON completion in a ```json code fence (or bare JSON):\n"
+            '  {"kind":"cli","exitCode":0,"stdout":"...","stderr":"..."}\n'
+            '  ({"type":"complete","kind":"cli","exitCode":0,"stdout":"...","stderr":"..."} is also accepted.)\n'
+            "- Report the exact integer exitCode, exact stdout string, and exact stderr string produced by running the compiled program with the given argv and stdin."
+        )
+    else:
+        throw_hint = (
+            'Standard exceptions use {"name":"IllegalArgumentException","message":"..."}.'
+            if language == "java"
+            else (
+                'Panics use {"name":"Panic","message":"..."}.'
+                if language == "rust"
+                else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+            )
+        )
+        base = (
+            f"Execute the supplied {label} program directly and accurately.\n"
+            "- Never invoke undeclared tools or attempt to run the program via an external shell or compiler.\n"
+            "- When execution finishes, end with one JSON completion in a ```json code fence (or bare JSON):\n"
+            '  {"type":"complete","kind":"return"|"throw","arguments":[final input args],"value":resultOrError}\n'
+            f'- Final "arguments" must reflect all in-place input mutations. {throw_hint}'
+        )
+
+    extra: list[str] = []
+    if operations:
+        extra.append(
+            '- Only invoke tools explicitly declared in tool_declare with {"arguments":[...]} in exact execution order '
+            "for external calls made by the program; never invent observations. Independent commutative reads in the same epoch may be batched in parallel."
+        )
+    if world_mode == "stateful":
+        extra.append(
+            "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
+        )
+    if any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
+        if language == "java":
+            extra.append(
+                "- Host I/O mappings: Host.envGet(k)->env.get([k]), Host.fsReadText(p)->fs.readText([p]), "
+                "Host.fsWriteText(p,t)->fs.writeText([p,t]), Host.fsExists(p)->fs.exists([p]), "
+                "Host.kvGet(k)->kv.get([k]), Host.kvSet(k,v)->kv.set([k,v]), "
+                'Host.httpRequest(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "rust":
+            extra.append(
+                "- Host I/O mappings: host::env_get(k)->env.get([k]), host::fs_read_text(p)->fs.readText([p]), "
+                "host::fs_write_text(p,t)->fs.writeText([p,t]), host::fs_exists(p)->fs.exists([p]), "
+                "host::kv_get(k)->kv.get([k]), host::kv_set(k,v)->kv.set([k,v]), "
+                'host::http_request(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        else:
+            extra.append(
+                "- Host I/O mappings: host_env_get(k,...)->env.get([k]), host_fs_read_text(p,...)->fs.readText([p]), "
+                "host_fs_write_text(p,t)->fs.writeText([p,t]), host_fs_exists(p)->fs.exists([p]), "
+                "host_kv_get(k,...)->kv.get([k]), host_kv_set(k,v)->kv.set([k,v]), "
+                'host_http_request(m,u,b,...)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+    if multifile or CODE_LOAD_OPERATION in operations:
+        extra.append(
+            '- Multi-file repository mode: only the entry file is shown initially. Call code.load with '
+            '{"arguments":[{"path":"..."}]} (whole file for small files) or '
+            '{"arguments":[{"path":"...","symbol":"..."}]} (symbol snippet for large files) or '
+            '{"arguments":[{"path":"...","start_line":N,"end_line":M}]} whenever you need code from another file; '
+            "you may batch multiple requests."
+        )
+    return base + ("\n" + "\n".join(extra) if extra else "")
+
+
+def _tool_declaration(operation: str, language: str) -> dict[str, Any]:
+    if operation == CODE_SEARCH_OPERATION:
+        return copy.deepcopy(CODE_SEARCH_TOOL_SPEC)
+    if operation == CODE_LIST_OPERATION:
+        return copy.deepcopy(CODE_LIST_TOOL_SPEC)
+    if operation == CODE_LOAD_OPERATION:
+        return {
+            "type": "function",
+            "function": {
+                "name": CODE_LOAD_OPERATION,
+                "description": MULTILANG_CODE_LOAD_TOOL_DESCRIPTION,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arguments": {
+                            "type": "array",
+                            "description": "One or more code.load request objects ({path, symbol?, start_line?, end_line?}).",
+                        }
+                    },
+                    "required": ["arguments"],
+                },
+            },
+        }
+    spec = PY_HOST_OPERATIONS.get(operation) or PY_HOST_OPERATIONS.get(canonicalize_operation_name(operation))
+    label = _LANG_LABELS[language]
+    desc = spec["description"].replace("Python", label) if spec else f"Invoke {label} external operation {operation}."
+    return {
+        "type": "function",
+        "function": {
+            "name": operation,
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "arguments": {
+                        "type": "array",
+                        "description": f"Ordered arguments passed to {operation}.",
+                    }
+                },
+                "required": ["arguments"],
+            },
+        },
+    }
+
+
+def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
+    tools: set[str] = set()
+    world_mode = prepared.get("worldMode") or (prepared.get("task") or {}).get("worldMode") or "scripted"
+    if world_mode == "stateful":
+        iw = prepared.get("initialWorld") or (prepared.get("task") or {}).get("initialWorld") or {}
+        ew = prepared.get("expectedFinalWorld") or (prepared.get("task") or {}).get("expectedFinalWorld") or {}
+        if "fs" in iw or "fs" in ew:
+            tools.update(("fs.exists", "fs.readText", "fs.writeText"))
+        if "kv" in iw or "kv" in ew:
+            tools.update(("kv.get", "kv.set"))
+        if "env" in iw:
+            tools.add("env.get")
+    declared = prepared.get("declaredTools")
+    if isinstance(declared, list):
+        tools.update(t for t in declared if isinstance(t, str) and t)
+    return tools
+
+
+def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build initial public messages (system, optional tool_declare, user)."""
+    language = prepared["language"]
+    label = _LANG_LABELS[language]
+    fence = _LANG_FENCES[language]
+    execution_kind = prepared.get("executionKind") or "function"
+    world_mode = prepared.get("worldMode") or "scripted"
+    extra_tools = _stateful_world_tools(prepared)
+
+    if is_multifile_task(prepared):
+        files = prepared["files"]
+        entry_file = prepared["entryFile"]
+        loaded_files = prepared.get("initialLoadedFiles") or [entry_file]
+        op_set: set[str] = {CODE_LOAD_OPERATION} | extra_tools
+        if len(files) > ADAPTIVE_MANIFEST_FILE_THRESHOLD or (prepared.get("task") or {}).get("enableCodeSearch"):
+            op_set.update({CODE_SEARCH_OPERATION, CODE_LIST_OPERATION})
+        for src in files.values():
+            op_set.update(_scan_multilang_source_tools(src, language))
+        operations = sorted(op_set)
+        manifest = render_multilang_manifest(files, entry_file, loaded_files, language=language)
+        parts = [
+            f"Execute this multi-file {label} CLI repository:"
+            if execution_kind == "cli"
+            else f"Execute this multi-file {label} repository:",
+            manifest,
+            f"Loaded entry file ({entry_file}):",
+            f"```{fence}\n{files[entry_file]}\n```",
+        ]
+        for extra_path in loaded_files:
+            if extra_path != entry_file and extra_path in files:
+                parts.append(f"Loaded file ({extra_path}):")
+                parts.append(f"```{fence}\n{files[extra_path]}\n```")
+        if execution_kind == "cli":
+            parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
+            parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
+        else:
+            parts.append(
+                f"Entry: {prepared['entry']} in {entry_file} with arguments "
+                + _json_compact(encode_readable(prepared["args"]))
+            )
+        system_prompt = _build_multilang_system_prompt(
+            language,
+            operations,
+            multifile=True,
+            execution_kind=execution_kind,
+            world_mode=world_mode,
+        )
+    else:
+        scanned_ops = _scan_multilang_source_tools(prepared["source"], language)
+        operations = sorted(set(scanned_ops) | extra_tools)
+        if execution_kind == "cli":
+            parts = [
+                f"Execute this {label} CLI program:",
+                f"```{fence}\n{prepared['source']}\n```",
+                "Command argv: " + _json_compact(prepared.get("argv") or []),
+                "Stdin: " + _json_compact(prepared.get("stdin") or ""),
+            ]
+        else:
+            parts = [
+                f"Execute this {label} program:",
+                f"```{fence}\n{prepared['source']}\n```",
+                f"Entry: {prepared['entry']} with arguments " + _json_compact(encode_readable(prepared["args"])),
+            ]
+        system_prompt = _build_multilang_system_prompt(
+            language,
+            operations,
+            multifile=False,
+            execution_kind=execution_kind,
+            world_mode=world_mode,
+        )
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    if operations:
+        tools = [_tool_declaration(op, language) for op in operations]
+        messages.append({"role": "tool_declare", "content": _json_compact(tools)})
+    messages.append({"role": "user", "content": "\n".join(parts)})
+    return messages
+
+
+# ---------------------------------------------------------------------------
+# Task Normalization
+# ---------------------------------------------------------------------------
+
+def _normalize_world(raw: Any, *, allow_env: bool = True) -> dict[str, Any] | None:
+    if raw is None:
+        return None
+    _demand(isinstance(raw, dict), "World spec must be a dict")
+    out: dict[str, Any] = {}
+    if "fs" in raw and raw["fs"] is not None:
+        _demand(isinstance(raw["fs"], dict), "World fs must be a dict")
+        out["fs"] = {str(k): str(v) for k, v in raw["fs"].items()}
+    if "kv" in raw and raw["kv"] is not None:
+        _demand(isinstance(raw["kv"], dict), "World kv must be a dict")
+        out["kv"] = {str(k): copy.deepcopy(v) for k, v in raw["kv"].items()}
+    if allow_env and "env" in raw and raw["env"] is not None:
+        _demand(isinstance(raw["env"], dict), "World env must be a dict")
+        out["env"] = {str(k): str(v) for k, v in raw["env"].items() if v is not None}
+    return out
+
+
+def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
+    _demand(isinstance(input_task, dict), "Task must be a dict")
+    task_id = input_task.get("id")
+    family = input_task.get("family")
+    language = input_task.get("language")
+    _demand(isinstance(task_id, str) and 0 < len(task_id) <= 256, "Task id required")
+    _demand(isinstance(family, str) and len(family) > 0, "Source family required")
+    _demand(is_multilang_language(language), f"Unsupported language: {language!r}")
+
+    execution_kind = input_task.get("executionKind", "function")
+    _demand(execution_kind in ("function", "cli"), "executionKind must be function or cli")
+    world_mode = input_task.get("worldMode", "scripted")
+    _demand(world_mode in ("scripted", "stateful"), "worldMode must be scripted or stateful")
+
+    initial_world = _normalize_world(input_task.get("initialWorld"), allow_env=True)
+    expected_final_world = _normalize_world(input_task.get("expectedFinalWorld"), allow_env=False)
+    declared_tools_raw = input_task.get("declaredTools")
+    declared_tools = list(declared_tools_raw) if isinstance(declared_tools_raw, list) else None
+
+    argv: list[str] | None = None
+    stdin = ""
+    expected_cli: dict[str, Any] | None = None
+    if execution_kind == "cli":
+        argv_raw = input_task.get("argv", [])
+        _demand(isinstance(argv_raw, list) and all(isinstance(a, str) for a in argv_raw), "CLI argv must be list[str]")
+        argv = list(argv_raw)
+        stdin = str(input_task.get("stdin", ""))
+        if isinstance(input_task.get("expectedCli"), dict):
+            ec = input_task["expectedCli"]
+            expected_cli = {
+                "exitCode": int(ec.get("exitCode", 0)),
+                "stdout": str(ec.get("stdout", "")),
+                "stderr": str(ec.get("stderr", "")),
+            }
+
+    multifile = is_multifile_task(input_task)
+    norm_files: dict[str, str] | None = None
+    norm_entry_file: str | None = None
+    norm_initial_loaded: list[str] | None = None
+    if multifile:
+        entry_file_raw = input_task.get("entryFile")
+        _demand(isinstance(entry_file_raw, str) and len(entry_file_raw) > 0, "entryFile required for multi-file task")
+        norm_files, norm_entry_file, norm_initial_loaded = normalize_codebase_files(
+            input_task["files"],
+            entry_file_raw,
+            input_task.get("initialLoadedFiles"),
+        )
+        source = norm_files[norm_entry_file]
+        source_hash = normalized_multilang_multifile_hash(norm_files, norm_entry_file)
+    else:
+        source = input_task.get("source")
+        _demand(isinstance(source, str) and 0 < len(source) <= 262144, "Bounded source required")
+        source_hash = normalized_multilang_source_digest(source)
+
+    default_entry = "main" if execution_kind == "cli" else ("Solution.run" if language == "java" else "run")
+    entry = input_task.get("entry", default_entry)
+    _demand(isinstance(entry, str) and len(entry) > 0, "Entry required")
+
+    args = decode_readable(input_task.get("args", []))
+    _demand(isinstance(args, list) and len(args) <= 32, "At most 32 input arguments supported")
+
+    expected_outcome: dict[str, Any] | None = None
+    if isinstance(input_task.get("expectedOutcome"), dict):
+        eo = input_task["expectedOutcome"]
+        _demand(eo.get("kind") in ("return", "throw"), "Invalid expectedOutcome kind")
+        eo_args = decode_readable(eo["arguments"]) if "arguments" in eo else copy.deepcopy(args)
+        eo_val = decode_readable(eo.get("value"))
+        expected_outcome = {"kind": eo["kind"], "graph": describe_graph([*eo_args, eo_val])}
+
+    fixture_raw = input_task.get("fixture") or {}
+    _demand(isinstance(fixture_raw, dict), "Fixture must be a dict")
+    calls_raw = copy.deepcopy(fixture_raw.get("calls") or [])
+    decoded_calls: list[dict[str, Any]] = []
+    for call in calls_raw:
+        _demand(isinstance(call, dict) and isinstance(call.get("operation"), str), "Invalid fixture call")
+        c_args = decode_readable(call.get("arguments", []))
+        _demand(isinstance(c_args, list), "Fixture call arguments must be a list")
+        c_status = call.get("status", "fulfilled")
+        _demand(c_status in ("fulfilled", "rejected"), "Fixture status must be fulfilled or rejected")
+        c_result = decode_readable(call.get("result"))
+        decoded_calls.append({
+            "operation": call["operation"],
+            "arguments": c_args,
+            "argumentGraph": describe_graph(c_args),
+            "status": c_status,
+            "result": c_result,
+        })
+
+    timeout_ms = int(input_task.get("timeoutMs", 15000))
+    _demand(0 < timeout_ms <= 60_000, "Invalid timeoutMs")
+
+    arg_types = list(input_task["argTypes"]) if isinstance(input_task.get("argTypes"), list) else None
+    return_type = str(input_task["returnType"]) if isinstance(input_task.get("returnType"), str) else None
+    batch_reads = bool(input_task.get("batchCommutativeReads", False))
+    code_load_plan = input_task.get("codeLoadPlan") if isinstance(input_task.get("codeLoadPlan"), list) else None
+
+    canonical_task: dict[str, Any] = {
+        **copy.deepcopy(input_task),
+        "id": task_id,
+        "family": family,
+        "source": source,
+        "entry": entry,
+        "language": language,
+        "args": encode_readable(args),
+        "fixture": {
+            "calls": [
+                {
+                    "operation": c["operation"],
+                    "arguments": encode_readable(c["arguments"]),
+                    "status": c["status"],
+                    "result": encode_readable(c["result"], allow_exceptions=True),
+                }
+                for c in decoded_calls
+            ]
+        },
+        "timeoutMs": timeout_ms,
+    }
+    if execution_kind != "function":
+        canonical_task["executionKind"] = execution_kind
+        canonical_task["argv"] = argv
+        canonical_task["stdin"] = stdin
+        if expected_cli is not None:
+            canonical_task["expectedCli"] = expected_cli
+    if world_mode != "scripted":
+        canonical_task["worldMode"] = world_mode
+    if initial_world is not None:
+        canonical_task["initialWorld"] = copy.deepcopy(initial_world)
+    if expected_final_world is not None:
+        canonical_task["expectedFinalWorld"] = copy.deepcopy(expected_final_world)
+    if declared_tools is not None:
+        canonical_task["declaredTools"] = declared_tools
+    if arg_types is not None:
+        canonical_task["argTypes"] = arg_types
+    if return_type is not None:
+        canonical_task["returnType"] = return_type
+    if batch_reads:
+        canonical_task["batchCommutativeReads"] = True
+    if multifile:
+        assert norm_files is not None and norm_entry_file is not None and norm_initial_loaded is not None
+        canonical_task["files"] = norm_files
+        canonical_task["entryFile"] = norm_entry_file
+        if "initialLoadedFiles" in input_task or norm_initial_loaded != [norm_entry_file]:
+            canonical_task["initialLoadedFiles"] = norm_initial_loaded
+
+    out: dict[str, Any] = {
+        "id": task_id,
+        "family": family,
+        "language": language,
+        "sourceHash": source_hash,
+        "source": source,
+        "entry": entry,
+        "args": args,
+        "argTypes": arg_types,
+        "returnType": return_type,
+        "fixture": {"calls": decoded_calls},
+        "executionKind": execution_kind,
+        "worldMode": world_mode,
+        "batchCommutativeReads": batch_reads,
+        "codeLoadPlan": code_load_plan,
+        "timeoutMs": timeout_ms,
+        "task": canonical_task,
+    }
+    if execution_kind == "cli":
+        out["argv"] = argv
+        out["stdin"] = stdin
+        if expected_cli is not None:
+            out["expectedCli"] = expected_cli
+    if initial_world is not None:
+        out["initialWorld"] = initial_world
+    if expected_final_world is not None:
+        out["expectedFinalWorld"] = expected_final_world
+    if declared_tools is not None:
+        out["declaredTools"] = declared_tools
+    if expected_outcome is not None:
+        out["expectedOutcome"] = expected_outcome
+    if multifile:
+        out["files"] = norm_files
+        out["entryFile"] = norm_entry_file
+        out["initialLoadedFiles"] = norm_initial_loaded
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Host RPC Broker (JSON-over-pipe, works for Java, Rust, C)
+# ---------------------------------------------------------------------------
+
+class _HostRpcBroker:
+    """Serves deterministic host I/O RPC requests from a native child process over OS pipes."""
+
+    def __init__(
+        self,
+        *,
+        world_mode: str,
+        initial_world: dict[str, Any] | None,
+        fixture_calls: list[dict[str, Any]],
+        trace_file: Path | None,
+    ) -> None:
+        self._is_stateful = world_mode == "stateful"
+        self._world = StatefulVirtualWorld(initial_world or {}) if self._is_stateful else None
+        self._scripted_calls = [
+            c for c in fixture_calls if not (self._is_stateful and is_stateful_world_operation(c["operation"]))
+        ]
+        self._scripted_idx = 0
+        self._trace_file = trace_file
+        self.effects: list[dict[str, Any]] = []
+        self.recorded_calls: list[dict[str, Any]] = []
+        self.error: Exception | None = None
+        self._call_seq = 0
+
+    def _emit_turn_split(self) -> None:
+        if self._trace_file is not None:
+            with self._trace_file.open("a", encoding="utf-8") as fh:
+                fh.write('{"ev":"turn_split"}\n')
+                fh.flush()
+
+    def handle_request(self, req: dict[str, Any]) -> dict[str, Any]:
+        op = canonicalize_operation_name(req.get("op"))
+        args = req.get("args")
+        if not isinstance(op, str) or not isinstance(args, list):
+            raise TypeError(f"Malformed host RPC request: {req!r}")
+        # Flush a turn_split BEFORE returning observation to guest so trace stays strictly causal.
+        self._emit_turn_split()
+
+        if self._is_stateful and self._world is not None and is_stateful_world_operation(op):
+            status, value = self._world.execute(op, args)
+        else:
+            if self._scripted_idx >= len(self._scripted_calls):
+                raise RuntimeError(f"Unexpected external call {op}({args!r}): scripted fixture exhausted")
+            exp = self._scripted_calls[self._scripted_idx]
+            exp_op = canonicalize_operation_name(exp["operation"])
+            actual_graph = describe_graph(args)
+            if exp_op != op or not _expected_arguments_match(op, args, actual_graph, exp):
+                raise RuntimeError(
+                    f"External call mismatch at #{self._scripted_idx}: got {op}({args!r}), expected {exp_op}({exp['arguments']!r})"
+                )
+            self._scripted_idx += 1
+            status = exp["status"]
+            value = exp["result"]
+
+        call_id = self._call_seq
+        self._call_seq += 1
+        arg_graph = describe_graph(args)
+        self.effects.append({
+            "kind": "dispatch",
+            "call": call_id,
+            "operation": op,
+            "arguments": arg_graph,
+        })
+        self.effects.append({
+            "kind": "settlement",
+            "call": call_id,
+            "operation": op,
+            "status": status,
+            "result": describe_graph([value], allow_exceptions=True),
+        })
+        self.recorded_calls.append({
+            "operation": op,
+            "arguments": copy.deepcopy(args),
+            "argumentGraph": arg_graph,
+            "status": status,
+            "result": copy.deepcopy(value),
+        })
+        return {"status": status, "value": encode_readable(value, allow_exceptions=True)}
+
+    def snapshot(self) -> dict[str, Any] | None:
+        return self._world.snapshot() if self._world is not None else None
+
+
+def _run_binary_with_rpc(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    stdin_text: str,
+    timeout_s: float,
+    extra_env: dict[str, str],
+    broker: _HostRpcBroker,
+) -> subprocess.CompletedProcess[str]:
+    req_r, req_w = os.pipe()
+    resp_r, resp_w = os.pipe()
+    env = {
+        **os.environ,
+        **extra_env,
+        "TINKER_HOST_REQ_FD": str(req_w),
+        "TINKER_HOST_RESP_FD": str(resp_r),
+    }
+
+    def _serve() -> None:
+        try:
+            with os.fdopen(req_r, "r", encoding="utf-8") as fr, os.fdopen(resp_w, "w", encoding="utf-8") as fw:
+                for line in fr:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        req = json.loads(line)
+                        resp = broker.handle_request(req)
+                    except Exception as exc:
+                        broker.error = exc
+                        resp = {"status": "rejected", "value": {"name": type(exc).__name__, "message": str(exc)}}
+                    fw.write(_json_compact(resp) + "\n")
+                    fw.flush()
+        except Exception as exc:
+            if broker.error is None:
+                broker.error = exc
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        pass_fds=(req_w, resp_r),
+    )
+    os.close(req_w)
+    os.close(resp_r)
+
+    server = threading.Thread(target=_serve, daemon=True)
+    server.start()
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        server.join(timeout=1.0)
+        raise RuntimeError(f"Native execution timed out after {timeout_s:g}s")
+    server.join(timeout=2.0)
+    if broker.error is not None:
+        raise RuntimeError(f"Host RPC error: {broker.error}") from broker.error
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+# ---------------------------------------------------------------------------
+# Java Compilation, Host Shim & Harness
+# ---------------------------------------------------------------------------
+
+JAVA_HOST_SHIM = r"""
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+public final class Host {
+    private static BufferedWriter reqOut;
+    private static BufferedReader respIn;
+
+    private static synchronized void init() {
+        if (reqOut != null) return;
+        try {
+            String rfd = System.getenv("TINKER_HOST_REQ_FD");
+            String pfd = System.getenv("TINKER_HOST_RESP_FD");
+            reqOut = new BufferedWriter(new OutputStreamWriter(new FileOutputStream("/proc/self/fd/" + rfd), StandardCharsets.UTF_8));
+            respIn = new BufferedReader(new InputStreamReader(new FileInputStream("/proc/self/fd/" + pfd), StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            throw new RuntimeException("Host RPC init failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static synchronized Object rpc(String op, Object... args) {
+        init();
+        try {
+            StringBuilder sb = new StringBuilder();
+            sb.append("{\"op\":").append(__TinkerJson.stringify(op)).append(",\"args\":[");
+            for (int i = 0; i < args.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(__TinkerJson.stringify(args[i]));
+            }
+            sb.append("]}");
+            reqOut.write(sb.toString());
+            reqOut.newLine();
+            reqOut.flush();
+            String line = respIn.readLine();
+            if (line == null) throw new RuntimeException("Host RPC closed");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> resp = (Map<String, Object>) __TinkerJson.parse(line);
+            String status = String.valueOf(resp.get("status"));
+            Object val = resp.get("value");
+            if (!"fulfilled".equals(status)) {
+                String msg = val instanceof Map ? String.valueOf(((Map<?, ?>) val).get("message")) : String.valueOf(val);
+                throw new RuntimeException(msg);
+            }
+            return val;
+        } catch (RuntimeException re) {
+            throw re;
+        } catch (Exception e) {
+            throw new RuntimeException("Host RPC failed: " + e.getMessage(), e);
+        }
+    }
+
+    public static String envGet(String key) {
+        Object v = rpc("env.get", key);
+        return v == null ? null : String.valueOf(v);
+    }
+
+    public static String fsReadText(String path) {
+        Object v = rpc("fs.readText", path);
+        return v == null ? null : String.valueOf(v);
+    }
+
+    public static void fsWriteText(String path, String text) {
+        rpc("fs.writeText", path, text);
+    }
+
+    public static boolean fsExists(String path) {
+        return Boolean.TRUE.equals(rpc("fs.exists", path));
+    }
+
+    public static String kvGet(String key) {
+        Object v = rpc("kv.get", key);
+        return v == null ? null : String.valueOf(v);
+    }
+
+    public static void kvSet(String key, String value) {
+        rpc("kv.set", key, value);
+    }
+
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> httpRequest(String method, String url, String body) {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("method", method);
+        req.put("url", url);
+        if (body != null && !body.isEmpty()) req.put("body", body);
+        Object v = rpc("http.request", req);
+        return (Map<String, Object>) v;
+    }
+
+    public static Map<String, Object> httpGet(String url) {
+        return httpRequest("GET", url, null);
+    }
+}
+""".strip() + "\n"
+
+JAVA_JSON_HELPER = r"""
+import java.util.*;
+
+final class __TinkerJson {
+    private final String s;
+    private int pos;
+    private __TinkerJson(String s) { this.s = s; }
+
+    public static Object parse(String s) {
+        __TinkerJson p = new __TinkerJson(s);
+        Object v = p.readValue();
+        return v;
+    }
+
+    private void skipWs() {
+        while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++;
+    }
+
+    private Object readValue() {
+        skipWs();
+        if (pos >= s.length()) return null;
+        char c = s.charAt(pos);
+        if (c == '"') return readString();
+        if (c == '[') return readArray();
+        if (c == '{') return readObject();
+        if (c == 't') { pos += 4; return Boolean.TRUE; }
+        if (c == 'f') { pos += 5; return Boolean.FALSE; }
+        if (c == 'n') { pos += 4; return null; }
+        return readNumber();
+    }
+
+    private String readString() {
+        pos++;
+        StringBuilder sb = new StringBuilder();
+        while (pos < s.length()) {
+            char c = s.charAt(pos++);
+            if (c == '"') return sb.toString();
+            if (c == '\\' && pos < s.length()) {
+                char e = s.charAt(pos++);
+                switch (e) {
+                    case '"': sb.append('"'); break;
+                    case '\\': sb.append('\\'); break;
+                    case '/': sb.append('/'); break;
+                    case 'n': sb.append('\n'); break;
+                    case 'r': sb.append('\r'); break;
+                    case 't': sb.append('\t'); break;
+                    case 'b': sb.append('\b'); break;
+                    case 'f': sb.append('\f'); break;
+                    case 'u':
+                        sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                        pos += 4;
+                        break;
+                    default: sb.append(e); break;
+                }
+            } else {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private List<Object> readArray() {
+        pos++;
+        List<Object> list = new ArrayList<>();
+        skipWs();
+        if (pos < s.length() && s.charAt(pos) == ']') { pos++; return list; }
+        while (pos < s.length()) {
+            list.add(readValue());
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+            if (pos < s.length() && s.charAt(pos) == ']') { pos++; break; }
+            break;
+        }
+        return list;
+    }
+
+    private Map<String, Object> readObject() {
+        pos++;
+        Map<String, Object> map = new LinkedHashMap<>();
+        skipWs();
+        if (pos < s.length() && s.charAt(pos) == '}') { pos++; return map; }
+        while (pos < s.length()) {
+            skipWs();
+            String k = readString();
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == ':') pos++;
+            Object v = readValue();
+            map.put(k, v);
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+            if (pos < s.length() && s.charAt(pos) == '}') { pos++; break; }
+            break;
+        }
+        return map;
+    }
+
+    private Number readNumber() {
+        int start = pos;
+        if (pos < s.length() && s.charAt(pos) == '-') pos++;
+        while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+        boolean isFloat = false;
+        if (pos < s.length() && s.charAt(pos) == '.') {
+            isFloat = true;
+            pos++;
+            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+        }
+        if (pos < s.length() && (s.charAt(pos) == 'e' || s.charAt(pos) == 'E')) {
+            isFloat = true;
+            pos++;
+            if (pos < s.length() && (s.charAt(pos) == '+' || s.charAt(pos) == '-')) pos++;
+            while (pos < s.length() && Character.isDigit(s.charAt(pos))) pos++;
+        }
+        String tok = s.substring(start, pos);
+        if (isFloat) return Double.parseDouble(tok);
+        long lv = Long.parseLong(tok);
+        if (lv >= Integer.MIN_VALUE && lv <= Integer.MAX_VALUE) return (int) lv;
+        return lv;
+    }
+
+    public static String stringify(Object obj) {
+        if (obj == null) return "null";
+        if (obj instanceof Boolean) return ((Boolean) obj) ? "true" : "false";
+        if (obj instanceof Integer || obj instanceof Long || obj instanceof Short || obj instanceof Byte) {
+            return obj.toString();
+        }
+        if (obj instanceof Double || obj instanceof Float) {
+            double d = ((Number) obj).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d)) return "null";
+            return obj.toString();
+        }
+        if (obj instanceof String) {
+            String str = (String) obj;
+            StringBuilder sb = new StringBuilder(str.length() + 2);
+            sb.append('"');
+            for (int i = 0; i < str.length(); i++) {
+                char c = str.charAt(i);
+                switch (c) {
+                    case '\\': sb.append("\\\\"); break;
+                    case '"': sb.append("\\\""); break;
+                    case '\n': sb.append("\\n"); break;
+                    case '\r': sb.append("\\r"); break;
+                    case '\t': sb.append("\\t"); break;
+                    case '\b': sb.append("\\b"); break;
+                    case '\f': sb.append("\\f"); break;
+                    default:
+                        if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                        else sb.append(c);
+                }
+            }
+            sb.append('"');
+            return sb.toString();
+        }
+        if (obj instanceof int[]) {
+            int[] arr = (int[]) obj;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(arr[i]);
+            }
+            return sb.append(']').toString();
+        }
+        if (obj instanceof long[]) {
+            long[] arr = (long[]) obj;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(arr[i]);
+            }
+            return sb.append(']').toString();
+        }
+        if (obj instanceof double[]) {
+            double[] arr = (double[]) obj;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(stringify(arr[i]));
+            }
+            return sb.append(']').toString();
+        }
+        if (obj instanceof boolean[]) {
+            boolean[] arr = (boolean[]) obj;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(arr[i] ? "true" : "false");
+            }
+            return sb.append(']').toString();
+        }
+        if (obj instanceof Object[]) {
+            Object[] arr = (Object[]) obj;
+            StringBuilder sb = new StringBuilder("[");
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append(',');
+                sb.append(stringify(arr[i]));
+            }
+            return sb.append(']').toString();
+        }
+        if (obj instanceof Collection<?>) {
+            StringBuilder sb = new StringBuilder("[");
+            boolean first = true;
+            for (Object item : (Collection<?>) obj) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(stringify(item));
+            }
+            return sb.append(']').toString();
+        }
+        if (obj instanceof Map<?, ?>) {
+            StringBuilder sb = new StringBuilder("{");
+            boolean first = true;
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) obj).entrySet()) {
+                if (!first) sb.append(',');
+                first = false;
+                sb.append(stringify(String.valueOf(e.getKey()))).append(':').append(stringify(e.getValue()));
+            }
+            return sb.append('}').toString();
+        }
+        return stringify(obj.toString());
+    }
+}
+""".strip() + "\n"
+
+
+def _parse_java_entry_sig(source: str, entry: str) -> tuple[str, str, list[str], str]:
+    """Extract (class_name, method_name, param_types, return_type) from Java source."""
+    if "." in entry:
+        cls_name, method_name = entry.rsplit(".", 1)
+    else:
+        m_cls = re.search(r"\b(?:public\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b", source)
+        cls_name = m_cls.group(1) if m_cls else "Solution"
+        method_name = entry
+    pat = re.compile(
+        r"\bpublic\s+static\s+([A-Za-z0-9_<>, ?\[\].]+?)\s+" + re.escape(method_name) + r"\s*\(([^)]*)\)"
+    )
+    m = pat.search(source)
+    if not m:
+        raise ValueError(f"Could not find `public static ... {method_name}(...)` in Java source")
+    ret_type = m.group(1).strip()
+    params_raw = m.group(2).strip()
+    param_types: list[str] = []
+    if params_raw:
+        # Split top-level commas (outside <...>)
+        depth = 0
+        start = 0
+        parts: list[str] = []
+        for idx, ch in enumerate(params_raw):
+            if ch == "<":
+                depth += 1
+            elif ch == ">":
+                depth -= 1
+            elif ch == "," and depth == 0:
+                parts.append(params_raw[start:idx].strip())
+                start = idx + 1
+        parts.append(params_raw[start:].strip())
+        for p in parts:
+            # Strip trailing param name
+            p = re.sub(r"^final\s+", "", p).strip()
+            m_p = re.match(r"^(.+?)\s+[A-Za-z_][A-Za-z0-9_]*$", p)
+            if not m_p:
+                raise ValueError(f"Unparseable Java parameter: {p!r}")
+            param_types.append(m_p.group(1).strip())
+    return cls_name, method_name, param_types, ret_type
+
+
+def _java_convert_expr(jtype: str, expr: str) -> str:
+    t = re.sub(r"\s+", "", jtype)
+    if t in ("int", "Integer"):
+        return f"((Number) {expr}).intValue()"
+    if t in ("long", "Long"):
+        return f"((Number) {expr}).longValue()"
+    if t in ("double", "Double"):
+        return f"((Number) {expr}).doubleValue()"
+    if t in ("boolean", "Boolean"):
+        return f"((Boolean) {expr}).booleanValue()"
+    if t == "String":
+        return f"({expr} == null ? null : String.valueOf({expr}))"
+    if t == "int[]":
+        return f"toIntArray({expr})"
+    if t == "long[]":
+        return f"toLongArray({expr})"
+    if t == "double[]":
+        return f"toDoubleArray({expr})"
+    if t == "String[]":
+        return f"toStringArray({expr})"
+    if t == "List<Integer>":
+        return f"toIntList({expr})"
+    if t == "List<Long>":
+        return f"toLongList({expr})"
+    if t == "List<String>":
+        return f"toStringList({expr})"
+    if t in ("List<Object>", "List"):
+        return f"toObjList({expr})"
+    if t == "Map<String,Integer>":
+        return f"toStringIntMap({expr})"
+    if t == "Map<String,String>":
+        return f"toStringStringMap({expr})"
+    if t in ("Map<String,Object>", "Map"):
+        return f"toObjMap({expr})"
+    raise ValueError(f"Unsupported Java harness parameter type: {jtype!r}")
+
+
+def _build_java_harness(cls_name: str, method_name: str, param_types: list[str], ret_type: str, pkg_import: str = "") -> str:
+    arg_decls: list[str] = []
+    call_args: list[str] = []
+    post_args: list[str] = []
+    for i, pt in enumerate(param_types):
+        conv = _java_convert_expr(pt, f"rawArgs.get({i})")
+        arg_decls.append(f"        {pt} a{i} = {conv};")
+        call_args.append(f"a{i}")
+        post_args.append(f"a{i}")
+    invoke = f"{cls_name}.{method_name}({', '.join(call_args)})"
+    if ret_type.strip() == "void":
+        call_block = f"            {invoke};\n            retVal = null;"
+    else:
+        call_block = f"            retVal = {invoke};"
+    post_list = ", ".join(post_args)
+    return f"""{pkg_import}import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.util.*;
+
+public final class __TinkerHarness {{
+    @SuppressWarnings("unchecked")
+    private static int[] toIntArray(Object o) {{
+        List<Object> l = (List<Object>) o;
+        int[] a = new int[l.size()];
+        for (int i = 0; i < l.size(); i++) a[i] = ((Number) l.get(i)).intValue();
+        return a;
+    }}
+    @SuppressWarnings("unchecked")
+    private static long[] toLongArray(Object o) {{
+        List<Object> l = (List<Object>) o;
+        long[] a = new long[l.size()];
+        for (int i = 0; i < l.size(); i++) a[i] = ((Number) l.get(i)).longValue();
+        return a;
+    }}
+    @SuppressWarnings("unchecked")
+    private static double[] toDoubleArray(Object o) {{
+        List<Object> l = (List<Object>) o;
+        double[] a = new double[l.size()];
+        for (int i = 0; i < l.size(); i++) a[i] = ((Number) l.get(i)).doubleValue();
+        return a;
+    }}
+    @SuppressWarnings("unchecked")
+    private static String[] toStringArray(Object o) {{
+        List<Object> l = (List<Object>) o;
+        String[] a = new String[l.size()];
+        for (int i = 0; i < l.size(); i++) a[i] = l.get(i) == null ? null : String.valueOf(l.get(i));
+        return a;
+    }}
+    @SuppressWarnings("unchecked")
+    private static List<Integer> toIntList(Object o) {{
+        List<Object> l = (List<Object>) o;
+        List<Integer> r = new ArrayList<>(l.size());
+        for (Object x : l) r.add(((Number) x).intValue());
+        return r;
+    }}
+    @SuppressWarnings("unchecked")
+    private static List<Long> toLongList(Object o) {{
+        List<Object> l = (List<Object>) o;
+        List<Long> r = new ArrayList<>(l.size());
+        for (Object x : l) r.add(((Number) x).longValue());
+        return r;
+    }}
+    @SuppressWarnings("unchecked")
+    private static List<String> toStringList(Object o) {{
+        List<Object> l = (List<Object>) o;
+        List<String> r = new ArrayList<>(l.size());
+        for (Object x : l) r.add(x == null ? null : String.valueOf(x));
+        return r;
+    }}
+    @SuppressWarnings("unchecked")
+    private static List<Object> toObjList(Object o) {{
+        return new ArrayList<>((List<Object>) o);
+    }}
+    @SuppressWarnings("unchecked")
+    private static Map<String, Integer> toStringIntMap(Object o) {{
+        Map<String, Object> m = (Map<String, Object>) o;
+        Map<String, Integer> r = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : m.entrySet()) r.put(e.getKey(), ((Number) e.getValue()).intValue());
+        return r;
+    }}
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> toStringStringMap(Object o) {{
+        Map<String, Object> m = (Map<String, Object>) o;
+        Map<String, String> r = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> e : m.entrySet()) r.put(e.getKey(), e.getValue() == null ? null : String.valueOf(e.getValue()));
+        return r;
+    }}
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> toObjMap(Object o) {{
+        return new LinkedHashMap<>((Map<String, Object>) o);
+    }}
+
+    @SuppressWarnings("unchecked")
+    public static void main(String[] args) throws Exception {{
+        String argsJson = Files.readString(Path.of(System.getenv("TINKER_ARGS_FILE")), StandardCharsets.UTF_8);
+        List<Object> rawArgs = (List<Object>) __TinkerJson.parse(argsJson);
+{chr(10).join(arg_decls)}
+        String kind = "return";
+        Object retVal = null;
+        try {{
+{call_block}
+        }} catch (Throwable t) {{
+            kind = "throw";
+            Map<String, Object> err = new LinkedHashMap<>();
+            err.put("name", t.getClass().getSimpleName());
+            err.put("message", t.getMessage() == null ? "" : t.getMessage());
+            retVal = err;
+        }}
+        Object[] finalArgs = new Object[] {{ {post_list} }};
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("kind", kind);
+        out.put("arguments", finalArgs);
+        out.put("value", retVal);
+        Files.writeString(Path.of(System.getenv("TINKER_RESULT_FILE")), __TinkerJson.stringify(out), StandardCharsets.UTF_8);
+    }}
+}}
+"""
+
+
+def _execute_java_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-java-") as td:
+        build_dir = Path(td)
+        java_files: list[Path] = []
+        src_texts: list[str] = []
+
+        if multifile:
+            for rel, content in prepared["files"].items():
+                src_texts.append(content)
+                p = build_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                out_src = instrument_java_source(content) if (instrument and rel.endswith(".java")) else content
+                p.write_text(out_src, encoding="utf-8")
+                if rel.endswith(".java"):
+                    java_files.append(p)
+        else:
+            src_texts.append(prepared["source"])
+            m_pub = re.search(r"\bpublic\s+(?:final\s+)?(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)\b", prepared["source"])
+            cls_file = (m_pub.group(1) if m_pub else ("Main" if exec_kind == "cli" else "Solution")) + ".java"
+            p = build_dir / cls_file
+            out_src = instrument_java_source(prepared["source"]) if instrument else prepared["source"]
+            p.write_text(out_src, encoding="utf-8")
+            java_files.append(p)
+
+        if instrument:
+            rt_dir = build_dir / "_tinker_rt"
+            rt_dir.mkdir(exist_ok=True)
+            tp = rt_dir / "__TinkerTrace.java"
+            tp.write_text(JAVA_TRACE_HELPER_CLASS, encoding="utf-8")
+            java_files.append(tp)
+
+        needs_host = _uses_host_rpc(src_texts, "java")
+        if needs_host or exec_kind == "function":
+            jp = build_dir / "__TinkerJson.java"
+            jp.write_text(JAVA_JSON_HELPER, encoding="utf-8")
+            java_files.append(jp)
+        if needs_host:
+            m_host_pkg = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", prepared["source"], re.MULTILINE)
+            if m_host_pkg:
+                hp_dir = build_dir / Path(*m_host_pkg.group(1).split("."))
+                hp_dir.mkdir(parents=True, exist_ok=True)
+                hp = hp_dir / "Host.java"
+                jp_pkg = hp_dir / "__TinkerJson.java"
+                jp_pkg.write_text(f"package {m_host_pkg.group(1)};\n" + JAVA_JSON_HELPER, encoding="utf-8")
+                java_files.append(jp_pkg)
+                hp.write_text(f"package {m_host_pkg.group(1)};\n" + JAVA_HOST_SHIM, encoding="utf-8")
+            else:
+                hp = build_dir / "Host.java"
+                hp.write_text(JAVA_HOST_SHIM, encoding="utf-8")
+            java_files.append(hp)
+
+        if exec_kind == "function":
+            cls_name, method_name, param_types, ret_type = _parse_java_entry_sig(prepared["source"], prepared["entry"])
+            m_pkg = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", prepared["source"], re.MULTILINE)
+            pkg_import = f"import {m_pkg.group(1)}.*;\n" if m_pkg else ""
+            harness_src = _build_java_harness(cls_name, method_name, param_types, ret_type, pkg_import=pkg_import)
+            hpath = build_dir / "__TinkerHarness.java"
+            hpath.write_text(harness_src, encoding="utf-8")
+            java_files.append(hpath)
+            run_cls = "__TinkerHarness"
+        else:
+            m_pkg = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", prepared["source"], re.MULTILINE)
+            m_pub = re.search(r"\bpublic\s+(?:final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b", prepared["source"])
+            base_cls = m_pub.group(1) if m_pub else "Main"
+            run_cls = f"{m_pkg.group(1)}.{base_cls}" if m_pkg else base_cls
+
+        classes_dir = build_dir / "classes"
+        classes_dir.mkdir(exist_ok=True)
+        comp = subprocess.run(
+            ["javac", "-encoding", "UTF-8", "-d", str(classes_dir), *[str(f) for f in java_files]],
+            cwd=str(build_dir),
+            capture_output=True,
+            text=True,
+            timeout=max(15.0, timeout_s),
+            check=False,
+        )
+        if comp.returncode != 0:
+            raise RuntimeError(f"javac failed (instrument={instrument}):\n{comp.stderr[:2000]}")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            args_file = build_dir / f"args_{run_idx}.json"
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {}
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
+                extra_env["TINKER_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = ["java", "-Xmx256m", "-cp", str(classes_dir), run_cls]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode != 0 or not result_file.exists():
+                    raise RuntimeError(f"Java harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                out_args = decode_readable(parsed["arguments"])
+                out_val = decode_readable(parsed["value"])
+                outcome = {
+                    "kind": parsed["kind"],
+                    "graph": describe_graph([*out_args, out_val]),
+                }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Java outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Java effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Java world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# Rust Compilation, Host Shim & Harness
+# ---------------------------------------------------------------------------
+
+RUST_JSON_AND_HOST_MODULE = r"""
+pub mod __tinker_json {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Debug)]
+    pub enum Val {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(String),
+        Arr(Vec<Val>),
+        Obj(BTreeMap<String, Val>),
+    }
+
+    pub fn esc(s: &str) -> String {
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('"');
+        for c in s.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    impl Val {
+        pub fn to_json(&self) -> String {
+            match self {
+                Val::Null => "null".to_string(),
+                Val::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
+                Val::Int(n) => n.to_string(),
+                Val::Float(f) => if f.is_finite() { format!("{}", f) } else { "null".to_string() },
+                Val::Str(s) => esc(s),
+                Val::Arr(xs) => {
+                    let parts: Vec<String> = xs.iter().map(|v| v.to_json()).collect();
+                    format!("[{}]", parts.join(","))
+                }
+                Val::Obj(m) => {
+                    let parts: Vec<String> = m.iter().map(|(k, v)| format!("{}:{}", esc(k), v.to_json())).collect();
+                    format!("{{{}}}", parts.join(","))
+                }
+            }
+        }
+
+        pub fn as_i64(&self) -> i64 { match self { Val::Int(n) => *n, Val::Float(f) => *f as i64, _ => panic!("expected int") } }
+        pub fn as_i32(&self) -> i32 { self.as_i64() as i32 }
+        pub fn as_u32(&self) -> u32 { self.as_i64() as u32 }
+        pub fn as_u64(&self) -> u64 { self.as_i64() as u64 }
+        pub fn as_usize(&self) -> usize { self.as_i64() as usize }
+        pub fn as_f64(&self) -> f64 { match self { Val::Float(f) => *f, Val::Int(n) => *n as f64, _ => panic!("expected float") } }
+        pub fn as_bool(&self) -> bool { match self { Val::Bool(b) => *b, _ => panic!("expected bool") } }
+        pub fn as_str(&self) -> String { match self { Val::Str(s) => s.clone(), _ => panic!("expected string") } }
+        pub fn as_arr(&self) -> &[Val] { match self { Val::Arr(a) => a, _ => panic!("expected array") } }
+        pub fn as_obj(&self) -> &BTreeMap<String, Val> { match self { Val::Obj(m) => m, _ => panic!("expected object") } }
+    }
+
+    pub trait ToVal { fn to_val(&self) -> Val; }
+    impl ToVal for () { fn to_val(&self) -> Val { Val::Null } }
+    impl ToVal for bool { fn to_val(&self) -> Val { Val::Bool(*self) } }
+    impl ToVal for i32 { fn to_val(&self) -> Val { Val::Int(*self as i64) } }
+    impl ToVal for i64 { fn to_val(&self) -> Val { Val::Int(*self) } }
+    impl ToVal for u8 { fn to_val(&self) -> Val { Val::Int(*self as i64) } }
+    impl ToVal for u32 { fn to_val(&self) -> Val { Val::Int(*self as i64) } }
+    impl ToVal for u64 { fn to_val(&self) -> Val { Val::Int(*self as i64) } }
+    impl ToVal for usize { fn to_val(&self) -> Val { Val::Int(*self as i64) } }
+    impl ToVal for isize { fn to_val(&self) -> Val { Val::Int(*self as i64) } }
+    impl ToVal for f64 { fn to_val(&self) -> Val { Val::Float(*self) } }
+    impl ToVal for String { fn to_val(&self) -> Val { Val::Str(self.clone()) } }
+    impl ToVal for &str { fn to_val(&self) -> Val { Val::Str((*self).to_string()) } }
+    impl<T: ToVal> ToVal for Vec<T> {
+        fn to_val(&self) -> Val { Val::Arr(self.iter().map(|x| x.to_val()).collect()) }
+    }
+    impl<T: ToVal> ToVal for &[T] {
+        fn to_val(&self) -> Val { Val::Arr(self.iter().map(|x| x.to_val()).collect()) }
+    }
+    impl<T: ToVal> ToVal for Option<T> {
+        fn to_val(&self) -> Val { match self { Some(v) => v.to_val(), None => Val::Null } }
+    }
+    impl<T: ToVal, E: std::fmt::Display> ToVal for Result<T, E> {
+        fn to_val(&self) -> Val {
+            let mut m = BTreeMap::new();
+            match self {
+                Ok(v) => { m.insert("ok".to_string(), v.to_val()); }
+                Err(e) => { m.insert("err".to_string(), Val::Str(e.to_string())); }
+            }
+            Val::Obj(m)
+        }
+    }
+    impl<T: ToVal> ToVal for BTreeMap<String, T> {
+        fn to_val(&self) -> Val {
+            let mut m = BTreeMap::new();
+            for (k, v) in self { m.insert(k.clone(), v.to_val()); }
+            Val::Obj(m)
+        }
+    }
+    impl<A: ToVal, B: ToVal> ToVal for (A, B) {
+        fn to_val(&self) -> Val { Val::Arr(vec![self.0.to_val(), self.1.to_val()]) }
+    }
+    impl<A: ToVal, B: ToVal, C: ToVal> ToVal for (A, B, C) {
+        fn to_val(&self) -> Val { Val::Arr(vec![self.0.to_val(), self.1.to_val(), self.2.to_val()]) }
+    }
+
+    struct Parser<'a> { bytes: &'a [u8], pos: usize }
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) { while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() { self.pos += 1; } }
+        fn peek(&self) -> Option<u8> { self.bytes.get(self.pos).copied() }
+        fn parse_val(&mut self) -> Val {
+            self.skip_ws();
+            match self.peek().expect("unexpected EOF") {
+                b'"' => Val::Str(self.parse_str()),
+                b'[' => self.parse_arr(),
+                b'{' => self.parse_obj(),
+                b't' => { self.pos += 4; Val::Bool(true) }
+                b'f' => { self.pos += 5; Val::Bool(false) }
+                b'n' => { self.pos += 4; Val::Null }
+                _ => self.parse_num(),
+            }
+        }
+        fn parse_str(&mut self) -> String {
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                self.pos += 1;
+                if b == b'"' { return out; }
+                if b == b'\\' {
+                    let e = self.bytes[self.pos];
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos+4]).unwrap();
+                            let code = u32::from_str_radix(hex, 16).unwrap();
+                            if let Some(ch) = char::from_u32(code) { out.push(ch); }
+                            self.pos += 4;
+                        }
+                        other => out.push(other as char),
+                    }
+                } else {
+                    let start = self.pos - 1;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'"' && self.bytes[self.pos] != b'\\' {
+                        self.pos += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.bytes[start..self.pos]).unwrap());
+                }
+            }
+            out
+        }
+        fn parse_arr(&mut self) -> Val {
+            self.pos += 1;
+            let mut v = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') { self.pos += 1; return Val::Arr(v); }
+            loop {
+                v.push(self.parse_val());
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => { self.pos += 1; break; }
+                    _ => break,
+                }
+            }
+            Val::Arr(v)
+        }
+        fn parse_obj(&mut self) -> Val {
+            self.pos += 1;
+            let mut m = BTreeMap::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') { self.pos += 1; return Val::Obj(m); }
+            loop {
+                self.skip_ws();
+                let k = self.parse_str();
+                self.skip_ws();
+                if self.peek() == Some(b':') { self.pos += 1; }
+                let v = self.parse_val();
+                m.insert(k, v);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => { self.pos += 1; break; }
+                    _ => break,
+                }
+            }
+            Val::Obj(m)
+        }
+        fn parse_num(&mut self) -> Val {
+            let start = self.pos;
+            if self.peek() == Some(b'-') { self.pos += 1; }
+            while let Some(b) = self.peek() { if b.is_ascii_digit() { self.pos += 1; } else { break; } }
+            let mut is_float = false;
+            if self.peek() == Some(b'.') {
+                is_float = true;
+                self.pos += 1;
+                while let Some(b) = self.peek() { if b.is_ascii_digit() { self.pos += 1; } else { break; } }
+            }
+            if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+                is_float = true;
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'+') | Some(b'-')) { self.pos += 1; }
+                while let Some(b) = self.peek() { if b.is_ascii_digit() { self.pos += 1; } else { break; } }
+            }
+            let s = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
+            if is_float { Val::Float(s.parse::<f64>().unwrap()) } else { Val::Int(s.parse::<i64>().unwrap()) }
+        }
+    }
+
+    pub fn parse(s: &str) -> Val {
+        let mut p = Parser { bytes: s.as_bytes(), pos: 0 };
+        p.parse_val()
+    }
+}
+""".strip() + "\n"
+
+RUST_HOST_MODULE = r"""
+pub mod host {
+    use crate::__tinker_json::{Val, parse};
+    use std::collections::BTreeMap;
+    use std::fs::{File, OpenOptions};
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Mutex;
+
+    struct Conn {
+        w: File,
+        r: BufReader<File>,
+    }
+
+    static CONN: Mutex<Option<Conn>> = Mutex::new(None);
+
+    fn rpc(op: &str, args: Vec<Val>) -> Result<Val, String> {
+        let mut guard = CONN.lock().unwrap();
+        if guard.is_none() {
+            let wfd = std::env::var("TINKER_HOST_REQ_FD").expect("TINKER_HOST_REQ_FD");
+            let rfd = std::env::var("TINKER_HOST_RESP_FD").expect("TINKER_HOST_RESP_FD");
+            let w = OpenOptions::new().write(true).open(format!("/proc/self/fd/{}", wfd)).expect("open req fd");
+            let r = BufReader::new(File::open(format!("/proc/self/fd/{}", rfd)).expect("open resp fd"));
+            *guard = Some(Conn { w, r });
+        }
+        let conn = guard.as_mut().unwrap();
+        let mut req = BTreeMap::new();
+        req.insert("op".to_string(), Val::Str(op.to_string()));
+        req.insert("args".to_string(), Val::Arr(args));
+        let line = Val::Obj(req).to_json();
+        writeln!(conn.w, "{}", line).map_err(|e| e.to_string())?;
+        conn.w.flush().map_err(|e| e.to_string())?;
+        let mut resp_line = String::new();
+        conn.r.read_line(&mut resp_line).map_err(|e| e.to_string())?;
+        let resp = parse(&resp_line);
+        let obj = resp.as_obj();
+        let status = obj.get("status").map(|v| v.as_str()).unwrap_or_default();
+        let val = obj.get("value").cloned().unwrap_or(Val::Null);
+        if status != "fulfilled" {
+            let msg = match &val {
+                Val::Obj(m) => m.get("message").map(|v| v.as_str()).unwrap_or_else(|| val.to_json()),
+                Val::Str(s) => s.clone(),
+                _ => val.to_json(),
+            };
+            return Err(msg);
+        }
+        Ok(val)
+    }
+
+    pub fn env_get(key: &str) -> Option<String> {
+        match rpc("env.get", vec![Val::Str(key.to_string())]).unwrap() {
+            Val::Null => None,
+            Val::Str(s) => Some(s),
+            other => Some(other.to_json()),
+        }
+    }
+
+    pub fn fs_read_text(path: &str) -> Result<String, String> {
+        match rpc("fs.readText", vec![Val::Str(path.to_string())])? {
+            Val::Str(s) => Ok(s),
+            other => Ok(other.to_json()),
+        }
+    }
+
+    pub fn fs_write_text(path: &str, text: &str) -> Result<(), String> {
+        rpc("fs.writeText", vec![Val::Str(path.to_string()), Val::Str(text.to_string())])?;
+        Ok(())
+    }
+
+    pub fn fs_exists(path: &str) -> bool {
+        match rpc("fs.exists", vec![Val::Str(path.to_string())]).unwrap() {
+            Val::Bool(b) => b,
+            _ => false,
+        }
+    }
+
+    pub fn kv_get(key: &str) -> Option<String> {
+        match rpc("kv.get", vec![Val::Str(key.to_string())]).unwrap() {
+            Val::Null => None,
+            Val::Str(s) => Some(s),
+            other => Some(other.to_json()),
+        }
+    }
+
+    pub fn kv_set(key: &str, val: &str) -> Result<(), String> {
+        rpc("kv.set", vec![Val::Str(key.to_string()), Val::Str(val.to_string())])?;
+        Ok(())
+    }
+
+    pub fn http_request(method: &str, url: &str, body: Option<&str>) -> Result<(i64, String), String> {
+        let mut m = BTreeMap::new();
+        m.insert("method".to_string(), Val::Str(method.to_string()));
+        m.insert("url".to_string(), Val::Str(url.to_string()));
+        if let Some(b) = body {
+            if !b.is_empty() {
+                m.insert("body".to_string(), Val::Str(b.to_string()));
+            }
+        }
+        let val = rpc("http.request", vec![Val::Obj(m)])?;
+        let obj = val.as_obj();
+        let status = obj.get("status").map(|v| v.as_i64()).unwrap_or(200);
+        let rbody = match obj.get("body") {
+            Some(Val::Str(s)) => s.clone(),
+            Some(other) => other.to_json(),
+            None => String::new(),
+        };
+        Ok((status, rbody))
+    }
+
+    pub fn http_get(url: &str) -> Result<(i64, String), String> {
+        http_request("GET", url, None)
+    }
+}
+""".strip() + "\n"
+
+
+def _parse_rust_entry_sig(source: str, entry: str) -> list[tuple[str, bool]]:
+    """Return list of (type_str, is_mut_ref) for Rust entry function."""
+    pat = re.compile(r"\b(?:pub\s+)?fn\s+" + re.escape(entry) + r"\s*\(([^)]*)\)")
+    m = pat.search(source)
+    if not m:
+        raise ValueError(f"Could not find `fn {entry}(...)` in Rust source")
+    params_raw = m.group(1).strip()
+    if not params_raw:
+        return []
+    depth = 0
+    start = 0
+    parts: list[str] = []
+    for idx, ch in enumerate(params_raw):
+        if ch in "<([":
+            depth += 1
+        elif ch in ">)]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(params_raw[start:idx].strip())
+            start = idx + 1
+    parts.append(params_raw[start:].strip())
+    out: list[tuple[str, bool]] = []
+    for p in parts:
+        if not p:
+            continue
+        _, ty = p.split(":", 1)
+        ty = ty.strip()
+        is_mut_ref = ty.startswith("&mut ")
+        out.append((ty, is_mut_ref))
+    return out
+
+
+def _rust_arg_binding(idx: int, ty: str) -> tuple[str, str, str]:
+    """Return (decl_code, call_expr, post_to_val_expr)."""
+    norm = re.sub(r"\s+", " ", ty).strip()
+    if norm == "i32":
+        return f"let a{idx}: i32 = raw[{idx}].as_i32();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "i64":
+        return f"let a{idx}: i64 = raw[{idx}].as_i64();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "u32":
+        return f"let a{idx}: u32 = raw[{idx}].as_u32();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "u64":
+        return f"let a{idx}: u64 = raw[{idx}].as_u64();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "usize":
+        return f"let a{idx}: usize = raw[{idx}].as_usize();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "f64":
+        return f"let a{idx}: f64 = raw[{idx}].as_f64();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "bool":
+        return f"let a{idx}: bool = raw[{idx}].as_bool();", f"a{idx}", f"a{idx}.to_val()"
+    if norm == "String":
+        return f"let a{idx}: String = raw[{idx}].as_str();", f"a{idx}.clone()", f"a{idx}.to_val()"
+    if norm == "&str":
+        return f"let a{idx}: String = raw[{idx}].as_str();", f"&a{idx}", f"a{idx}.to_val()"
+    if norm == "Vec<i32>":
+        return (
+            f"let a{idx}: Vec<i32> = raw[{idx}].as_arr().iter().map(|v| v.as_i32()).collect();",
+            f"a{idx}.clone()",
+            f"a{idx}.to_val()",
+        )
+    if norm == "Vec<i64>":
+        return (
+            f"let a{idx}: Vec<i64> = raw[{idx}].as_arr().iter().map(|v| v.as_i64()).collect();",
+            f"a{idx}.clone()",
+            f"a{idx}.to_val()",
+        )
+    if norm == "Vec<u32>":
+        return (
+            f"let a{idx}: Vec<u32> = raw[{idx}].as_arr().iter().map(|v| v.as_u32()).collect();",
+            f"a{idx}.clone()",
+            f"a{idx}.to_val()",
+        )
+    if norm == "Vec<u8>":
+        return (
+            f"let a{idx}: Vec<u8> = raw[{idx}].as_arr().iter().map(|v| v.as_i64() as u8).collect();",
+            f"a{idx}.clone()",
+            f"a{idx}.to_val()",
+        )
+    if norm == "Vec<String>":
+        return (
+            f"let a{idx}: Vec<String> = raw[{idx}].as_arr().iter().map(|v| v.as_str()).collect();",
+            f"a{idx}.clone()",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&[i32]":
+        return (
+            f"let a{idx}: Vec<i32> = raw[{idx}].as_arr().iter().map(|v| v.as_i32()).collect();",
+            f"&a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&[i64]":
+        return (
+            f"let a{idx}: Vec<i64> = raw[{idx}].as_arr().iter().map(|v| v.as_i64()).collect();",
+            f"&a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&[u8]":
+        return (
+            f"let a{idx}: Vec<u8> = raw[{idx}].as_arr().iter().map(|v| v.as_i64() as u8).collect();",
+            f"&a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&mut Vec<i32>":
+        return (
+            f"let mut a{idx}: Vec<i32> = raw[{idx}].as_arr().iter().map(|v| v.as_i32()).collect();",
+            f"&mut a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&mut Vec<i64>":
+        return (
+            f"let mut a{idx}: Vec<i64> = raw[{idx}].as_arr().iter().map(|v| v.as_i64()).collect();",
+            f"&mut a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&mut Vec<String>":
+        return (
+            f"let mut a{idx}: Vec<String> = raw[{idx}].as_arr().iter().map(|v| v.as_str()).collect();",
+            f"&mut a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&mut [i32]":
+        return (
+            f"let mut a{idx}: Vec<i32> = raw[{idx}].as_arr().iter().map(|v| v.as_i32()).collect();",
+            f"&mut a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&mut [i64]":
+        return (
+            f"let mut a{idx}: Vec<i64> = raw[{idx}].as_arr().iter().map(|v| v.as_i64()).collect();",
+            f"&mut a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "&mut std::collections::BTreeMap<String, i64>" or norm == "&mut BTreeMap<String, i64>":
+        return (
+            f"let mut a{idx}: std::collections::BTreeMap<String, i64> = raw[{idx}].as_obj().iter().map(|(k, v)| (k.clone(), v.as_i64())).collect();",
+            f"&mut a{idx}",
+            f"a{idx}.to_val()",
+        )
+    if norm == "std::collections::BTreeMap<String, i64>" or norm == "BTreeMap<String, i64>":
+        return (
+            f"let a{idx}: std::collections::BTreeMap<String, i64> = raw[{idx}].as_obj().iter().map(|(k, v)| (k.clone(), v.as_i64())).collect();",
+            f"a{idx}.clone()",
+            f"a{idx}.to_val()",
+        )
+    raise ValueError(f"Unsupported Rust harness parameter type: {ty!r}")
+
+
+def _build_rust_main_driver(entry: str, params: list[tuple[str, bool]], *, instrumented: bool) -> str:
+    decls: list[str] = []
+    calls: list[str] = []
+    posts: list[str] = []
+    for idx, (ty, _) in enumerate(params):
+        d, c, p = _rust_arg_binding(idx, ty)
+        decls.append("    " + d)
+        calls.append(c)
+        posts.append(p)
+    flush_call = "crate::__tinker_trace::flush();" if instrumented else ""
+    return f"""
+fn main() {{
+    use crate::__tinker_json::{{ToVal, Val, parse}};
+    use std::collections::BTreeMap;
+    let args_path = std::env::var("TINKER_ARGS_FILE").expect("TINKER_ARGS_FILE");
+    let res_path = std::env::var("TINKER_RESULT_FILE").expect("TINKER_RESULT_FILE");
+    let args_text = std::fs::read_to_string(&args_path).expect("read args");
+    let parsed = parse(&args_text);
+    let raw = parsed.as_arr();
+{chr(10).join(decls)}
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{
+        let r = {entry}({', '.join(calls)});
+        r.to_val()
+    }}));
+    {flush_call}
+    let mut out = BTreeMap::new();
+    let final_args = Val::Arr(vec![{', '.join(posts)}]);
+    match caught {{
+        Ok(val) => {{
+            out.insert("kind".to_string(), Val::Str("return".to_string()));
+            out.insert("arguments".to_string(), final_args);
+            out.insert("value".to_string(), val);
+        }}
+        Err(payload) => {{
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {{
+                (*s).to_string()
+            }} else if let Some(s) = payload.downcast_ref::<String>() {{
+                s.clone()
+            }} else {{
+                "panic".to_string()
+            }};
+            let mut err = BTreeMap::new();
+            err.insert("name".to_string(), Val::Str("Panic".to_string()));
+            err.insert("message".to_string(), Val::Str(msg));
+            out.insert("kind".to_string(), Val::Str("throw".to_string()));
+            out.insert("arguments".to_string(), final_args);
+            out.insert("value".to_string(), Val::Obj(err));
+        }}
+    }}
+    std::fs::write(&res_path, Val::Obj(out).to_json()).expect("write result");
+}}
+"""
+
+
+def _execute_rust_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-rust-") as td:
+        build_dir = Path(td)
+        src_texts: list[str] = []
+        if multifile:
+            entry_rel = prepared["entryFile"]
+            for rel, content in prepared["files"].items():
+                src_texts.append(content)
+                p = build_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if rel != entry_rel:
+                    mod_pref = Path(rel).stem
+                    out_src = instrument_rust_source(content, module_prefix=mod_pref) if (instrument and rel.endswith(".rs")) else content
+                    p.write_text(out_src, encoding="utf-8")
+            entry_path = build_dir / entry_rel
+            entry_src = prepared["files"][entry_rel]
+        else:
+            entry_src = prepared["source"]
+            src_texts.append(entry_src)
+            entry_path = build_dir / "main.rs"
+
+        needs_host = _uses_host_rpc(src_texts, "rust")
+        inst_entry = instrument_rust_source(entry_src) if instrument else entry_src
+
+        prefix_parts: list[str] = ["#![allow(dead_code, unused_imports, unused_variables, unused_mut)]"]
+        if instrument:
+            prefix_parts.append(RUST_TRACE_MODULE)
+        if needs_host or exec_kind == "function":
+            prefix_parts.append(RUST_JSON_AND_HOST_MODULE)
+        if needs_host:
+            prefix_parts.append(RUST_HOST_MODULE)
+
+        # In CLI mode with instrumentation, ensure loop buffer flushes on exit via Drop guard in main or shutdown
+        full_entry = "\n".join(prefix_parts) + "\n" + inst_entry
+        if exec_kind == "function":
+            params = _parse_rust_entry_sig(entry_src, prepared["entry"])
+            full_entry += "\n" + _build_rust_main_driver(prepared["entry"], params, instrumented=instrument)
+        elif instrument:
+            # Ensure loop trace flushes cleanly at end of main via a tiny Drop guard inside main
+            full_entry = re.sub(
+                r"(\bfn\s+main\s*\([^)]*\)\s*(?:->\s*[^{]+)?\{)",
+                r"\1 struct __TinkerFlush; impl Drop for __TinkerFlush { fn drop(&mut self) { crate::__tinker_trace::flush(); } } let _tinker_flush = __TinkerFlush;",
+                full_entry,
+                count=1,
+            )
+
+        entry_path.write_text(full_entry, encoding="utf-8")
+        bin_path = build_dir / "prog"
+        comp = subprocess.run(
+            ["rustc", "--edition=2021", "-C", "opt-level=0", "-C", "debuginfo=0", str(entry_path), "-o", str(bin_path)],
+            cwd=str(build_dir),
+            capture_output=True,
+            text=True,
+            timeout=max(20.0, timeout_s),
+            check=False,
+        )
+        if comp.returncode != 0:
+            raise RuntimeError(f"rustc failed (instrument={instrument}):\n{comp.stderr[:2500]}")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            args_file = build_dir / f"args_{run_idx}.json"
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {"RUST_BACKTRACE": "0"}
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
+                extra_env["TINKER_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = [str(bin_path)]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode != 0 or not result_file.exists():
+                    raise RuntimeError(f"Rust harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                out_args = decode_readable(parsed["arguments"])
+                out_val = decode_readable(parsed["value"])
+                outcome = {
+                    "kind": parsed["kind"],
+                    "graph": describe_graph([*out_args, out_val]),
+                }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Rust outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Rust effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Rust world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# C Compilation, Host Shim & Harness
+# ---------------------------------------------------------------------------
+
+C_HOST_HEADER = r"""
+#ifndef TINKER_HOST_H
+#define TINKER_HOST_H
+#include <stdbool.h>
+#include <stddef.h>
+
+int host_env_get(const char *key, char *out, size_t cap);
+int host_fs_read_text(const char *path, char *out, size_t cap);
+int host_fs_write_text(const char *path, const char *text);
+bool host_fs_exists(const char *path);
+int host_kv_get(const char *key, char *out, size_t cap);
+int host_kv_set(const char *key, const char *val);
+int host_http_request(const char *method, const char *url, const char *body, char *out_body, size_t cap);
+#endif
+""".strip() + "\n"
+
+C_HOST_RPC_IMPL = r"""
+#define _POSIX_C_SOURCE 200809L
+#include "host.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static FILE *__host_req = NULL;
+static FILE *__host_resp = NULL;
+
+static void __host_init(void) {
+    if (__host_req) return;
+    const char *wfd = getenv("TINKER_HOST_REQ_FD");
+    const char *rfd = getenv("TINKER_HOST_RESP_FD");
+    if (!wfd || !rfd) { fprintf(stderr, "Missing host RPC fds\n"); abort(); }
+    __host_req = fdopen(atoi(wfd), "w");
+    __host_resp = fdopen(atoi(rfd), "r");
+}
+
+static void __host_write_json_str(FILE *f, const char *s) {
+    fputc('"', f);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p == '\\') fputs("\\\\", f);
+        else if (*p == '"') fputs("\\\"", f);
+        else if (*p == '\n') fputs("\\n", f);
+        else if (*p == '\r') fputs("\\r", f);
+        else if (*p == '\t') fputs("\\t", f);
+        else if (*p < 0x20) fprintf(f, "\\u%04x", *p);
+        else fputc(*p, f);
+    }
+    fputc('"', f);
+}
+
+static const char *__host_skip_ws(const char *p) {
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *__host_parse_json_str(const char *p, char *out, size_t cap) {
+    p = __host_skip_ws(p);
+    if (*p != '"') return NULL;
+    p++;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) {
+            char e = *p++;
+            if (e == 'n') c = '\n';
+            else if (e == 'r') c = '\r';
+            else if (e == 't') c = '\t';
+            else c = e;
+        }
+        if (out && cap > 0 && n + 1 < cap) out[n++] = c;
+    }
+    if (out && cap > 0) out[n] = '\0';
+    return (*p == '"') ? p + 1 : NULL;
+}
+
+static int __host_read_line(char *buf, size_t cap) {
+    if (!fgets(buf, (int)cap, __host_resp)) return -1;
+    return 0;
+}
+
+static int __host_extract_string_value(const char *line, char *out, size_t cap) {
+    if (strstr(line, "\"status\":\"fulfilled\"") == NULL) return -1;
+    const char *vp = strstr(line, "\"value\":");
+    if (!vp) return -1;
+    vp = __host_skip_ws(vp + 8);
+    if (strncmp(vp, "null", 4) == 0) { if (out && cap > 0) out[0] = '\0'; return 0; }
+    if (*vp == '"') {
+        if (!__host_parse_json_str(vp, out, cap)) return -1;
+        return 1;
+    }
+    return -1;
+}
+
+int host_env_get(const char *key, char *out, size_t cap) {
+    __host_init();
+    fputs("{\"op\":\"env.get\",\"args\":[", __host_req);
+    __host_write_json_str(__host_req, key);
+    fputs("]}\n", __host_req);
+    fflush(__host_req);
+    char buf[8192];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return -1;
+    return __host_extract_string_value(buf, out, cap);
+}
+
+int host_fs_read_text(const char *path, char *out, size_t cap) {
+    __host_init();
+    fputs("{\"op\":\"fs.readText\",\"args\":[", __host_req);
+    __host_write_json_str(__host_req, path);
+    fputs("]}\n", __host_req);
+    fflush(__host_req);
+    char buf[16384];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return -1;
+    return __host_extract_string_value(buf, out, cap);
+}
+
+int host_fs_write_text(const char *path, const char *text) {
+    __host_init();
+    fputs("{\"op\":\"fs.writeText\",\"args\":[", __host_req);
+    __host_write_json_str(__host_req, path);
+    fputc(',', __host_req);
+    __host_write_json_str(__host_req, text);
+    fputs("]}\n", __host_req);
+    fflush(__host_req);
+    char buf[4096];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return -1;
+    return strstr(buf, "\"status\":\"fulfilled\"") ? 0 : -1;
+}
+
+bool host_fs_exists(const char *path) {
+    __host_init();
+    fputs("{\"op\":\"fs.exists\",\"args\":[", __host_req);
+    __host_write_json_str(__host_req, path);
+    fputs("]}\n", __host_req);
+    fflush(__host_req);
+    char buf[4096];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return false;
+    return strstr(buf, "\"value\":true") != NULL;
+}
+
+int host_kv_get(const char *key, char *out, size_t cap) {
+    __host_init();
+    fputs("{\"op\":\"kv.get\",\"args\":[", __host_req);
+    __host_write_json_str(__host_req, key);
+    fputs("]}\n", __host_req);
+    fflush(__host_req);
+    char buf[8192];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return -1;
+    return __host_extract_string_value(buf, out, cap);
+}
+
+int host_kv_set(const char *key, const char *val) {
+    __host_init();
+    fputs("{\"op\":\"kv.set\",\"args\":[", __host_req);
+    __host_write_json_str(__host_req, key);
+    fputc(',', __host_req);
+    __host_write_json_str(__host_req, val);
+    fputs("]}\n", __host_req);
+    fflush(__host_req);
+    char buf[4096];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return -1;
+    return strstr(buf, "\"status\":\"fulfilled\"") ? 0 : -1;
+}
+
+int host_http_request(const char *method, const char *url, const char *body, char *out_body, size_t cap) {
+    __host_init();
+    fputs("{\"op\":\"http.request\",\"args\":[{\"method\":", __host_req);
+    __host_write_json_str(__host_req, method);
+    fputs(",\"url\":", __host_req);
+    __host_write_json_str(__host_req, url);
+    if (body && body[0] != '\0') {
+        fputs(",\"body\":", __host_req);
+        __host_write_json_str(__host_req, body);
+    }
+    fputs("}]}\n", __host_req);
+    fflush(__host_req);
+    char buf[16384];
+    if (__host_read_line(buf, sizeof(buf)) < 0) return -1;
+    if (strstr(buf, "\"status\":\"fulfilled\"") == NULL) return -1;
+    int status = 200;
+    const char *sp = strstr(buf, "\"status\":");
+    if (sp) {
+        const char *sp2 = strstr(sp + 9, "\"status\":");
+        if (sp2) status = atoi(sp2 + 9);
+    }
+    const char *bp = strstr(buf, "\"body\":");
+    if (bp && out_body && cap > 0) {
+        bp = __host_skip_ws(bp + 7);
+        if (*bp == '"') __host_parse_json_str(bp, out_body, cap);
+        else out_body[0] = '\0';
+    }
+    return status;
+}
+""".strip() + "\n"
+
+
+def _parse_c_entry_sig(source: str, entry: str, explicit_arg_types: list[str] | None, explicit_ret: str | None) -> tuple[list[str], str]:
+    if explicit_arg_types is not None and explicit_ret is not None:
+        return list(explicit_arg_types), explicit_ret
+    pat = re.compile(
+        r"(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_\s*]*?)\s+" + re.escape(entry) + r"\s*\(([^)]*)\)\s*\{"
+    )
+    m = pat.search(source)
+    if not m:
+        raise ValueError(f"Could not parse C entry signature for `{entry}`")
+    ret_type = explicit_ret or re.sub(r"\s+", " ", m.group(1)).strip()
+    ret_type = re.sub(r"^(?:static|inline|extern)\s+", "", ret_type).strip()
+    if explicit_arg_types is not None:
+        return list(explicit_arg_types), ret_type
+    params_raw = m.group(2).strip()
+    if not params_raw or params_raw == "void":
+        return [], ret_type
+    arg_types: list[str] = []
+    for p in params_raw.split(","):
+        p = p.strip()
+        # Strip trailing parameter identifier and optional []
+        p_norm = re.sub(r"\s+", " ", p)
+        if p_norm.endswith("[]"):
+            m_arr = re.match(r"^(.+?)\s+[A-Za-z_][A-Za-z0-9_]*\[\]$", p_norm)
+            if not m_arr:
+                raise ValueError(f"Unparseable C param: {p!r}")
+            arg_types.append(m_arr.group(1).strip() + "*")
+        else:
+            m_ptr = re.match(r"^(.+?\*+)\s*[A-Za-z_][A-Za-z0-9_]*$", p_norm)
+            if m_ptr:
+                arg_types.append(re.sub(r"\s*\*", "*", m_ptr.group(1).strip()))
+            else:
+                m_val = re.match(r"^(.+?)\s+[A-Za-z_][A-Za-z0-9_]*$", p_norm)
+                if not m_val:
+                    raise ValueError(f"Unparseable C param: {p!r}")
+                arg_types.append(m_val.group(1).strip())
+    return arg_types, ret_type
+
+
+def _c_string_literal(s: str) -> str:
+    esc = (
+        s.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return f'"{esc}"'
+
+
+def _build_c_harness(
+    entry: str,
+    arg_types: list[str],
+    ret_type: str,
+    args: list[Any],
+    *,
+    has_header: bool = False,
+) -> str:
+    """Generate a deterministic typed C harness directly embedding the task's input args
+    and emitting exact post-execution JSON (`kind`, mutated `arguments`, `value`)."""
+    decls: list[str] = []
+    call_exprs: list[str] = []
+    serialize_args: list[str] = []
+
+    # Forward declaration of entry function
+    proto_params = ", ".join(arg_types) if arg_types else "void"
+    proto = f"extern {ret_type} {entry}({proto_params});"
+
+    if len(arg_types) != len(args):
+        raise ValueError(f"C argument count mismatch: signature has {len(arg_types)}, args has {len(args)}")
+
+    for i, (ty, val) in enumerate(zip(arg_types, args)):
+        nt = re.sub(r"\s+", " ", ty).strip()
+        if i > 0:
+            serialize_args.append('    fputc(\',\', out);')
+        if nt in ("int", "int32_t"):
+            decls.append(f"    {nt} a{i} = (int32_t)({int(val)});")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f'    fprintf(out, "%d", (int)a{i});')
+        elif nt in ("unsigned int", "uint32_t"):
+            decls.append(f"    {nt} a{i} = (uint32_t)({int(val)}U);")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f'    fprintf(out, "%u", (unsigned int)a{i});')
+        elif nt in ("int64_t", "long long"):
+            decls.append(f"    {nt} a{i} = (int64_t)({int(val)}LL);")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f'    fprintf(out, "%lld", (long long)a{i});')
+        elif nt in ("uint64_t", "unsigned long long", "size_t"):
+            decls.append(f"    {nt} a{i} = ({nt})({int(val)}ULL);")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f'    fprintf(out, "%llu", (unsigned long long)a{i});')
+        elif nt == "double":
+            decls.append(f"    double a{i} = {repr(float(val))};")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f'    fprintf(out, "%.15g", a{i});')
+        elif nt == "bool":
+            decls.append(f"    bool a{i} = {'true' if val else 'false'};")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f'    fputs(a{i} ? "true" : "false", out);')
+        elif nt in ("const char*", "const char *"):
+            decls.append(f"    const char *a{i} = {_c_string_literal(str(val))};")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f"    __c_write_json_str(out, a{i});")
+        elif nt in ("char*", "char *"):
+            sval = str(val)
+            cap = max(4096, len(sval.encode("utf-8")) * 4 + 256)
+            decls.append(f"    char a{i}[{cap}];")
+            decls.append(f"    memset(a{i}, 0, sizeof(a{i}));")
+            decls.append(f"    strncpy(a{i}, {_c_string_literal(sval)}, sizeof(a{i}) - 1);")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(f"    __c_write_json_str(out, a{i});")
+        elif nt in ("int32_t*", "int*", "const int32_t*", "const int*"):
+            items = [int(x) for x in val]
+            n_items = len(items)
+            init = ", ".join(str(x) for x in items) if items else "0"
+            base_t = "int32_t" if "32" in nt else "int"
+            decls.append(f"    {base_t} a{i}[{max(1, n_items)}] = {{{init}}};")
+            decls.append(f"    int a{i}_len = {n_items};")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(
+                f'    fputc(\'[\', out); for (int k = 0; k < a{i}_len; k++) {{ if (k) fputc(\',\', out); fprintf(out, "%d", (int)a{i}[k]); }} fputc(\']\', out);'
+            )
+        elif nt in ("uint8_t*", "const uint8_t*"):
+            items = [int(x) & 0xFF for x in val]
+            n_items = len(items)
+            init = ", ".join(str(x) for x in items) if items else "0"
+            decls.append(f"    uint8_t a{i}[{max(1, n_items)}] = {{{init}}};")
+            decls.append(f"    int a{i}_len = {n_items};")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(
+                f'    fputc(\'[\', out); for (int k = 0; k < a{i}_len; k++) {{ if (k) fputc(\',\', out); fprintf(out, "%u", (unsigned int)a{i}[k]); }} fputc(\']\', out);'
+            )
+        elif nt in ("uint32_t*", "const uint32_t*"):
+            items = [int(x) & 0xFFFFFFFF for x in val]
+            n_items = len(items)
+            init = ", ".join(f"{x}U" for x in items) if items else "0U"
+            decls.append(f"    uint32_t a{i}[{max(1, n_items)}] = {{{init}}};")
+            decls.append(f"    int a{i}_len = {n_items};")
+            call_exprs.append(f"a{i}")
+            serialize_args.append(
+                f'    fputc(\'[\', out); for (int k = 0; k < a{i}_len; k++) {{ if (k) fputc(\',\', out); fprintf(out, "%u", (unsigned int)a{i}[k]); }} fputc(\']\', out);'
+            )
+        else:
+            raise ValueError(f"Unsupported C harness parameter type: {ty!r}")
+
+    call_stmt = f"{entry}({', '.join(call_exprs)})"
+    rt = re.sub(r"\s+", " ", ret_type).strip()
+    if rt == "void":
+        ret_exec = f"    {call_stmt};"
+        ret_ser = '    fputs("null", out);'
+    elif rt in ("int", "int32_t"):
+        ret_exec = f"    {rt} ret = {call_stmt};"
+        ret_ser = '    fprintf(out, "%d", (int)ret);'
+    elif rt in ("unsigned int", "uint32_t"):
+        ret_exec = f"    {rt} ret = {call_stmt};"
+        ret_ser = '    fprintf(out, "%u", (unsigned int)ret);'
+    elif rt in ("int64_t", "long long"):
+        ret_exec = f"    {rt} ret = {call_stmt};"
+        ret_ser = '    fprintf(out, "%lld", (long long)ret);'
+    elif rt in ("uint64_t", "unsigned long long", "size_t"):
+        ret_exec = f"    {rt} ret = {call_stmt};"
+        ret_ser = '    fprintf(out, "%llu", (unsigned long long)ret);'
+    elif rt == "double":
+        ret_exec = f"    double ret = {call_stmt};"
+        ret_ser = '    fprintf(out, "%.15g", ret);'
+    elif rt == "bool":
+        ret_exec = f"    bool ret = {call_stmt};"
+        ret_ser = '    fputs(ret ? "true" : "false", out);'
+    elif rt in ("const char*", "char*", "const char *", "char *"):
+        ret_exec = f"    const char *ret = {call_stmt};"
+        ret_ser = '    if (ret) __c_write_json_str(out, ret); else fputs("null", out);'
+    else:
+        raise ValueError(f"Unsupported C harness return type: {ret_type!r}")
+
+    return f"""#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+{proto}
+
+static void __c_write_json_str(FILE *f, const char *s) {{
+    fputc('"', f);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {{
+        if (*p == '\\\\') fputs("\\\\\\\\", f);
+        else if (*p == '"') fputs("\\\\\\\"", f);
+        else if (*p == '\\n') fputs("\\\\n", f);
+        else if (*p == '\\r') fputs("\\\\r", f);
+        else if (*p == '\\t') fputs("\\\\t", f);
+        else if (*p < 0x20) fprintf(f, "\\\\u%04x", *p);
+        else fputc(*p, f);
+    }}
+    fputc('"', f);
+}}
+
+int main(void) {{
+{chr(10).join(decls)}
+{ret_exec}
+    const char *res_path = getenv("TINKER_RESULT_FILE");
+    FILE *out = fopen(res_path, "w");
+    if (!out) return 2;
+    fputs("{{\\"kind\\":\\"return\\",\\"arguments\\":[", out);
+{chr(10).join(serialize_args)}
+    fputs("],\\"value\\":", out);
+{ret_ser}
+    fputs("}}", out);
+    fclose(out);
+    return 0;
+}}
+"""
+
+
+def _execute_c_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-c-") as td:
+        build_dir = Path(td)
+        c_files: list[Path] = []
+        src_texts: list[str] = []
+
+        if instrument:
+            (build_dir / "__tinker_trace.h").write_text(C_TRACE_HEADER, encoding="utf-8")
+
+        if multifile:
+            for rel, content in prepared["files"].items():
+                src_texts.append(content)
+                p = build_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                out_src = instrument_c_source(content) if (instrument and rel.endswith(".c")) else content
+                p.write_text(out_src, encoding="utf-8")
+                if rel.endswith(".c"):
+                    c_files.append(p)
+        else:
+            src_texts.append(prepared["source"])
+            p = build_dir / "solution.c"
+            out_src = instrument_c_source(prepared["source"]) if instrument else prepared["source"]
+            p.write_text(out_src, encoding="utf-8")
+            c_files.append(p)
+
+        needs_host = _uses_host_rpc(src_texts, "c")
+        if needs_host:
+            (build_dir / "host.h").write_text(C_HOST_HEADER, encoding="utf-8")
+            hp = build_dir / "__tinker_host_rpc.c"
+            hp.write_text(C_HOST_RPC_IMPL, encoding="utf-8")
+            c_files.append(hp)
+
+        if exec_kind == "function":
+            arg_types, ret_type = _parse_c_entry_sig(
+                prepared["source"],
+                prepared["entry"],
+                prepared.get("argTypes"),
+                prepared.get("returnType"),
+            )
+            harness_c = _build_c_harness(prepared["entry"], arg_types, ret_type, prepared["args"])
+            hpath = build_dir / "__tinker_harness.c"
+            hpath.write_text(harness_c, encoding="utf-8")
+            c_files.append(hpath)
+
+        bin_path = build_dir / "prog"
+        comp = subprocess.run(
+            ["gcc", "-std=c11", "-O1", f"-I{build_dir}", *[str(f) for f in c_files], "-lm", "-o", str(bin_path)],
+            cwd=str(build_dir),
+            capture_output=True,
+            text=True,
+            timeout=max(15.0, timeout_s),
+            check=False,
+        )
+        if comp.returncode != 0:
+            raise RuntimeError(f"gcc failed (instrument={instrument}):\n{comp.stderr[:2000]}")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {}
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = [str(bin_path)]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode < 0:
+                    sig_num = -proc.returncode
+                    try:
+                        sig_name = signal.Signals(sig_num).name
+                    except ValueError:
+                        sig_name = f"SIG{sig_num}"
+                    err_val = {"name": sig_name, "message": proc.stderr.strip() or f"Terminated by {sig_name}"}
+                    outcome = {
+                        "kind": "throw",
+                        "graph": describe_graph([*prepared["args"], err_val]),
+                    }
+                else:
+                    if proc.returncode != 0 or not result_file.exists():
+                        raise RuntimeError(f"C harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
+                    parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                    out_args = decode_readable(parsed["arguments"])
+                    out_val = decode_readable(parsed["value"])
+                    outcome = {
+                        "kind": parsed["kind"],
+                        "graph": describe_graph([*out_args, out_val]),
+                    }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic C outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic C effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic C world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
+    lang = prepared["language"]
+    if lang == "java":
+        return _execute_java_native(prepared, instrument=instrument, runs=runs)
+    if lang == "rust":
+        return _execute_rust_native(prepared, instrument=instrument, runs=runs)
+    if lang == "c":
+        return _execute_c_native(prepared, instrument=instrument, runs=runs)
+    raise ValueError(f"Unsupported language: {lang!r}")
+
+
+# ---------------------------------------------------------------------------
+# Preparation + Parity Verification
+# ---------------------------------------------------------------------------
+
+def _synthetic_fixture_effects(fixture_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    effects: list[dict[str, Any]] = []
+    for idx, c in enumerate(fixture_calls):
+        effects.append({
+            "kind": "dispatch",
+            "call": idx,
+            "operation": c["operation"],
+            "arguments": c["argumentGraph"],
+        })
+        effects.append({
+            "kind": "settlement",
+            "call": idx,
+            "operation": c["operation"],
+            "status": c["status"],
+            "result": describe_graph([c["result"]], allow_exceptions=True),
+        })
+    return effects
+
+
+def _derive_code_load_requests(prepared: dict[str, Any]) -> list[dict[str, Any]]:
+    if not is_multifile_task(prepared):
+        return []
+    if isinstance(prepared.get("codeLoadPlan"), list):
+        return copy.deepcopy(prepared["codeLoadPlan"])
+    files = prepared["files"]
+    loaded = set(prepared.get("initialLoadedFiles") or [prepared["entryFile"]])
+    unloaded = [p for p in sorted(files.keys()) if p not in loaded]
+    return [{"path": p} for p in unloaded]
+
+
+def prepare_multilang_task(
+    input_task: dict[str, Any],
+    *,
+    trace_format: str = "compact",
+    verify_native: bool = True,
+) -> dict[str, Any]:
+    """Compile & execute Java/Rust/C task 2x uninstrumented + 1x instrumented trace parity."""
+    fmt = _validate_trace_format(trace_format)
+    prepared = normalize_multilang_task(input_task)
+
+    # Fast session-only path when live grading pre-verified tasks (avoids recompiling rustc/javac per rollout)
+    if not verify_native:
+        if prepared["executionKind"] == "cli" and prepared.get("expectedCli") is not None:
+            ec = prepared["expectedCli"]
+            return {
+                **prepared,
+                "outcome": {"kind": "cli", "exitCode": ec["exitCode"], "stdout": ec["stdout"], "stderr": ec["stderr"]},
+                "effects": _synthetic_fixture_effects(prepared["fixture"]["calls"]),
+                "traceTurns": None,
+                "native2xVerified": False,
+                "traceParityVerified": False,
+            }
+        if prepared.get("expectedOutcome") is not None:
+            return {
+                **prepared,
+                "outcome": prepared["expectedOutcome"],
+                "effects": _synthetic_fixture_effects(prepared["fixture"]["calls"]),
+                "traceTurns": None,
+                "native2xVerified": False,
+                "traceParityVerified": False,
+            }
+
+    # 1. 2x native uninstrumented compilation & execution
+    uninst = _execute_native(prepared, instrument=False, runs=2)
+
+    # Check expectedOutcome / expectedCli / expectedFinalWorld if supplied
+    if prepared["executionKind"] == "cli" and prepared.get("expectedCli") is not None:
+        _demand(
+            uninst["outcome"] == {"kind": "cli", **prepared["expectedCli"]},
+            f"CLI outcome mismatch vs expectedCli: got {uninst['outcome']!r}, expected {prepared['expectedCli']!r}",
+        )
+    if prepared["executionKind"] == "function" and prepared.get("expectedOutcome") is not None:
+        _demand(
+            uninst["outcome"] == prepared["expectedOutcome"],
+            f"Function outcome mismatch vs expectedOutcome",
+        )
+    if prepared["worldMode"] == "stateful" and prepared.get("expectedFinalWorld") is not None:
+        w = StatefulVirtualWorld(prepared.get("initialWorld") or {})
+        for c in uninst["recordedCalls"]:
+            if is_stateful_world_operation(c["operation"]):
+                w.execute(c["operation"], c["arguments"])
+        _demand(
+            w.matches_expected_final_world(prepared["expectedFinalWorld"]),
+            f"Stateful final world mismatch: got {w.snapshot()!r}",
+        )
+
+    # Record verified expectedOutcome / expectedCli / expectedFinalWorld / fixture calls into canonical task
+    canonical_task = copy.deepcopy(prepared["task"])
+    if prepared["executionKind"] == "cli":
+        canonical_task["expectedCli"] = {
+            "exitCode": uninst["outcome"]["exitCode"],
+            "stdout": uninst["outcome"]["stdout"],
+            "stderr": uninst["outcome"]["stderr"],
+        }
+    else:
+        roots = realize_graph(uninst["outcome"]["graph"])
+        val = roots.pop()
+        enc = encode_readable({"arguments": roots, "value": val})
+        canonical_task["expectedOutcome"] = {
+            "kind": uninst["outcome"]["kind"],
+            "arguments": enc["arguments"],
+            "value": enc["value"],
+        }
+    if prepared["worldMode"] == "stateful" and uninst["finalWorld"] is not None:
+        canonical_task["expectedFinalWorld"] = {
+            k: copy.deepcopy(uninst["finalWorld"][k])
+            for k in ("fs", "kv")
+            if k in uninst["finalWorld"] and (uninst["finalWorld"][k] or k in (prepared.get("initialWorld") or {}))
+        }
+    if uninst["recordedCalls"] and not canonical_task["fixture"]["calls"]:
+        canonical_task["fixture"] = {
+            "calls": [
+                {
+                    "operation": c["operation"],
+                    "arguments": encode_readable(c["arguments"]),
+                    "status": c["status"],
+                    "result": encode_readable(c["result"], allow_exceptions=True),
+                }
+                for c in uninst["recordedCalls"]
+            ]
+        }
+
+    # 2. Instrumented trace run asserting 100% parity with uninstrumented native run
+    trace_turns: list[list[str]] | None = None
+    trace_parity_verified = False
+    if fmt != "actions-only":
+        inst = _execute_native(prepared, instrument=True, runs=1)
+        _demand(inst["outcome"] == uninst["outcome"], "Instrumented outcome diverged from uninstrumented native run")
+        _demand(inst["effects"] == uninst["effects"], "Instrumented effects diverged from uninstrumented native run")
+        _demand(inst["finalWorld"] == uninst["finalWorld"], "Instrumented world diverged from uninstrumented native run")
+        trace_parity_verified = True
+        num_io = len(uninst["recordedCalls"])
+        trace_turns = parse_trace_turns(inst["rawTrace"], num_turns=num_io + 1, trace_format=fmt)
+
+    # Update fixture calls in prepared so session grading has exact recorded calls
+    final_fixture_calls = uninst["recordedCalls"] if uninst["recordedCalls"] else prepared["fixture"]["calls"]
+
+    result = {
+        **prepared,
+        "task": canonical_task,
+        "fixture": {"calls": final_fixture_calls},
+        "outcome": uninst["outcome"],
+        "effects": uninst["effects"],
+        "finalWorld": uninst["finalWorld"],
+        "traceTurns": trace_turns,
+        "native2xVerified": True,
+        "traceParityVerified": trace_parity_verified,
+    }
+    if prepared["executionKind"] == "cli":
+        result["expectedCli"] = canonical_task["expectedCli"]
+    if prepared["worldMode"] == "stateful" and "expectedFinalWorld" in canonical_task:
+        result["expectedFinalWorld"] = canonical_task["expectedFinalWorld"]
+    # Validate conversation generation before returning
+    readable_messages_from_multilang(result, trace_format=fmt)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Causal Readable Conversation Builder (including Batched Parallel Tool Calls)
+# ---------------------------------------------------------------------------
+
+def _assistant_message(action: dict[str, Any], trace: list[str], channel: str) -> dict[str, Any]:
+    action_block = "```json\n" + _json_compact(action) + "\n```"
+    if channel == "thinking":
+        if not trace:
+            return {"role": "assistant", "content": action_block}
+        return {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "\n".join(trace)},
+                {"type": "text", "text": action_block},
+            ],
+        }
+    prefix = ("\n".join(trace) + "\n") if trace else ""
+    return {"role": "assistant", "content": prefix + action_block}
+
+
+def _assistant_tool_calls_message(
+    calls_spec: list[tuple[str, list[Any], str]],
+    trace: list[str],
+    channel: str,
+) -> dict[str, Any]:
+    tool_calls = [
+        {
+            "type": "function",
+            "id": call_id,
+            "function": {
+                "name": op,
+                "arguments": _json_compact({"arguments": encoded_args}),
+            },
+        }
+        for op, encoded_args, call_id in calls_spec
+    ]
+    if channel == "thinking":
+        if not trace:
+            return {"role": "assistant", "content": "", "tool_calls": tool_calls}
+        return {
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "\n".join(trace)}],
+            "tool_calls": tool_calls,
+        }
+    return {"role": "assistant", "content": "\n".join(trace), "tool_calls": tool_calls}
+
+
+def _observation(operation: str, status: str, value: Any, tool_call_id: str | None = None) -> dict[str, Any]:
+    msg: dict[str, Any] = {
+        "role": "tool",
+        "name": operation,
+        "content": _json_compact({"status": status, "value": encode_readable(value, allow_exceptions=True)}),
+    }
+    if tool_call_id:
+        msg["tool_call_id"] = tool_call_id
+    return msg
+
+
+def _args_depend_on_prior_values(args_json: str, prior_values: list[Any]) -> bool:
+    for v in prior_values:
+        if isinstance(v, str) and len(v) >= 2 and v in args_json:
+            return True
+    return False
+
+
+def _group_dispatches_into_turns(
+    dispatches: list[dict[str, Any]],
+    settlements: dict[int, dict[str, Any]],
+    *,
+    batch_commutative_reads: bool,
+) -> list[list[int]]:
+    """Group dispatch indices into assistant turns; optionally batch independent commutative reads."""
+    if not batch_commutative_reads:
+        return [[i] for i in range(len(dispatches))]
+    groups: list[list[int]] = []
+    i = 0
+    n = len(dispatches)
+    while i < n:
+        rec = dispatches[i]
+        args = realize_graph(rec["arguments"])
+        if not is_commutative_read_call(rec["operation"], args):
+            groups.append([i])
+            i += 1
+            continue
+        batch = [i]
+        prior_vals = [realize_graph(settlements[rec["call"]]["result"])[0]]
+        j = i + 1
+        while j < n:
+            nxt = dispatches[j]
+            nxt_args = realize_graph(nxt["arguments"])
+            if not is_commutative_read_call(nxt["operation"], nxt_args):
+                break
+            nxt_json = _json_compact(encode_readable(nxt_args))
+            if _args_depend_on_prior_values(nxt_json, prior_vals):
+                break
+            batch.append(j)
+            prior_vals.append(realize_graph(settlements[nxt["call"]]["result"])[0])
+            j += 1
+        groups.append(batch)
+        i = j
+    return groups
+
+
+def readable_messages_from_multilang(
+    prepared: dict[str, Any],
+    *,
+    trace_format: str = "compact",
+    reasoning_channel: str = "thinking",
+) -> list[dict[str, Any]]:
+    """Build causal readable conversation messages from a prepared Java/Rust/C task."""
+    fmt = _validate_trace_format(trace_format)
+    channel = _validate_reasoning_channel(reasoning_channel)
+    messages = initial_messages(prepared)
+    dispatches = [e for e in prepared["effects"] if e["kind"] == "dispatch"]
+    settlements = {e["call"]: e for e in prepared["effects"] if e["kind"] == "settlement"}
+    raw_turns = prepared.get("traceTurns") if fmt != "actions-only" and isinstance(prepared.get("traceTurns"), list) else None
+
+    call_counter = 0
+
+    # Multi-file causal code.load turn before execution proceeds into unloaded files
+    code_load_reqs = _derive_code_load_requests(prepared)
+    if code_load_reqs:
+        call_counter += 1
+        cid = f"call_{call_counter}"
+        load_trace = [f"load {len(code_load_reqs)} dependency file(s) before tracing entry"] if fmt != "actions-only" else []
+        messages.append(_assistant_tool_calls_message([(CODE_LOAD_OPERATION, code_load_reqs, cid)], load_trace, channel))
+        loaded_items = serve_multilang_code_load(prepared["files"], code_load_reqs, language=prepared["language"])
+        messages.append(_observation(CODE_LOAD_OPERATION, "fulfilled", loaded_items, cid))
+
+    groups = _group_dispatches_into_turns(
+        dispatches,
+        settlements,
+        batch_commutative_reads=bool(prepared.get("batchCommutativeReads")),
+    )
+
+    for grp in groups:
+        # Causal invariant: a batched parallel read turn may ONLY see trace lines strictly BEFORE the first call in the batch!
+        first_idx = grp[0]
+        turn_lines = list(raw_turns[first_idx]) if (raw_turns is not None and first_idx < len(raw_turns)) else []
+        calls_spec: list[tuple[str, list[Any], str]] = []
+        obs_list: list[dict[str, Any]] = []
+        for idx in grp:
+            rec = dispatches[idx]
+            call_args = realize_graph(rec["arguments"])
+            call_counter += 1
+            cid = f"call_{call_counter}"
+            calls_spec.append((rec["operation"], encode_readable(call_args), cid))
+            settlement = settlements.get(rec["call"])
+            _demand(settlement is not None, "Missing external settlement")
+            assert settlement is not None
+            settled_val = realize_graph(settlement["result"])[0]
+            obs_list.append(_observation(rec["operation"], settlement["status"], settled_val, cid))
+        messages.append(_assistant_tool_calls_message(calls_spec, turn_lines, channel))
+        messages.extend(obs_list)
+
+    final_turn = list(raw_turns[len(dispatches)]) if (raw_turns is not None and len(dispatches) < len(raw_turns)) else []
+    if prepared["outcome"].get("kind") == "cli":
+        completion_action: dict[str, Any] = {
+            "type": "complete",
+            "kind": "cli",
+            "exitCode": prepared["outcome"]["exitCode"],
+            "stdout": prepared["outcome"]["stdout"],
+            "stderr": prepared["outcome"]["stderr"],
+        }
+    else:
+        roots = realize_graph(prepared["outcome"]["graph"])
+        value = roots.pop()
+        completion = encode_readable({"arguments": roots, "value": value})
+        completion_action = {
+            "type": "complete",
+            "kind": prepared["outcome"]["kind"],
+            "arguments": completion["arguments"],
+            "value": completion["value"],
+        }
+    messages.append(_assistant_message(completion_action, final_turn, channel))
+    return messages
+
+
+# ---------------------------------------------------------------------------
+# Live Grading Session (supports batched tool_calls, commutative read epochs,
+# stateful virtual world, multi-file code.load, and CLI mode)
+# ---------------------------------------------------------------------------
+
+class MultilangExecutionSession:
+    """Stateful live grading session for Java, Rust, and C execution tasks."""
+
+    def __init__(self, prepared: dict[str, Any]) -> None:
+        self._prepared = prepared
+        self._language: str = prepared["language"]
+        self._execution_kind: str = prepared.get("executionKind") or "function"
+        self._world_mode: str = prepared.get("worldMode") or "scripted"
+        self._is_stateful = self._world_mode == "stateful"
+        self._world: StatefulVirtualWorld | None = (
+            StatefulVirtualWorld(prepared.get("initialWorld") or {})
+            if self._is_stateful
+            else None
+        )
+        self._expected_final_world: dict[str, Any] | None = (
+            prepared.get("expectedFinalWorld") if self._is_stateful else None
+        )
+        self.messages = initial_messages(prepared)
+        self._done = False
+        self._completed = False
+        self._success = False
+        self._reason = "incomplete"
+        self._failure_category: str | None = "incomplete"
+        self._generated_tokens = 0
+        self._calls = 0
+        self._world_calls = 0
+        self._total_tool_calls = 0
+        self._code_load_calls = 0
+        self._code_load_bytes = 0
+        self._turns = 0
+
+        raw_fixture_calls = prepared["fixture"]["calls"]
+        self._fixture_calls: list[dict[str, Any]] = (
+            [c for c in raw_fixture_calls if not is_stateful_world_operation(c["operation"])]
+            if self._is_stateful
+            else list(raw_fixture_calls)
+        )
+        self._expected_is_read: list[bool] = [
+            is_commutative_read_call(
+                c["operation"],
+                c["arguments"] if "arguments" in c else realize_graph(c["argumentGraph"]),
+            )
+            for c in self._fixture_calls
+        ]
+        self._consumed: list[bool] = [False] * len(self._fixture_calls)
+        self._epoch_start = 0
+        self._recorded_by_index: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+        self._max_turns = int(prepared["task"].get("maxTurns", 256))
+
+    def _match_expected_call(self, operation: str, args: list[Any], actual_arg_graph: dict[str, Any]) -> int:
+        fixture_calls = self._fixture_calls
+        total = len(fixture_calls)
+        if self._epoch_start >= total:
+            return -1
+        canon_op = canonicalize_operation_name(operation)
+        if self._expected_is_read[self._epoch_start]:
+            if not is_commutative_read_call(canon_op, args):
+                return -1
+            epoch_end = self._epoch_start
+            while epoch_end < total and self._expected_is_read[epoch_end]:
+                epoch_end += 1
+            for idx in range(self._epoch_start, epoch_end):
+                if self._consumed[idx]:
+                    continue
+                cand = fixture_calls[idx]
+                if canonicalize_operation_name(cand["operation"]) == canon_op and _expected_arguments_match(
+                    canon_op, args, actual_arg_graph, cand
+                ):
+                    return idx
+            return -1
+        barrier = fixture_calls[self._epoch_start]
+        if canonicalize_operation_name(barrier["operation"]) == canon_op and _expected_arguments_match(
+            canon_op, args, actual_arg_graph, barrier
+        ):
+            return self._epoch_start
+        return -1
+
+    def _count(self, total: int) -> None:
+        _demand(
+            isinstance(total, int) and not isinstance(total, bool) and total >= self._generated_tokens,
+            "Generated token count must be cumulative and monotonic",
+        )
+        self._generated_tokens = total
+
+    def grade(self, total: int | None = None) -> dict[str, Any]:
+        if total is not None:
+            self._count(total)
+        ok = self._done and self._success
+        expected_external_calls = len(self._fixture_calls)
+        result: dict[str, Any] = {
+            "success": ok,
+            "reward": (1.0 / (1.0 + self._generated_tokens / 1000.0)) if ok else 0.0,
+            "reason": self._reason,
+            "failureCategory": self._failure_category,
+            "generatedTokens": self._generated_tokens,
+            "externalCalls": self._calls,
+            "matchedExternalCalls": self._calls,
+            "expectedExternalCalls": expected_external_calls,
+            "matched_external_calls": self._calls,
+            "expected_external_calls": expected_external_calls,
+            "codeLoadCalls": self._code_load_calls,
+            "codeLoadBytes": self._code_load_bytes,
+            "complete": self._completed,
+        }
+        if self._is_stateful and self._world is not None:
+            result["worldCalls"] = self._world_calls
+            result["finalWorld"] = self._world.snapshot()
+        return result
+
+    def _reject(self, why: str, category: str | None = None) -> dict[str, Any]:
+        self._done = True
+        self._success = False
+        self._reason = why
+        self._failure_category = category if category is not None else why
+        return {"messages": [], "done": self._done, "grade": self.grade()}
+
+    def step(self, action_input: Any, total: int | None = None) -> dict[str, Any]:
+        if total is not None:
+            self._count(total)
+        if self._done:
+            return {"messages": [], "done": self._done, "grade": self.grade()}
+        self._turns += 1
+        if self._turns > self._max_turns:
+            return self._reject("turn-limit")
+
+        try:
+            action = parse_student_action(action_input)
+        except Exception:
+            return self._reject("invalid-action", "malformed-action")
+
+        fixture_calls = self._fixture_calls
+
+        if action["type"] == "complete":
+            try:
+                if self._calls != len(fixture_calls) or self._epoch_start != len(fixture_calls):
+                    return self._reject("incomplete-or-invalid-completion", "missing-external-effects")
+
+                expected_ext_effects = _external_effects_only(
+                    self._prepared.get("effects") or [],
+                    exclude_world=self._is_stateful,
+                )
+                expected_dispatches = sorted(
+                    (e for e in expected_ext_effects if e.get("kind") == "dispatch"),
+                    key=lambda e: e["call"],
+                )
+                expected_settlements = sorted(
+                    (e for e in expected_ext_effects if e.get("kind") == "settlement"),
+                    key=lambda e: e["call"],
+                )
+                recorded_dispatches = [self._recorded_by_index[i][0] for i in range(len(fixture_calls))]
+                recorded_settlements = [self._recorded_by_index[i][1] for i in range(len(fixture_calls))]
+                effects_ok = (
+                    len(expected_ext_effects) == 2 * len(fixture_calls)
+                    and recorded_dispatches == expected_dispatches
+                    and recorded_settlements == expected_settlements
+                )
+                world_state_ok = (
+                    True
+                    if not self._is_stateful or self._world is None
+                    else self._world.matches_expected_final_world(self._expected_final_world)
+                )
+
+                if self._execution_kind == "cli":
+                    self._completed = True
+                    self._done = True
+                    exp_cli = self._prepared.get("expectedCli") or self._prepared.get("outcome") or {
+                        "exitCode": 0,
+                        "stdout": "",
+                        "stderr": "",
+                    }
+                    if action["kind"] != "cli":
+                        self._success = False
+                        self._reason = "outcome-mismatch"
+                        self._failure_category = "wrong-completion-kind"
+                    elif action["exitCode"] != exp_cli["exitCode"]:
+                        self._success = False
+                        self._reason = "outcome-mismatch"
+                        self._failure_category = "wrong-exit-code"
+                    elif action["stdout"] != exp_cli["stdout"]:
+                        self._success = False
+                        self._reason = "outcome-mismatch"
+                        self._failure_category = "wrong-stdout"
+                    elif action["stderr"] != exp_cli["stderr"]:
+                        self._success = False
+                        self._reason = "outcome-mismatch"
+                        self._failure_category = "wrong-stderr"
+                    elif not effects_ok:
+                        self._success = False
+                        self._reason = "outcome-mismatch"
+                        self._failure_category = "effect-mismatch"
+                    elif not world_state_ok:
+                        self._success = False
+                        self._reason = "world-state-mismatch"
+                        self._failure_category = "world-state-mismatch"
+                    else:
+                        self._success = True
+                        self._reason = "verified-complete-execution"
+                        self._failure_category = None
+                    return {"messages": [], "done": self._done, "grade": self.grade()}
+
+                if action["kind"] == "cli":
+                    self._completed = True
+                    self._done = True
+                    self._success = False
+                    self._reason = "outcome-mismatch"
+                    self._failure_category = "wrong-completion-kind"
+                    return {"messages": [], "done": self._done, "grade": self.grade()}
+
+                result = decode_readable({"arguments": action["arguments"], "value": action["value"]})
+                _demand(
+                    isinstance(result["arguments"], list) and len(result["arguments"]) == len(self._prepared["args"]),
+                    "Input argument arity changed",
+                )
+                actual = {
+                    "kind": action["kind"],
+                    "graph": describe_graph([*result["arguments"], result["value"]]),
+                }
+                expected_outcome = self._prepared["outcome"]
+                expected_cmp = {"kind": expected_outcome["kind"], "graph": expected_outcome["graph"]}
+                self._completed = True
+                self._done = True
+                outcome_ok = actual == expected_cmp
+                self._success = outcome_ok and effects_ok and world_state_ok
+                self._reason = (
+                    "verified-complete-execution"
+                    if self._success
+                    else ("outcome-mismatch" if (not outcome_ok or not effects_ok) else "world-state-mismatch")
+                )
+                self._failure_category = None
+                if not self._success:
+                    expected_roots = realize_graph(expected_outcome["graph"])
+                    expected_val = expected_roots.pop()
+                    if actual["kind"] != expected_outcome["kind"]:
+                        self._failure_category = "wrong-completion-kind"
+                    elif describe_graph(result["arguments"]) != describe_graph(expected_roots):
+                        self._failure_category = "mutation-mismatch"
+                    elif describe_graph([result["value"]]) != describe_graph([expected_val]):
+                        self._failure_category = "wrong-exception" if action["kind"] == "throw" else "wrong-return"
+                    elif not effects_ok:
+                        self._failure_category = "effect-mismatch"
+                    else:
+                        self._failure_category = "world-state-mismatch"
+                return {"messages": [], "done": self._done, "grade": self.grade()}
+            except Exception:
+                return self._reject("incomplete-or-invalid-completion", "invalid-completion")
+
+        try:
+            batch = action["calls"] if action["type"] == "calls" else [action]
+            observations: list[dict[str, Any]] = []
+            for item in batch:
+                args = decode_readable(item["arguments"])
+                _demand(isinstance(args, list), "Call arguments must be a list")
+                if item["operation"] == CODE_LOAD_OPERATION:
+                    _demand(is_multifile_task(self._prepared), "code.load is only available on multi-file tasks")
+                    result_items = serve_multilang_code_load(
+                        self._prepared["files"], args, language=self._language
+                    )
+                    self._code_load_calls += 1
+                    self._total_tool_calls += 1
+                    tc_id = item.get("toolCallId") or f"call_{self._total_tool_calls}"
+                    obs = _observation(CODE_LOAD_OPERATION, "fulfilled", result_items, tc_id)
+                    self._code_load_bytes += len(obs["content"].encode("utf-8"))
+                    observations.append(obs)
+                    continue
+                if item["operation"] in (CODE_SEARCH_OPERATION, CODE_LIST_OPERATION):
+                    _demand(is_multifile_task(self._prepared), f"{item['operation']} requires multi-file task")
+                    nav_res = (
+                        serve_code_search(self._prepared["files"], args)
+                        if item["operation"] == CODE_SEARCH_OPERATION
+                        else serve_code_list(self._prepared["files"], args)
+                    )
+                    self._code_load_calls += 1
+                    self._total_tool_calls += 1
+                    tc_id = item.get("toolCallId") or f"call_{self._total_tool_calls}"
+                    obs = _observation(item["operation"], "fulfilled", nav_res, tc_id)
+                    self._code_load_bytes += len(obs["content"].encode("utf-8"))
+                    observations.append(obs)
+                    continue
+                if self._is_stateful and self._world is not None and is_stateful_world_operation(item["operation"]):
+                    status, value = self._world.execute(item["operation"], args)
+                    self._world_calls += 1
+                    self._total_tool_calls += 1
+                    tc_id = item.get("toolCallId") or f"call_{self._total_tool_calls}"
+                    observations.append(_observation(item["operation"], status, value, tc_id))
+                    continue
+
+                actual_arg_graph = describe_graph(args)
+                matched_idx = self._match_expected_call(item["operation"], args, actual_arg_graph)
+                _demand(matched_idx >= 0, "External request mismatch")
+                expected = fixture_calls[matched_idx]
+                self._consumed[matched_idx] = True
+                while self._epoch_start < len(fixture_calls) and self._consumed[self._epoch_start]:
+                    self._epoch_start += 1
+                status = expected["status"]
+                value = expected["result"]
+                self._recorded_by_index[matched_idx] = (
+                    {
+                        "kind": "dispatch",
+                        "call": matched_idx,
+                        "operation": expected["operation"],
+                        "arguments": expected["argumentGraph"],
+                    },
+                    {
+                        "kind": "settlement",
+                        "call": matched_idx,
+                        "operation": expected["operation"],
+                        "status": status,
+                        "result": describe_graph([value], allow_exceptions=True),
+                    },
+                )
+                self._calls += 1
+                self._total_tool_calls += 1
+                tc_id = item.get("toolCallId") or f"call_{self._total_tool_calls}"
+                observations.append(_observation(item["operation"], status, value, tc_id))
+            return {"messages": observations, "done": False}
+        except Exception:
+            return self._reject("external-request-mismatch", "incorrect-external-request")
+
+    def close(self) -> None:
+        self._done = True
+
+
+def create_multilang_session(prepared: dict[str, Any]) -> MultilangExecutionSession:
+    return MultilangExecutionSession(prepared)
+
+
+# ---------------------------------------------------------------------------
+# Audit & Export
+# ---------------------------------------------------------------------------
+
+def audit_multilang_conversation(
+    prepared: dict[str, Any],
+    messages: list[dict[str, Any]],
+    *,
+    trace_format: str = "compact",
+    reasoning_channel: str = "thinking",
+) -> dict[str, Any]:
+    """Replay teacher conversation through a fresh student session and verify exact match."""
+    fmt = _validate_trace_format(trace_format)
+    channel = _validate_reasoning_channel(reasoning_channel)
+    _demand(isinstance(messages, list), "Teacher conversation must be a list")
+    initial = initial_messages(prepared)
+    _demand(messages[: len(initial)] == initial, "Teacher initial prompt differs from live prompt")
+    expected_messages = readable_messages_from_multilang(
+        prepared,
+        trace_format=fmt,
+        reasoning_channel=channel,
+    )
+    _demand(messages == expected_messages, "Teacher narration or observations differ from causal source events")
+
+    session = create_multilang_session(prepared)
+    index = len(initial)
+    calls = 0
+    narration_lines = 0
+    assistant_bytes = 0
+    observation_bytes = 0
+    try:
+        while index < len(messages):
+            message = messages[index]
+            index += 1
+            _demand(
+                message.get("role") == "assistant" and isinstance(message.get("content"), (str, list)),
+                "Expected a teacher action",
+            )
+            visible = assistant_visible_text(message)
+            thinking = assistant_thinking_text(message)
+            action = parse_student_action(message)
+            fence = visible.find("```")
+            prose = visible.strip() if (isinstance(message.get("tool_calls"), list) and message["tool_calls"]) else ("" if fence < 0 else visible[:fence].strip())
+            narration = "\n".join(part for part in (thinking.strip(), prose) if part)
+            if narration:
+                narration_lines += len(narration.split("\n"))
+            assistant_bytes += len(visible.encode("utf-8")) + len(thinking.encode("utf-8"))
+            if message.get("tool_calls"):
+                assistant_bytes += len(_json_compact(message["tool_calls"]).encode("utf-8"))
+            step_res = session.step(message, 0)
+            _demand(not step_res["done"] or step_res["grade"]["success"], f"Teacher replay failed: {step_res.get('grade')}")
+            if action["type"] == "call":
+                calls += 1
+            elif action["type"] == "calls":
+                calls += len(action["calls"])
+            for obs in step_res["messages"]:
+                _demand(index < len(messages) and messages[index] == obs, "Teacher observation differs from live environment")
+                index += 1
+                observation_bytes += len(obs["content"].encode("utf-8"))
+            _demand(not step_res["done"] or index == len(messages), "Teacher conversation continues after completion")
+        final_grade = session.grade()
+        _demand(final_grade["success"], "Teacher conversation never completed")
+        if fmt == "actions-only":
+            _demand(narration_lines == 0, "Removed teacher narration remains in actions-only output")
+        return {
+            "replayVerified": True,
+            "canonicalCausalNarration": True,
+            "observationsMatched": True,
+            "traceFormat": fmt,
+            "reasoningChannel": channel,
+            "messages": len(messages),
+            "calls": calls,
+            "codeLoadCalls": final_grade["codeLoadCalls"],
+            "codeLoadBytes": final_grade["codeLoadBytes"],
+            "narrationLines": narration_lines,
+            "assistantBytes": assistant_bytes,
+            "observationBytes": observation_bytes,
+        }
+    finally:
+        session.close()
+
+
+def export_multilang_example(
+    task: dict[str, Any],
+    *,
+    trace_format: str = "compact",
+    reasoning_channel: str = "thinking",
+) -> dict[str, Any]:
+    """Compile & run native Java/Rust/C task 2x + semantic tracer parity + replay audit."""
+    fmt = _validate_trace_format(trace_format)
+    channel = _validate_reasoning_channel(reasoning_channel)
+    prepared = prepare_multilang_task(task, trace_format=fmt, verify_native=True)
+    messages = readable_messages_from_multilang(
+        prepared,
+        trace_format=fmt,
+        reasoning_channel=channel,
+    )
+    trace_audit = audit_multilang_conversation(
+        prepared,
+        messages,
+        trace_format=fmt,
+        reasoning_channel=channel,
+    )
+    lang = prepared["language"]
+    meta: dict[str, Any] = copy.deepcopy(task.get("metadata") or {})
+    if task.get("features") is not None:
+        meta["features"] = copy.deepcopy(task["features"])
+    if task.get("tier") is not None:
+        meta["tier"] = task["tier"]
+    meta.update({
+        "language": lang,
+        "sourceVerified": True,
+        "native2xVerified": bool(prepared.get("native2xVerified")),
+        "traceParityVerified": bool(prepared.get("traceParityVerified")),
+        "teacher": f"native-{lang}-reference",
+        "traceFormat": fmt,
+        "reasoningChannel": channel,
+        "traceAudit": trace_audit,
+        "traceRenderer": f"native-{lang}-semantic-block-compact",
+        "externalObservationsTrainable": False,
+        "runtimeIdentifiersInTargets": False,
+        "externalCalls": len(prepared["fixture"]["calls"]),
+        "profile": "sequential-data-execution",
+        "exceptionProfile": "declared-error/name-message/1",
+        "optimizerSteps": 0,
+    })
+    if is_multifile_task(prepared):
+        meta["multifile"] = True
+        meta["fileCount"] = len(prepared["files"])
+        meta["entryFile"] = prepared["entryFile"]
+        meta["codeLoadCalls"] = trace_audit["codeLoadCalls"]
+        meta["codeLoadBytes"] = trace_audit["codeLoadBytes"]
+    if prepared["worldMode"] == "stateful":
+        meta["worldMode"] = "stateful"
+    if prepared["executionKind"] == "cli":
+        meta["executionKind"] = "cli"
+    return {
+        "schema": TINKER_MULTILANG_EXECUTION_SCHEMA,
+        "id": prepared["id"],
+        "family": prepared["family"],
+        "sourceHash": prepared["sourceHash"],
+        "task": prepared["task"],
+        "messages": messages,
+        "metadata": meta,
+    }
+
+
+def audit_multilang_supervision(tasks: list[dict[str, Any]], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Deterministic feature-stratified supervision audit for Java/Rust/C tasks."""
+    opts = options or {}
+    formats = list(opts.get("formats", TINKER_TRACE_FORMATS))
+    sample_per_feature = int(opts.get("samplePerFeature", 2))
+    seed = int(opts.get("seed", 17))
+    include_messages = bool(opts.get("includeMessages", False))
+
+    _demand(isinstance(tasks, list) and len(tasks) > 0, "Audit requires a nonempty task list")
+    by_feature: dict[str, list[dict[str, Any]]] = {}
+    selected: dict[str, dict[str, Any]] = {}
+    supplied: dict[str, dict[str, Any]] = {}
+    seen_ids: set[str] = set()
+
+    for row in tasks:
+        inp = row.get("task", row)
+        if row.get("messages"):
+            supplied[inp["id"]] = row
+        _demand(isinstance(inp.get("id"), str) and inp["id"] not in seen_ids, "Audit task IDs must be unique")
+        seen_ids.add(inp["id"])
+        feats = (inp.get("metadata") or {}).get("features") or inp.get("features") or ["unclassified"]
+        for feat in sorted(set(feats)):
+            by_feature.setdefault(feat, []).append(inp)
+
+    for group in by_feature.values():
+        group.sort(key=lambda item: _sha256([seed, item["id"]]))
+        for inp in group[:sample_per_feature]:
+            selected[inp["id"]] = inp
+
+    rows: list[dict[str, Any]] = []
+    pairs: list[dict[str, Any]] = []
+    conversations: dict[str, list[dict[str, Any]]] = {}
+    format_totals: dict[str, dict[str, int]] = {}
+    supplied_audits: list[dict[str, Any]] = []
+
+    want_trace = any(f != "actions-only" for f in formats)
+    for tid in sorted(selected.keys()):
+        inp = selected[tid]
+        prepared = prepare_multilang_task(inp, trace_format="compact" if want_trace else "actions-only", verify_native=True)
+        orig = supplied.get(tid)
+        if orig:
+            _demand(orig.get("sourceHash") == prepared["sourceHash"], "Exported source identity differs from task")
+            meta = orig.get("metadata") or {}
+            supplied_audits.append({
+                "id": tid,
+                **audit_multilang_conversation(
+                    prepared,
+                    orig["messages"],
+                    trace_format=meta.get("traceFormat", "compact"),
+                    reasoning_channel=meta.get("reasoningChannel", "thinking"),
+                ),
+            })
+        for fmt in formats:
+            msgs = readable_messages_from_multilang(prepared, trace_format=fmt)
+            audit = audit_multilang_conversation(prepared, msgs, trace_format=fmt)
+            row = {
+                "id": prepared["id"],
+                "family": prepared["family"],
+                "language": prepared["language"],
+                "sourceHash": prepared["sourceHash"],
+                "taskDigest": _sha256(prepared["task"]),
+                "traceFormat": fmt,
+                **audit,
+                **({"messages": msgs} if include_messages else {}),
+            }
+            rows.append(row)
+            key = _sha256([fmt, msgs[: _initial_prefix_length(msgs)]])
+            conversations.setdefault(key, []).append({"id": tid, "traceFormat": fmt, "messages": msgs})
+            tot = format_totals.setdefault(
+                fmt, {"conversations": 0, "narrationLines": 0, "assistantBytes": 0, "observationBytes": 0}
+            )
+            tot["conversations"] += 1
+            tot["narrationLines"] += audit["narrationLines"]
+            tot["assistantBytes"] += audit["assistantBytes"]
+            tot["observationBytes"] += audit["observationBytes"]
+
+    for group in conversations.values():
+        for idx in range(1, len(group)):
+            left = group[0]
+            right = group[idx]
+            pairs.append({
+                "left": left["id"],
+                "right": right["id"],
+                "traceFormat": left["traceFormat"],
+                **_audit_causal_prefix_pair(left["messages"], right["messages"]),
+            })
+
+    divergences = sum(1 for p in pairs if p.get("testedDivergence"))
+    return {
+        "schema": "tinker-supervision-audit/1",
+        "evidenceKind": "local-teacher-data-audit",
+        "modelPerformanceEvidence": False,
+        "valid": True,
+        "success": True,
+        "failures": [],
+        "summary": {
+            "inputTasks": len(tasks),
+            "sampleTasks": len(selected),
+            "conversations": len(rows),
+            "formats": formats,
+            "causalPairs": len(pairs),
+            "causalDivergencesChecked": divergences,
+        },
+        "seed": seed,
+        "samplePerFeature": sample_per_feature,
+        "inputTasks": len(tasks),
+        "inputDigest": _sha256(tasks),
+        "sampleTasks": len(selected),
+        "formats": formats,
+        "allReplayed": all(r["replayVerified"] for r in rows),
+        "formatTotals": format_totals,
+        "causalPairs": pairs,
+        "causalDivergencesChecked": divergences,
+        "suppliedConversationAudits": supplied_audits,
+        "rows": rows,
+    }
+
+
+__all__ = [
+    "MULTILANG_LANGUAGES",
+    "TINKER_MULTILANG_EXECUTION_SCHEMA",
+    "MultilangExecutionSession",
+    "audit_multilang_conversation",
+    "audit_multilang_supervision",
+    "create_multilang_session",
+    "export_multilang_example",
+    "initial_messages",
+    "is_multilang_language",
+    "normalize_multilang_task",
+    "prepare_multilang_task",
+    "readable_messages_from_multilang",
+]

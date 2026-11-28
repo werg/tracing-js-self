@@ -10,6 +10,10 @@ import statistics
 
 EVAL_BUCKETS = (
     "frontend",
+    "java",
+    "rust",
+    "c",
+    "wasm",
     "multifile",
     "sql",
     "python",
@@ -39,6 +43,20 @@ def task_eval_bucket(row_or_record: dict) -> str:
     )
     if environment == "browser" or "frontend" in features or "browser-dom" in features:
         return "frontend"
+    language = (
+        row_or_record.get("language")
+        or task.get("language")
+        or meta.get("language")
+        or task_meta.get("language")
+    )
+    if language == "java" or task_id.startswith("java-") or "java" in features:
+        return "java"
+    if language == "rust" or task_id.startswith("rust-") or "rust" in features:
+        return "rust"
+    if language == "c" or task_id.startswith("c-") or "c-lang" in features or "lang-c" in features:
+        return "c"
+    if language == "wasm" or task_id.startswith("wasm-") or "wasm" in features:
+        return "wasm"
     has_files = bool(
         isinstance(row_or_record.get("files"), dict) and row_or_record.get("files")
         or isinstance(task.get("files"), dict) and task.get("files")
@@ -47,12 +65,6 @@ def task_eval_bucket(row_or_record: dict) -> str:
     )
     if has_files or "multifile" in features or "code-load" in features:
         return "multifile"
-    language = (
-        row_or_record.get("language")
-        or task.get("language")
-        or meta.get("language")
-        or task_meta.get("language")
-    )
     if language == "sql" or task_id.startswith("sql-") or "sql" in features:
         return "sql"
     if language == "py" or task_id.startswith("py-") or "python" in features:
