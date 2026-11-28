@@ -28,9 +28,9 @@ from typing import Any
 
 from .adapter import AdapterError, ContextOverflow
 from .learning import (DIFFICULTY_SAMPLING_DEFAULTS, choose_validation_checkpoint, compression_coefficient,
-                       curriculum_pick, difficulty_pick, execution_advantages, external_prefix_shaping_reward,
-                       likelihood_advantages, pick_turn_target, sft_epoch_rows, task_metadata,
-                       update_curriculum, update_task_difficulty)
+                       curriculum_pick, difficulty_pick, estimate_trace_length_units, execution_advantages,
+                       external_prefix_shaping_reward, likelihood_advantages, pick_turn_target, sft_epoch_rows,
+                       task_metadata, trace_length_scaling_params, update_curriculum, update_task_difficulty)
 from .metrics import paired_statistics, summarize_records, task_eval_bucket
 
 
@@ -68,6 +68,10 @@ DEFAULTS: dict[str, Any] = {
     "checkpoint_every": 1,
     "length_penalty": 0.25,
     "length_scale_tokens": 2048,
+    "length_trace_log_scale": 0.0,
+    "length_trace_free_budget_fraction": 0.0,
+    "length_trace_penalty_decay": 0.0,
+    "length_trace_ref_units": 256.0,
     "code_load_latency_tokens": 0.0,
     "external_prefix_shaping_weight": 0.0,
     "advantage_mode": "decoupled",
@@ -314,6 +318,16 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
         raise ValueError("held-out fractions must leave training families")
     if not 0 <= config["length_penalty"] < 1:
         raise ValueError("length_penalty must be in [0, 1), so every verified success beats failure")
+    for name in ("length_trace_log_scale", "length_trace_penalty_decay"):
+        value = config[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+    free_frac = config["length_trace_free_budget_fraction"]
+    if isinstance(free_frac, bool) or not isinstance(free_frac, (int, float)) or not math.isfinite(free_frac) or not 0 <= free_frac <= 2:
+        raise ValueError("length_trace_free_budget_fraction must be finite in [0, 2]")
+    ref_units = config["length_trace_ref_units"]
+    if isinstance(ref_units, bool) or not isinstance(ref_units, (int, float)) or not math.isfinite(ref_units) or ref_units <= 0:
+        raise ValueError("length_trace_ref_units must be finite and positive")
     if (isinstance(config["code_load_latency_tokens"], bool)
             or not isinstance(config["code_load_latency_tokens"], (int, float))
             or not math.isfinite(config["code_load_latency_tokens"])
@@ -897,11 +911,19 @@ def prompt_messages(messages: list[dict], config: dict) -> list[dict]:
     return result
 
 
-def compression_reward(success: bool, generated_tokens: int, config: dict) -> float:
+def compression_reward(
+    success: bool,
+    generated_tokens: int,
+    config: dict,
+    *,
+    trace_length_units: float | None = None,
+) -> float:
     if not success:
         return 0.0
     coefficient = config["length_penalty"] if config.get("rl_objective", "likelihood") in ("compression", "likelihood") else 0.0
-    return 1.0 - coefficient * min(generated_tokens / config["length_scale_tokens"], 1.0)
+    scaling = trace_length_scaling_params(config, float(coefficient), 0.0 if trace_length_units is None else float(trace_length_units))
+    excess = max(0.0, float(generated_tokens) - scaling["free_budget"])
+    return 1.0 - scaling["effective_coefficient"] * min(excess / scaling["effective_scale"], 1.0)
 
 
 def _has_thinking_without_text(message: dict, text: str) -> bool:
@@ -1020,7 +1042,9 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
         grade["matched_external_calls"] = int(matched_ext)
         grade["expected_external_calls"] = int(expected_ext)
         if grade["success"]:
-            grade["reward"] = compression_reward(True, total, config)
+            grade["reward"] = compression_reward(
+                True, total, config, trace_length_units=estimate_trace_length_units(task)
+            )
         else:
             grade["reward"] = external_prefix_shaping_reward(grade, config)
         grade["generatedTokens"] = total
@@ -2053,17 +2077,27 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
             and bool(config.get("multiturn_opsd_on_failure", False))
             and hasattr(adapter, "score_rollout_turn_failure")
         )
-        for group_idx, (row, curriculum_selection, _seeds, _tt, group_mode) in enumerate(batch_groups):
+        for group_idx, (row, curriculum_selection, _seeds, turn_target, group_mode) in enumerate(batch_groups):
             group_records = records[group_idx * group_size:(group_idx + 1) * group_size]
             is_likelihood_group = (group_mode == "likelihood")
-            sig = likelihood_advantages(group_records, config, coefficient) if is_likelihood_group else execution_advantages(group_records, config, coefficient)
+            trace_units = estimate_trace_length_units(row, turn_target=turn_target)
+            sig = (
+                likelihood_advantages(group_records, config, coefficient, trace_length_units=trace_units)
+                if is_likelihood_group
+                else execution_advantages(group_records, config, coefficient, trace_length_units=trace_units)
+            )
             all_signals.append(sig)
             for index, record in enumerate(group_records):
                 record.update(advantage=sig["advantages"][index],
                               correctness_advantage=sig["correctness_advantages"][index],
                               length_advantage=sig["length_advantages"][index],
                               length_contribution=sig["length_contributions"][index],
-                              compression_coefficient=coefficient)
+                              compression_coefficient=sig["effective_compression_coefficient"],
+                              base_compression_coefficient=coefficient,
+                              effective_compression_coefficient=sig["effective_compression_coefficient"],
+                              effective_length_scale=sig["effective_length_scale"],
+                              length_free_budget=sig["length_free_budget"],
+                              trace_length_units=sig["trace_length_units"])
                 if is_likelihood_group:
                     t_adv = sig["target_advantages"][index]
                     record["target_advantage"] = t_adv
@@ -2273,6 +2307,10 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
             sum(1 for r in rollout_group_records if r["grade"]["success"]) / len(rollout_group_records)
             if rollout_group_records else None
         )
+        mean_trace_units = statistics.fmean(s["trace_length_units"] for s in all_signals) if all_signals else 0.0
+        mean_eff_scale = statistics.fmean(s["effective_length_scale"] for s in all_signals) if all_signals else float(config["length_scale_tokens"])
+        mean_eff_coef = statistics.fmean(s["effective_compression_coefficient"] for s in all_signals) if all_signals else float(coefficient)
+        mean_free_budget = statistics.fmean(s["length_free_budget"] for s in all_signals) if all_signals else 0.0
         append_jsonl(output_dir / "metrics.jsonl", {"stage": "rl", "step": step + 1,
                      "update_attempt_id": pending["attempt_id"] if pending else None,
                      "learning_rate": lr,
@@ -2289,7 +2327,12 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                          "multiturn_opsd_turns": multiturn_opsd_turns}
                         if multiturn_hybrid else {}),
                      "group_kind": signals["group_kind"], "zero_advantage_group": signals["zero_advantage_group"],
-                     "compression_coefficient": coefficient, "length_signal": signals["length_signal"],
+                     "compression_coefficient": coefficient,
+                     "effective_compression_coefficient": mean_eff_coef,
+                     "effective_length_scale": mean_eff_scale,
+                     "length_free_budget": mean_free_budget,
+                     "trace_length_units": mean_trace_units,
+                     "length_signal": signals["length_signal"],
                      "correctness_signal": signals["correctness_signal"], "curriculum": curriculum_result,
                      "regularization_only_update": regularization_only,
                      "group_counts": dict(counters), "optimizer_updates": state.get("rl_optimizer_updates", 0),
