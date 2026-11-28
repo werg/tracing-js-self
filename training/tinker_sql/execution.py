@@ -1262,6 +1262,10 @@ def _build_ondemand_teacher_turns(prepared: dict[str, Any]) -> list[dict[str, An
 
         for turn_idx, batch_spec in enumerate(raw_batches):
             _demand(isinstance(batch_spec, list) and len(batch_spec) > 0, "Each teacher tool batch must be non-empty")
+            # Snapshot strictly prior observations BEFORE executing this turn's calls!
+            prev_summary = ", ".join(
+                f"{t}:{len(d['rows'])} rows" for t, d in sorted(observed_by_table.items())
+            )
             resolved_calls: list[dict[str, Any]] = []
             observations: list[dict[str, Any]] = []
             desc_parts: list[str] = []
@@ -1299,9 +1303,6 @@ def _build_ondemand_teacher_turns(prepared: dict[str, Any]) -> list[dict[str, An
                     f"EXEC: Batch {len(resolved_calls)} independent read(s) from catalog/indexes: {'; '.join(desc_parts)}",
                 ]
             else:
-                prev_summary = ", ".join(
-                    f"{t}:{len(d['rows'])} rows" for t, d in sorted(observed_by_table.items())
-                )
                 trace_lines = [
                     f"EXEC: Prior observations loaded ({prev_summary}); batch {len(resolved_calls)} follow-up lookup(s): {'; '.join(desc_parts)}",
                 ]

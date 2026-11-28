@@ -406,6 +406,13 @@ class TestSqlRuntime(unittest.TestCase):
         for i in range(3):
             self.assertEqual(msgs[4 + i]["role"], "tool")
 
+        # Verify Turn 2 thinking cites ONLY strictly prior observations (orders), never future lookup counts
+        turn2 = msgs[7]
+        t2_thinking = turn2["content"][0]["thinking"]
+        self.assertIn("Prior observations loaded (orders:4 rows)", t2_thinking)
+        self.assertNotIn("customers:4 rows", t2_thinking)
+        self.assertNotIn("products:4 rows", t2_thinking)
+
         # Commutative plan test: a completely different plan (full scan in reverse table order via JSON calls) PASSES!
         prepared = prepare_sql_task(task)
         sess = create_sql_session(prepared)
