@@ -30,6 +30,7 @@ import {normalizeCodebaseSpec, codebaseSourceHash, renderRepoManifest,
   CODE_SEARCH_TOOL_SPEC, CODE_LIST_TOOL_SPEC, ADAPTIVE_MANIFEST_FILE_THRESHOLD,
   transpileSingleModuleToCjs} from './tinker-codebase.js';
 import {BROWSER_TOOL_DESCRIPTIONS, DEFAULT_BROWSER_HTML, DEFAULT_BROWSER_URL, scanPublicSourceBrowserTools} from './tinker-browser-dom.js';
+import {prepareWasmTask, createWasmSession, readableWasmMessages, auditWasmConversation, exportWasmExample} from './tinker-wasm.js';
 
 export const TINKER_EXECUTION_SCHEMA = 'readable-js-execution/1';
 export const TINKER_TRACE_FORMATS = Object.freeze(['full', 'compact', 'actions-only']);
@@ -1248,6 +1249,7 @@ function syntheticFixtureEffects(fixtureCalls) {
  * In executionMode === 'native', execute directly in real Node/V8 without the
  * bounded owned-interpreter subset restriction. */
 export async function prepareTinkerTask(input, options = {}) {
+  if (input?.language === 'wasm') return await prepareWasmTask(input, options);
   const prepared = normalizeTask(input);
   if (prepared.executionKind === 'cli') {
     const format = options.traceFormat ? traceFormat(options) : 'actions-only';
@@ -1466,6 +1468,9 @@ function completionActionFromOutcome(outcome) {
 /** Converts canonical journal events into causal readable turns, using source
  * text and values rather than event IDs, heap IDs, hashes, or controller state. */
 export function readableMessagesFromJournal(bundle, prepared, options = {}) {
+  if (prepared?.language === 'wasm' || prepared?.task?.language === 'wasm') {
+    return readableWasmMessages(prepared, options);
+  }
   const format = traceFormat(options), channel = reasoningChannel(options);
   const messages = initialMessages(prepared);
   const dispatches = prepared.effects.filter(row => row.kind === 'dispatch');
@@ -1542,6 +1547,7 @@ export function readableMessagesFromJournal(bundle, prepared, options = {}) {
 }
 
 export async function exportTinkerExample(input, options = {}) {
+  if (input?.language === 'wasm') return await exportWasmExample(input, options);
   const format = traceFormat(options), channel = reasoningChannel(options);
   const prepared = await prepareTinkerTask(input, {traceFormat: format});
   const messages = readableMessagesFromJournal(prepared.bundle, prepared, {traceFormat: format, reasoningChannel: channel});
@@ -1565,6 +1571,9 @@ export async function exportTinkerExample(input, options = {}) {
  * that narration came only from the causal event renderer for the named
  * format and reasoning channel. */
 export async function auditTeacherConversation(prepared, messages, options = {}) {
+  if (prepared?.language === 'wasm' || prepared?.task?.language === 'wasm') {
+    return await auditWasmConversation(prepared, messages, options);
+  }
   const format = traceFormat(options), channel = reasoningChannel(options);
   demand(Array.isArray(messages), 'Teacher conversation must be an array');
   const initial = initialMessages(prepared);
@@ -1903,6 +1912,9 @@ function filterNonWorldEffects(prepared, rawEffects, isNative) {
  * Independent pure reads within the current causal epoch (before the next barrier)
  * may execute in any order, while barriers and cross-epoch ordering remain strict. */
 export function createTinkerSession(prepared) {
+  if (prepared?.language === 'wasm' || prepared?.task?.language === 'wasm') {
+    return createWasmSession(prepared);
+  }
   const isNative = prepared.executionMode === 'native';
   const executionKind = prepared.executionKind ?? prepared.task?.executionKind ?? 'function';
   const worldMode = prepared.worldMode ?? prepared.task?.worldMode ?? 'scripted';
