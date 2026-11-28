@@ -35,6 +35,36 @@ import {prepareWasmTask, createWasmSession, readableWasmMessages, auditWasmConve
 export const TINKER_EXECUTION_SCHEMA = 'readable-js-execution/1';
 export const TINKER_TRACE_FORMATS = Object.freeze(['full', 'compact', 'actions-only']);
 export const TINKER_REASONING_CHANNELS = Object.freeze(['thinking', 'text']);
+export const CONTEXT_HANDOVER_OPERATION = 'context.handover';
+export const CONTEXT_HANDOVER_TOOL_SPEC = Object.freeze({
+  type: 'function',
+  function: {
+    name: CONTEXT_HANDOVER_OPERATION,
+    description:
+      'Compact conversation history mid-episode into a fresh lean window while preserving all live runtime/world state and completed external effects. ' +
+      'Pass {"state":"...","load":[...],"drop_previous_code":true} (or {"arguments":[{"state":"...","load":[...],"drop_previous_code":true}]}). ' +
+      'state must describe active call stack, line/phase, live mutated variables & aliases, completed external effects, and exact next step; ' +
+      'load is an optional array of code.load directives ({path, mode: "file"|"range"|"outline"|"imports", startLine?, endLine?, symbol?}) to preload into the fresh window.',
+    parameters: {
+      type: 'object',
+      properties: {
+        state: {
+          type: 'string',
+          description: 'Structured prose describing active call stack, line/phase, live mutated variables & aliases, completed external effects, and exact next step.',
+        },
+        load: {
+          type: 'array',
+          description: 'Optional list of code.load directives ({path, mode?, startLine?, endLine?, symbol?}) to preload into the compacted window.',
+        },
+        drop_previous_code: {
+          type: 'boolean',
+          description: 'Whether to drop previously loaded code from the compacted window (default true).',
+        },
+      },
+      required: ['state'],
+    },
+  },
+});
 const clone = structuredClone;
 const demand = (condition, message) => { if (!condition) throw new TypeError(message); };
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
@@ -822,7 +852,10 @@ function buildSystemPrompt(operations, prepared) {
     extra.push('- Browser I/O calls (localStorage/sessionStorage/alert/confirm/prompt) invoke the declared browser.* tools in execution order.');
   }
   if (prepared.files || operations.includes('code.load')) {
-    extra.push('- For unloaded repository files, invoke code.load with {"arguments":[...]} on demand (whole file for small files, symbol snippet or line range for large files; you may batch multiple requests).');
+    extra.push('- For unloaded repository files, invoke code.load with {"arguments":[...]} on demand (supports mode: "file"|"range"|"outline"|"imports", or symbol snippets; you may batch multiple requests).');
+  }
+  if (operations.includes(CONTEXT_HANDOVER_OPERATION)) {
+    extra.push('- Context compaction: you may invoke context.handover with {"state":"...","load":[...],"drop_previous_code":true} to compact conversation history into a fresh lean window while preserving all completed external effects and mutable virtual world state.');
   }
   return extra.length ? basePrompt + '\n' + extra.join('\n') : basePrompt;
 }
@@ -887,6 +920,12 @@ function normalizeTask(input) {
   const declaredTools = input.declaredTools === undefined ? null : clone(input.declaredTools);
   if (declaredTools !== null) {
     demand(Array.isArray(declaredTools) && declaredTools.every(t => typeof t === 'string' && t.length > 0), 'declaredTools must be an array of non-empty strings');
+  }
+  const enableHandover = Boolean(input.enableHandover ?? false);
+  const handoverPressureTokens = input.handoverPressureTokens === undefined || input.handoverPressureTokens === null
+    ? null : input.handoverPressureTokens;
+  if (handoverPressureTokens !== null) {
+    demand(Number.isSafeInteger(handoverPressureTokens) && handoverPressureTokens > 0, 'handoverPressureTokens must be a positive integer');
   }
   let argv = null, stdin = '', expectedCli = null;
   if (executionKind === 'cli') {
@@ -1001,10 +1040,11 @@ function normalizeTask(input) {
   let expectedOutcome = null;
   if (input.expectedOutcome !== undefined && input.expectedOutcome !== null) {
     demand(plain(input.expectedOutcome) && ['return', 'throw'].includes(input.expectedOutcome.kind), 'Invalid expectedOutcome');
-    const outArgs = input.expectedOutcome.arguments !== undefined ? decodeReadable(input.expectedOutcome.arguments) : clone(args);
+    const rawOutArgs = input.expectedOutcome.arguments !== undefined ? input.expectedOutcome.arguments : encodeReadable(args);
+    const decodedEo = decodeReadable({arguments: rawOutArgs, value: input.expectedOutcome.value});
+    const outArgs = decodedEo.arguments;
     demand(Array.isArray(outArgs) && outArgs.length === args.length, 'expectedOutcome.arguments arity mismatch');
-    const outVal = decodeReadable(input.expectedOutcome.value);
-    expectedOutcome = {kind: input.expectedOutcome.kind, graph: describeGraph([...outArgs, outVal])};
+    expectedOutcome = {kind: input.expectedOutcome.kind, graph: describeGraph([...outArgs, decodedEo.value])};
   }
   const randomMode = input.randomMode ?? 'seeded';
   demand(['seeded', 'tool'].includes(randomMode), 'randomMode must be seeded or tool');
@@ -1018,6 +1058,8 @@ function normalizeTask(input) {
     ...(initialWorld ? {initialWorld: encodeWorldSpec(initialWorld)} : {}),
     ...(expectedFinalWorld ? {expectedFinalWorld: encodeWorldSpec(expectedFinalWorld)} : {}),
     ...(declaredTools ? {declaredTools} : {}),
+    ...(enableHandover ? {enableHandover: true} : {}),
+    ...(handoverPressureTokens !== null ? {handoverPressureTokens} : {}),
     ...(environment ? {environment, initialUrl, initialHtml} : {}),
     ...(randomMode !== 'seeded' ? {randomMode} : {}), randomSeed, nativeBindings, args: encodeReadable(args), freshRandomCalls: 0,
     fixture: {calls: decodedCalls.map(call => ({operation: call.operation, arguments: encodeReadable(call.arguments),
@@ -1026,7 +1068,10 @@ function normalizeTask(input) {
     ...(hasFiles ? {files: codebase.files, entryFile: codebase.entryFile, initialLoadedFiles: codebase.initialLoadedFiles} : {}),
     executionKind, ...(executionKind === 'cli' ? {argv, stdin, expectedCli} : {}),
     worldMode, ...(initialWorld ? {initialWorld} : {}), ...(expectedFinalWorld ? {expectedFinalWorld} : {}),
-    ...(declaredTools ? {declaredTools} : {}), ...(expectedOutcome ? {expectedOutcome} : {}),
+    ...(declaredTools ? {declaredTools} : {}),
+    ...(enableHandover ? {enableHandover: true} : {}),
+    ...(handoverPressureTokens !== null ? {handoverPressureTokens} : {}),
+    ...(expectedOutcome ? {expectedOutcome} : {}),
     environment, initialUrl, initialHtml, executionMode, randomMode, randomSeed, maxSteps, timeoutMs, task};
 }
 
@@ -1073,7 +1118,18 @@ function publicScanUnits(prepared) {
   return units;
 }
 
+function isHandoverEnabled(prepared) {
+  return Boolean(
+    prepared.enableHandover ||
+    prepared.task?.enableHandover ||
+    (Number.isSafeInteger(prepared.handoverPressureTokens) && prepared.handoverPressureTokens > 0) ||
+    (Number.isSafeInteger(prepared.task?.handoverPressureTokens) && prepared.task.handoverPressureTokens > 0) ||
+    (Array.isArray(prepared.declaredTools) && prepared.declaredTools.includes(CONTEXT_HANDOVER_OPERATION)),
+  );
+}
+
 function toolDeclaration(operation, prepared) {
+  if (operation === CONTEXT_HANDOVER_OPERATION) return CONTEXT_HANDOVER_TOOL_SPEC;
   if (operation === 'code.search') return CODE_SEARCH_TOOL_SPEC;
   if (operation === 'code.list') return CODE_LIST_TOOL_SPEC;
   if (operation === 'code.load') {
@@ -1081,13 +1137,17 @@ function toolDeclaration(operation, prepared) {
       type: 'function',
       function: {
         name: 'code.load',
-        description: 'Load source code on demand from unloaded repository files. Pass {"arguments":[req1, ...]} where each request is {"path":"rel/path.js"} (whole file), {"path":"rel/path.js","symbol":"name"} (symbol snippet with imports and top-level consts), or {"path":"rel/path.js","startLine":1,"endLine":50} (1-based inclusive line range). Batch multiple requests in one call when helpful.',
+        description:
+          'Load source code on demand from repository files. Pass {"arguments":[req1, ...]} where each request supports optional "mode": "file" | "range" | "outline" | "imports": ' +
+          '{"path":"rel/path.js"} (whole file), {"path":"rel/path.js","mode":"outline"} (compact structural outline of functions, classes, methods, exports, constants with exact line ranges), ' +
+          '{"path":"rel/path.js","mode":"imports"} (imports & exports with resolved repo-relative paths), ' +
+          '{"path":"rel/path.js","symbol":"name"} (symbol snippet with imports and top-level consts), or {"path":"rel/path.js","startLine":1,"endLine":50} (1-based inclusive line range). Batch multiple requests when helpful.',
         parameters: {
           type: 'object',
           properties: {
             arguments: {
               type: 'array',
-              description: 'Ordered list of code.load request objects ({path}, {path, symbol}, or {path, startLine, endLine}).',
+              description: 'Ordered list of code.load request objects ({path, mode?: "file"|"range"|"outline"|"imports", symbol?, startLine?, endLine?}).',
             },
           },
           required: ['arguments'],
@@ -1178,6 +1238,9 @@ function initialMessages(prepared) {
   }
   if (Array.isArray(prepared.declaredTools)) {
     for (const op of prepared.declaredTools) names.add(op);
+  }
+  if (isHandoverEnabled(prepared)) {
+    names.add(CONTEXT_HANDOVER_OPERATION);
   }
   const operations = [...names].sort();
   let parts;
@@ -1635,6 +1698,9 @@ function validateActionObject(action) {
   if (action.type === 'call') {
     const fields = Object.keys(action).sort().join(',');
     demand(fields === 'arguments,operation,type' && typeof action.operation === 'string', 'Invalid external call action');
+    if (action.operation === CONTEXT_HANDOVER_OPERATION && plain(action.arguments)) {
+      return {...action, arguments: [action.arguments]};
+    }
     return action;
   }
   if ((action.type === 'complete' || !own(action, 'type')) && action.kind === 'cli') {
@@ -1670,6 +1736,9 @@ function parseToolCall(tc) {
   if (Array.isArray(rawArgs)) args = rawArgs;
   else if (plain(rawArgs) && Array.isArray(rawArgs.arguments) && Object.keys(rawArgs).length === 1) args = rawArgs.arguments;
   else if (fn.name === 'code.load' && plain(rawArgs) && plain(rawArgs.arguments) && Object.keys(rawArgs).length === 1) args = [rawArgs.arguments];
+  else if (fn.name === 'code.load' && plain(rawArgs) && typeof rawArgs.path === 'string') args = [rawArgs];
+  else if (fn.name === CONTEXT_HANDOVER_OPERATION && plain(rawArgs) && plain(rawArgs.arguments) && Object.keys(rawArgs).length === 1) args = [rawArgs.arguments];
+  else if (fn.name === CONTEXT_HANDOVER_OPERATION && plain(rawArgs) && typeof rawArgs.state === 'string') args = [rawArgs];
   else if (plain(rawArgs) && Object.keys(rawArgs).length === 0) args = [];
   else throw new TypeError('Invalid tool call arguments');
   const toolCallId = typeof tc.id === 'string' && tc.id.length > 0 ? tc.id : null;
@@ -2244,6 +2313,56 @@ function filterNonWorldEffects(prepared, rawEffects, isNative) {
   return out;
 }
 
+function buildCompactInitialUserMessage(prepared, baseUserMessage, dropPreviousCode) {
+  if (!dropPreviousCode || !prepared.files) {
+    return baseUserMessage;
+  }
+  const parts = [
+    prepared.executionKind === 'cli'
+      ? 'Execute this multi-file JavaScript/TypeScript CLI program (compacted window; use code.load for additional slices).'
+      : 'Execute this multi-file JavaScript/TypeScript program (compacted window; use code.load for additional slices).',
+    renderRepoManifest(prepared.files, prepared.entryFile, []),
+  ];
+  if (prepared.executionKind === 'cli') {
+    parts.push('Command argv: ' + JSON.stringify(prepared.argv ?? []));
+    parts.push('Stdin: ' + JSON.stringify(prepared.stdin ?? ''));
+  } else {
+    parts.push('Entry: ' + prepared.entry + ' in ' + prepared.entryFile + ' with arguments ' + JSON.stringify(encodeReadable(prepared.args)));
+  }
+  if (prepared.environment === 'browser') {
+    parts.push('Initial URL: ' + prepared.initialUrl);
+  }
+  return {role: 'user', content: parts.join('\n')};
+}
+
+function formatHandoverContinuationMessage(handoverCount, state, loadResults) {
+  const sections = [
+    `[Context Handover #${handoverCount}]`,
+    'Continue execution from this exact handover checkpoint. All completed external effects and mutable virtual world state remain intact—do NOT repeat already-completed external calls.',
+    '',
+    '### Handover State',
+    state.trim(),
+  ];
+  if (Array.isArray(loadResults) && loadResults.length > 0) {
+    sections.push('', '### Preloaded Code Slices');
+    for (const item of loadResults) {
+      if (item.error) {
+        sections.push(`- ${item.path || '(unknown)'}: ERROR: ${item.error}`);
+        continue;
+      }
+      const mode = item.mode ?? 'file';
+      const rangeTag = item.startLine !== undefined && item.endLine !== undefined
+        ? `, L${item.startLine}-L${item.endLine}`
+        : (item.symbol ? `, symbol=${item.symbol}` : '');
+      const fenceLang = /\.(?:ts|tsx|mts|cts)$/i.test(item.path ?? '') ? 'typescript'
+        : (/\.json$/i.test(item.path ?? '') ? 'json' : 'javascript');
+      sections.push(`File: ${item.path} (${mode}${rangeTag})`);
+      sections.push('```' + (mode === 'outline' || mode === 'imports' ? 'text' : fenceLang) + '\n' + (item.content ?? '') + '\n```');
+    }
+  }
+  return {role: 'user', content: sections.join('\n')};
+}
+
 /** Live student state has no teacher trace continuation. A rejected request
  * ends the rollout without disclosing the expected next operation or result.
  * Independent pure reads within the current causal epoch (before the next barrier)
@@ -2256,6 +2375,7 @@ export function createTinkerSession(prepared) {
   const executionKind = prepared.executionKind ?? prepared.task?.executionKind ?? 'function';
   const worldMode = prepared.worldMode ?? prepared.task?.worldMode ?? 'scripted';
   const isStateful = worldMode === 'stateful';
+  const handoverEnabled = isHandoverEnabled(prepared);
   const world = isStateful ? createStatefulWorld(prepared.initialWorld ?? prepared.task?.initialWorld ?? {}) : null;
   const expectedFinalWorld = isStateful ? (prepared.expectedFinalWorld ?? prepared.task?.expectedFinalWorld ?? null) : null;
   const rawCalls = prepared.fixture.calls;
@@ -2272,7 +2392,9 @@ export function createTinkerSession(prepared) {
   const recordedSettlements = new Array(expectedExternalCalls);
   let epochStart = 0;
   let done = false, completed = false, success = false, reason = 'incomplete', failureCategory = 'incomplete',
-    generatedTokens = 0, calls = 0, worldCalls = 0, totalToolCalls = 0, turns = 0, codeLoadCalls = 0, codeLoadBytes = 0;
+    generatedTokens = 0, calls = 0, worldCalls = 0, totalToolCalls = 0, turns = 0, codeLoadCalls = 0, codeLoadBytes = 0,
+    handoverCount = 0;
+  const baseMessages = initialMessages(prepared);
   const maxTurns = prepared.task.maxTurns ?? 256;
   demand(Number.isSafeInteger(maxTurns) && maxTurns > 0 && maxTurns <= 4096, 'Invalid rollout turn limit');
   const count = total => {
@@ -2285,7 +2407,8 @@ export function createTinkerSession(prepared) {
       reason, failureCategory, generatedTokens, externalCalls: calls,
       matchedExternalCalls: calls, expectedExternalCalls, complete: completed,
       ...(isStateful ? {worldCalls, finalWorld: world.snapshot()} : {}),
-      ...(prepared.files ? {codeLoadCalls, codeLoadBytes} : {})};
+      ...(prepared.files ? {codeLoadCalls, codeLoadBytes} : {}),
+      ...(handoverEnabled || handoverCount > 0 ? {handoverCount} : {})};
   };
   const reject = (why, category = why) => { done = true; success = false; reason = why; failureCategory = category;
     return {messages: [], done, grade: grade()}; };
@@ -2314,7 +2437,7 @@ export function createTinkerSession(prepared) {
     return -1;
   }
   return {
-    messages: initialMessages(prepared),
+    messages: clone(baseMessages),
     async step(text, total = generatedTokens) {
       count(total);
       if (done) return {messages: [], done, grade: grade()};
@@ -2393,7 +2516,52 @@ export function createTinkerSession(prepared) {
       try {
         const batch = action.type === 'calls' ? action.calls : [action];
         const observations = [];
+        let compacted = false;
+        let compactedMessages = null;
         for (const item of batch) {
+          if (item.operation === CONTEXT_HANDOVER_OPERATION) {
+            demand(handoverEnabled, 'context.handover is not enabled for this task');
+            const rawArgs = decodeReadable(item.arguments);
+            const payload = Array.isArray(rawArgs) ? (rawArgs.length === 1 ? rawArgs[0] : null) : rawArgs;
+            demand(plain(payload) && typeof payload.state === 'string' && payload.state.trim().length > 0 && payload.state.length <= 65536,
+              'context.handover requires a non-empty bounded state string');
+            const rawLoad = payload.load ?? [];
+            demand(Array.isArray(rawLoad), 'context.handover load must be an array of code.load directives');
+            const dropPreviousCode = payload.drop_previous_code ?? payload.dropPreviousCode ?? true;
+            demand(typeof dropPreviousCode === 'boolean', 'context.handover drop_previous_code must be a boolean');
+            let loadResults = [];
+            if (rawLoad.length > 0) {
+              if (prepared.files) {
+                loadResults = serveCodeLoad(prepared.files, rawLoad);
+                codeLoadCalls++;
+                codeLoadBytes += codeLoadResultBytes(loadResults);
+              } else {
+                loadResults = rawLoad.map(r => ({path: String(r?.path ?? ''), error: 'No multi-file codebase attached'}));
+              }
+            }
+            handoverCount++;
+            totalToolCalls++;
+            const systemMsg = baseMessages.find(m => m.role === 'system');
+            const toolDeclareMsg = baseMessages.find(m => m.role === 'tool_declare');
+            const baseUserMsg = baseMessages.find(m => m.role === 'user');
+            const compactTaskMsg = buildCompactInitialUserMessage(prepared, baseUserMsg, dropPreviousCode);
+            const continuationMsg = formatHandoverContinuationMessage(handoverCount, payload.state, loadResults);
+            compacted = true;
+            compactedMessages = [
+              clone(systemMsg),
+              ...(toolDeclareMsg ? [clone(toolDeclareMsg)] : []),
+              clone(compactTaskMsg),
+              continuationMsg,
+            ];
+            const toolCallId = item.toolCallId ?? ('handover_' + handoverCount);
+            observations.push(observation(CONTEXT_HANDOVER_OPERATION, 'fulfilled', {
+              compacted: true,
+              handoverCount,
+              drop_previous_code: dropPreviousCode,
+              loaded: loadResults,
+            }, toolCallId));
+            continue;
+          }
           if (prepared.files && item.operation === 'code.load') {
             const args = decodeReadable(item.arguments);
             const loadResults = serveCodeLoad(prepared.files, args);
@@ -2447,7 +2615,9 @@ export function createTinkerSession(prepared) {
           const toolCallId = item.toolCallId ?? ('call_' + calls);
           observations.push(observation(item.operation, status, value, toolCallId));
         }
-        return {messages: observations, done: false};
+        return compacted
+          ? {messages: observations, done: false, compacted: true, handoverCount, compactedMessages}
+          : {messages: observations, done: false};
       } catch { return reject('external-request-mismatch', 'incorrect-external-request'); }
     },
     grade,

@@ -47,10 +47,12 @@ GUEST_FILENAME_PREFIX = "<guest:"
 
 CODE_LOAD_TOOL_DESCRIPTION = (
     "Load Python source code from repository files on demand. "
-    'Pass {"arguments": [req1, ...]} where each request is '
+    'Pass {"arguments": [req1, ...]} where each request supports optional "mode": "file" | "range" | "outline" | "imports": '
     '{"path": "pkg/utils.py"} (whole file; prefer for small files <= 3 KB to save round-trips), '
-    '{"path": "pkg/parser.py", "symbol": "parse_expr"} (AST symbol snippet with imports & constants; prefer for large files), '
-    'or {"path": "pkg/parser.py", "start_line": 40, "end_line": 95} (bounded 1-based line range). '
+    '{"path": "pkg/parser.py", "mode": "outline"} (compact AST outline of classes, functions, methods, and constants with exact line ranges), '
+    '{"path": "pkg/parser.py", "mode": "imports"} (imports & exports with resolved repo-relative paths for dependency mapping), '
+    '{"path": "pkg/parser.py", "symbol": "parse_expr"} (AST symbol snippet with imports & constants), '
+    'or {"path": "pkg/parser.py", "startLine": 40, "endLine": 95} (bounded 1-based line range; start_line/end_line also accepted). '
     "Multiple requests may be batched in one call."
 )
 
@@ -729,6 +731,309 @@ def _normalize_code_load_requests(requests: Any) -> list[Any]:
     return [requests]
 
 
+def _safe_unparse(node: ast.AST | None, max_chars: int = 80) -> str:
+    if node is None:
+        return ""
+    try:
+        text = ast.unparse(node).replace("\n", " ")
+    except Exception:
+        return ""
+    text = re.sub(r"\s+", " ", text).strip()
+    return text if len(text) <= max_chars else text[: max_chars - 3] + "..."
+
+
+def _format_py_func_signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
+    prefix = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+    args_str = _safe_unparse(node.args, max_chars=90)
+    ret_str = f" -> {_safe_unparse(node.returns, max_chars=40)}" if node.returns is not None else ""
+    decs = [f"@{_safe_unparse(d, max_chars=32)}" for d in node.decorator_list[:2]]
+    dec_prefix = (" ".join(decs) + " ") if decs else ""
+    return f"{dec_prefix}{prefix}{node.name}({args_str}){ret_str}"
+
+
+def build_python_outline(source: str, rel_path: str) -> dict[str, Any]:
+    """Build a compact AST structural outline of a Python file with exact 1-based line ranges."""
+    src_bytes = len(source.encode("utf-8"))
+    src_lines = source.splitlines()
+    total_lines = len(src_lines)
+    entries: list[dict[str, Any]] = []
+    import_spans: list[tuple[int, int]] = []
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        header = f"# Outline: {rel_path} ({total_lines} lines, {src_bytes} bytes)"
+        return {
+            "entries": [],
+            "content": header,
+            "total_lines": total_lines,
+            "full_bytes": src_bytes,
+            "bytes": len(header.encode("utf-8")),
+        }
+
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            import_spans.append((node.lineno, node.end_lineno or node.lineno))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = _decorator_start_line(node)
+            end = node.end_lineno or node.lineno
+            sig = _format_py_func_signature(node)
+            entries.append({
+                "name": node.name,
+                "kind": "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
+                "exported": not node.name.startswith("_"),
+                "signature": sig,
+                "startLine": start,
+                "endLine": end,
+            })
+        elif isinstance(node, ast.ClassDef):
+            start = _decorator_start_line(node)
+            end = node.end_lineno or node.lineno
+            bases = ", ".join(_safe_unparse(b, max_chars=32) for b in node.bases[:4])
+            decs = [f"@{_safe_unparse(d, max_chars=32)}" for d in node.decorator_list[:2]]
+            dec_prefix = (" ".join(decs) + " ") if decs else ""
+            sig = f"{dec_prefix}class {node.name}({bases})" if bases else f"{dec_prefix}class {node.name}"
+            methods: list[dict[str, Any]] = []
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    m_start = _decorator_start_line(item)
+                    m_end = item.end_lineno or item.lineno
+                    methods.append({
+                        "name": item.name,
+                        "kind": "async_method" if isinstance(item, ast.AsyncFunctionDef) else "method",
+                        "signature": _format_py_func_signature(item),
+                        "startLine": m_start,
+                        "endLine": m_end,
+                    })
+            entries.append({
+                "name": node.name,
+                "kind": "class",
+                "exported": not node.name.startswith("_"),
+                "signature": sig,
+                "startLine": start,
+                "endLine": end,
+                "methods": methods,
+            })
+        elif isinstance(node, ast.Assign):
+            start = node.lineno
+            end = node.end_lineno or node.lineno
+            val_preview = _safe_unparse(node.value, max_chars=48)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    is_const = bool(_CONST_NAME_RE.match(tgt.id)) or tgt.id == "__all__"
+                    if is_const or _is_simple_constant_expr(node.value):
+                        entries.append({
+                            "name": tgt.id,
+                            "kind": "export" if tgt.id == "__all__" else "const",
+                            "exported": not tgt.id.startswith("_") or tgt.id == "__all__",
+                            "signature": f"{tgt.id} = {val_preview}" if val_preview else tgt.id,
+                            "startLine": start,
+                            "endLine": end,
+                        })
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            start = node.lineno
+            end = node.end_lineno or node.lineno
+            name = node.target.id
+            ann = _safe_unparse(node.annotation, max_chars=36)
+            val_preview = _safe_unparse(node.value, max_chars=36) if node.value is not None else ""
+            sig = f"{name}: {ann} = {val_preview}" if val_preview else f"{name}: {ann}"
+            entries.append({
+                "name": name,
+                "kind": "const" if bool(_CONST_NAME_RE.match(name)) else "var",
+                "exported": not name.startswith("_"),
+                "signature": sig,
+                "startLine": start,
+                "endLine": end,
+            })
+
+    out_lines = [f"# Outline: {rel_path} ({total_lines} lines, {src_bytes} bytes)"]
+    if import_spans:
+        merged = _merge_line_ranges(import_spans)
+        span_str = ", ".join(f"L{s}" if s == e else f"L{s}-L{e}" for s, e in merged)
+        out_lines.append(f"imports [{span_str}]")
+    for entry in entries:
+        rng = f"L{entry['startLine']}" if entry["startLine"] == entry["endLine"] else f"L{entry['startLine']}-L{entry['endLine']}"
+        out_lines.append(f"{entry['signature']} [{rng}]")
+        for m in entry.get("methods") or ():
+            m_rng = f"L{m['startLine']}" if m["startLine"] == m["endLine"] else f"L{m['startLine']}-L{m['endLine']}"
+            out_lines.append(f"  {m['signature']} [{m_rng}]")
+    content = "\n".join(out_lines)
+    return {
+        "entries": entries,
+        "content": content,
+        "total_lines": total_lines,
+        "full_bytes": src_bytes,
+        "bytes": len(content.encode("utf-8")),
+    }
+
+
+def _resolve_python_module_to_file(files: dict[str, str], dotted: str) -> str | None:
+    if not dotted:
+        return None
+    rel_base = dotted.replace(".", "/")
+    for cand in (rel_base + ".py", rel_base + "/__init__.py"):
+        if cand in files:
+            return cand
+    return None
+
+
+def resolve_virtual_python_import(
+    files: dict[str, str],
+    from_file: str,
+    module: str | None,
+    level: int = 0,
+    imported_names: list[str] | None = None,
+) -> tuple[str | None, list[str]]:
+    """Resolve a Python import statement against the virtual repo `files` map."""
+    _mod_name, pkg_name = module_name_and_package_for(from_file)
+    base_pkg = pkg_name
+    if level > 0:
+        pkg_parts = base_pkg.split(".") if base_pkg else []
+        up = level - 1
+        if up > len(pkg_parts):
+            return None, []
+        prefix_parts = pkg_parts[: len(pkg_parts) - up] if up > 0 else list(pkg_parts)
+        if module:
+            target_dotted = ".".join([*prefix_parts, module])
+        else:
+            target_dotted = ".".join(prefix_parts)
+    else:
+        target_dotted = module or ""
+
+    primary = _resolve_python_module_to_file(files, target_dotted)
+    resolved_list: list[str] = [primary] if primary else []
+    if imported_names:
+        for nm in imported_names:
+            if not nm or nm == "*":
+                continue
+            sub_dotted = f"{target_dotted}.{nm}" if target_dotted else nm
+            sub_path = _resolve_python_module_to_file(files, sub_dotted)
+            if sub_path and sub_path not in resolved_list:
+                resolved_list.append(sub_path)
+    if primary is None and len(resolved_list) == 1:
+        primary = resolved_list[0]
+    return primary, resolved_list
+
+
+def build_python_imports(files: dict[str, str], source: str, rel_path: str) -> dict[str, Any]:
+    """Extract Python imports & exports with resolved repo-relative paths."""
+    src_lines = source.splitlines()
+    total_lines = len(src_lines)
+    imports: list[dict[str, Any]] = []
+    exports: list[dict[str, Any]] = []
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        content = f"# Imports & Exports: {rel_path} ({total_lines} lines)\nImports: (parse error)"
+        return {"imports": [], "exports": [], "total_lines": total_lines, "bytes": len(content.encode("utf-8")), "content": content}
+
+    explicit_all: list[str] | None = None
+    top_defs: dict[str, tuple[str, int, int]] = {}
+
+    def _visit_import_node(node: ast.AST) -> None:
+        if isinstance(node, ast.Import):
+            start = node.lineno
+            end = node.end_lineno or node.lineno
+            for alias in node.names:
+                primary, resolved_paths = resolve_virtual_python_import(files, rel_path, alias.name, level=0)
+                imports.append({
+                    "kind": "import",
+                    "module": alias.name,
+                    "names": [f"{alias.name} as {alias.asname}" if alias.asname else alias.name],
+                    "level": 0,
+                    "resolvedPath": primary,
+                    "resolvedPaths": resolved_paths,
+                    "startLine": start,
+                    "endLine": end,
+                })
+        elif isinstance(node, ast.ImportFrom):
+            start = node.lineno
+            end = node.end_lineno or node.lineno
+            raw_names = [a.name for a in node.names]
+            display_names = [f"{a.name} as {a.asname}" if a.asname else a.name for a in node.names]
+            primary, resolved_paths = resolve_virtual_python_import(
+                files, rel_path, node.module, level=node.level, imported_names=raw_names
+            )
+            spec = ("." * node.level) + (node.module or "")
+            imports.append({
+                "kind": "from_import",
+                "module": spec,
+                "names": display_names,
+                "level": node.level,
+                "resolvedPath": primary,
+                "resolvedPaths": resolved_paths,
+                "startLine": start,
+                "endLine": end,
+            })
+
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _visit_import_node(node)
+        elif isinstance(node, (ast.If, ast.Try)):
+            for sub in ast.iter_child_nodes(node):
+                if isinstance(sub, (ast.Import, ast.ImportFrom)):
+                    _visit_import_node(sub)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_defs[node.name] = (
+                "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function",
+                _decorator_start_line(node),
+                node.end_lineno or node.lineno,
+            )
+        elif isinstance(node, ast.ClassDef):
+            top_defs[node.name] = ("class", _decorator_start_line(node), node.end_lineno or node.lineno)
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    if tgt.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                        vals = [
+                            el.value for el in node.value.elts
+                            if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                        ]
+                        explicit_all = vals
+                    elif bool(_CONST_NAME_RE.match(tgt.id)) or not tgt.id.startswith("_"):
+                        top_defs[tgt.id] = ("const", node.lineno, node.end_lineno or node.lineno)
+
+    if explicit_all is not None:
+        for name in explicit_all:
+            if name in top_defs:
+                kind, s, e = top_defs[name]
+                exports.append({"name": name, "kind": kind, "startLine": s, "endLine": e})
+            else:
+                exports.append({"name": name, "kind": "re-export", "startLine": 1, "endLine": 1})
+    else:
+        for name, (kind, s, e) in top_defs.items():
+            if not name.startswith("_"):
+                exports.append({"name": name, "kind": kind, "startLine": s, "endLine": e})
+
+    lines = [f"# Imports & Exports: {rel_path} ({total_lines} lines)"]
+    if imports:
+        lines.append("Imports:")
+        for imp in imports:
+            target = imp["resolvedPath"] or (", ".join(imp["resolvedPaths"]) if imp["resolvedPaths"] else "(external/stdlib)")
+            if imp["kind"] == "from_import":
+                lines.append(f"- L{imp['startLine']}: from {imp['module']} import {', '.join(imp['names'])} -> {target}")
+            else:
+                lines.append(f"- L{imp['startLine']}: import {', '.join(imp['names'])} -> {target}")
+    else:
+        lines.append("Imports: (none)")
+    if exports:
+        lines.append("Exports:")
+        for exp in exports:
+            rng = f"L{exp['startLine']}" if exp["startLine"] == exp["endLine"] else f"L{exp['startLine']}-L{exp['endLine']}"
+            lines.append(f"- {rng}: {exp['kind']} {exp['name']}")
+    else:
+        lines.append("Exports: (none)")
+    content = "\n".join(lines)
+    return {
+        "imports": imports,
+        "exports": exports,
+        "total_lines": total_lines,
+        "bytes": len(content.encode("utf-8")),
+        "content": content,
+    }
+
+
 def serve_code_load(
     files: dict[str, str],
     requests: Any,
@@ -738,9 +1043,11 @@ def serve_code_load(
     """Serve flexible, batchable `code.load` requests against an in-memory `files` dict.
 
     Supports:
-    - Whole file: {"path": "pkg/utils.py"}
+    - Whole file: {"path": "pkg/utils.py"} (or mode="file")
+    - Structural outline: {"path": "pkg/parser.py", "mode": "outline"}
+    - Imports & exports: {"path": "pkg/parser.py", "mode": "imports"}
     - Symbol snippet: {"path": "pkg/parser.py", "symbol": "parse_expr"} (or "ClassName.method")
-    - Line range: {"path": "pkg/parser.py", "start_line": 40, "end_line": 95}
+    - Line range: {"path": "pkg/parser.py", "startLine": 40, "endLine": 95} (or start_line/end_line)
 
     Missing files/symbols return clean structured error dicts without raising.
     Deduplicates identical requests in a batch and caps cumulative response size.
@@ -783,16 +1090,31 @@ def serve_code_load(
             results.append({"path": norm_path, "error": "file not found", "available_files": sorted(files.keys())[:32]})
             continue
 
+        raw_mode = raw_req.get("mode")
+        mode: str | None = None
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in ("file", "range", "symbol", "outline", "imports"):
+                results.append({
+                    "path": norm_path,
+                    "error": f"invalid mode {raw_mode!r}; expected 'file', 'range', 'symbol', 'outline', or 'imports'",
+                })
+                continue
+            mode = raw_mode.strip().lower()
+
+        raw_start = raw_req.get("startLine") if "startLine" in raw_req else raw_req.get("start_line")
+        raw_end = raw_req.get("endLine") if "endLine" in raw_req else raw_req.get("end_line")
         has_symbol = "symbol" in raw_req and raw_req["symbol"] is not None
-        has_range = ("start_line" in raw_req and raw_req["start_line"] is not None) or (
-            "end_line" in raw_req and raw_req["end_line"] is not None
-        )
+        has_range = raw_start is not None or raw_end is not None
 
         # Deduplicate normalized requests within the same batch.
-        if has_symbol:
+        if mode == "outline":
+            dedup_key = _json_compact(["outline", norm_path])
+        elif mode == "imports":
+            dedup_key = _json_compact(["imports", norm_path])
+        elif (mode is None or mode == "symbol") and has_symbol:
             dedup_key = _json_compact(["symbol", norm_path, str(raw_req["symbol"]).strip()])
-        elif has_range:
-            dedup_key = _json_compact(["range", norm_path, raw_req.get("start_line"), raw_req.get("end_line")])
+        elif mode == "range" or (mode is None and has_range):
+            dedup_key = _json_compact(["range", norm_path, raw_start, raw_end])
         else:
             dedup_key = _json_compact(["file", norm_path])
         if dedup_key in seen_keys:
@@ -804,7 +1126,31 @@ def serve_code_load(
         total_lines = len(src_lines)
 
         item: dict[str, Any]
-        if has_symbol:
+        if mode == "outline":
+            outlined = build_python_outline(src, norm_path)
+            item = {
+                "path": norm_path,
+                "mode": "outline",
+                "total_lines": total_lines,
+                "totalLines": total_lines,
+                "bytes": outlined["bytes"],
+                "fullBytes": outlined["full_bytes"],
+                "entries": outlined["entries"],
+                "content": outlined["content"],
+            }
+        elif mode == "imports":
+            imp_info = build_python_imports(files, src, norm_path)
+            item = {
+                "path": norm_path,
+                "mode": "imports",
+                "total_lines": total_lines,
+                "totalLines": total_lines,
+                "bytes": imp_info["bytes"],
+                "imports": imp_info["imports"],
+                "exports": imp_info["exports"],
+                "content": imp_info["content"],
+            }
+        elif (mode is None or mode == "symbol") and has_symbol:
             sym_name = str(raw_req["symbol"]).strip()
             idx = _get_index(norm_path)
             target_start: int | None = None
@@ -845,10 +1191,9 @@ def serve_code_load(
                 "bytes": len(snippet.encode("utf-8")),
                 "content": snippet,
             }
-        elif has_range:
-            raw_start = raw_req.get("start_line", 1)
-            raw_end = raw_req.get("end_line")
-            if isinstance(raw_start, bool) or not isinstance(raw_start, int):
+        elif mode == "range" or (mode is None and has_range):
+            start_val = 1 if raw_start is None else raw_start
+            if isinstance(start_val, bool) or not isinstance(start_val, int):
                 results.append({"path": norm_path, "error": "invalid start_line"})
                 continue
             if raw_end is not None and (isinstance(raw_end, bool) or not isinstance(raw_end, int)):
@@ -859,7 +1204,7 @@ def serve_code_load(
                 end_line = 0
                 sliced = ""
             else:
-                start_line = max(1, min(raw_start, total_lines))
+                start_line = max(1, min(start_val, total_lines))
                 default_end = min(total_lines, start_line + 199)
                 end_line = default_end if raw_end is None else max(start_line, min(raw_end, total_lines))
                 sliced = "\n".join(src_lines[start_line - 1 : end_line])

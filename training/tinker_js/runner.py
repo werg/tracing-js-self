@@ -26,7 +26,12 @@ import threading
 import time
 from typing import Any
 
-from .adapter import AdapterError, ContextOverflow
+from .adapter import (
+    AdapterError,
+    ContextOverflow,
+    build_handover_opsd_teacher_messages,
+    score_handover_continuation,
+)
 from .learning import (DIFFICULTY_SAMPLING_DEFAULTS, choose_validation_checkpoint, compression_coefficient,
                        curriculum_pick, difficulty_pick, estimate_trace_length_units, execution_advantages,
                        external_prefix_shaping_reward, likelihood_advantages, pick_turn_target, sft_epoch_rows,
@@ -91,6 +96,8 @@ DEFAULTS: dict[str, Any] = {
     "rl_group_temperature_spread": 0.0,
     "multiturn_rollout_fraction": 0.0,
     "multiturn_opsd_on_failure": False,
+    "handover_pressure_tokens": None,
+    "handover_continuation_opsd": False,
     "compression_warmup_steps": 0,
     "compression_ramp_steps": 4,
     "compression_min_accuracy": 0.5,
@@ -302,9 +309,13 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     for name in ("checkpoint_every_update", "enforce_turn_budget",
-                 "compress_only_accurate_groups", "multiturn_opsd_on_failure"):
+                 "compress_only_accurate_groups", "multiturn_opsd_on_failure",
+                 "handover_continuation_opsd"):
         if not isinstance(config[name], bool):
             raise ValueError(f"{name} must be a boolean")
+    pressure_toks = config.get("handover_pressure_tokens")
+    if pressure_toks is not None and (isinstance(pressure_toks, bool) or not isinstance(pressure_toks, int) or pressure_toks <= 0):
+        raise ValueError("handover_pressure_tokens must be null or a positive integer")
     for name in ("sft_epochs", "rl_steps", "validation_every", "compression_warmup_steps", "compression_ramp_steps"):
         if isinstance(config[name], bool) or not isinstance(config[name], int) or config[name] < 0:
             raise ValueError(f"{name} must be a nonnegative integer")
@@ -944,12 +955,56 @@ def _step_action(message: dict, text: str | None = None) -> Any:
     return visible_text(message) if text is None else text
 
 
+def _task_handover_enabled(task: dict) -> bool:
+    if not isinstance(task, dict):
+        return False
+    pressure = task.get("handoverPressureTokens")
+    declared = task.get("declaredTools") or []
+    return bool(
+        task.get("enableHandover")
+        or (isinstance(pressure, int) and not isinstance(pressure, bool) and pressure > 0)
+        or (isinstance(declared, list) and "context.handover" in declared)
+    )
+
+
+def _estimate_active_prompt_tokens(messages: list[dict], samples: list[dict], last_segment_start_sample: int) -> int:
+    if samples and len(samples) > last_segment_start_sample:
+        last_sample = samples[-1]
+        base_prompt = len(last_sample.get("prompt_tokens") or [])
+        base_gen = len(last_sample.get("token_ids") or [])
+        # Estimate tokens added by trailing tool/user observations since the last assistant sample.
+        tail_chars = 0
+        for msg in reversed(messages):
+            if msg.get("role") == "assistant":
+                break
+            tail_chars += len(json_text(msg))
+        return base_prompt + base_gen + (tail_chars + 3) // 4
+    return (len(json_text(messages)) + 3) // 4
+
+
 def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, temperature: float | None = None) -> dict:
-    """Sample a complete execution, never showing private task fields to the model."""
+    """Sample a complete execution, never showing private task fields to the model.
+
+    Supports multi-segment chained `context.handover` compaction: when a step returns
+    `compacted: True` with `compactedMessages`, the active conversation resets to the
+    compacted window while ALL samples across both pre-handover and post-handover
+    segments remain in `samples` for end-to-end RL credit assignment.
+    """
     started = bridge.request("start", task=task)
     session_id = started["sessionId"]
     messages = prompt_messages(started["messages"], config)
     samples: list[dict] = []
+    handover_events: list[dict] = []
+    segment_index = 0
+    segment_start_sample = 0
+    pressure_notified_segment = -1
+    handover_enabled = _task_handover_enabled(task)
+    task_pressure = task.get("handoverPressureTokens")
+    pressure_threshold = (
+        task_pressure
+        if isinstance(task_pressure, int) and not isinstance(task_pressure, bool) and task_pressure > 0
+        else config.get("handover_pressure_tokens")
+    )
     total = 0
     done = False
     forced_failure = None
@@ -961,6 +1016,24 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
             if remaining <= 0:
                 forced_failure = "generated_token_budget_exhausted"
                 break
+            if (
+                handover_enabled
+                and pressure_threshold is not None
+                and pressure_notified_segment < segment_index
+            ):
+                active_tokens = _estimate_active_prompt_tokens(messages, samples, segment_start_sample)
+                if active_tokens >= pressure_threshold:
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[Context Budget Notice] Active context (~{active_tokens} tokens) has reached "
+                            f"the compaction threshold ({pressure_threshold} tokens). Call context.handover "
+                            "with a complete structured state summary (active call stack, live mutated variables "
+                            "& aliases, completed external effects, exact next step) and only the code slices "
+                            "needed for the next phase before continuing."
+                        ),
+                    })
+                    pressure_notified_segment = segment_index
             sample_kwargs: dict[str, Any] = {
                 "max_tokens": min(config["max_tokens"], remaining),
                 "seed": (seed + turn) % 2147483647,
@@ -980,7 +1053,9 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
             if not isinstance(token_ids, list) or any(isinstance(token, bool) or not isinstance(token, int)
                                                       for token in token_ids):
                 raise ValueError("sampling adapter must preserve all generated token IDs")
-            samples.append(copy.deepcopy(sample))
+            sample_copy = copy.deepcopy(sample)
+            sample_copy["segment_index"] = segment_index
+            samples.append(sample_copy)
             total += len(token_ids)
             if total > config["max_generated_tokens"]:
                 forced_failure = "generated_token_budget_exceeded"
@@ -1008,7 +1083,30 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
             if any(not isinstance(observation, dict) or observation.get("role") not in ("user", "tool")
                    for observation in observations):
                 raise BridgeError("environment attempted to insert a teacher assistant correction or non-observation role")
-            messages.extend(copy.deepcopy(observations))
+            if response.get("compacted"):
+                compacted_msgs = response.get("compactedMessages")
+                if (
+                    not isinstance(compacted_msgs, list)
+                    or not compacted_msgs
+                    or any(
+                        not isinstance(m, dict) or m.get("role") not in ("system", "tool_declare", "user")
+                        for m in compacted_msgs
+                    )
+                ):
+                    raise BridgeError("environment returned invalid or non-public compactedMessages during context.handover")
+                handover_events.append({
+                    "segment_index": segment_index,
+                    "sample_index": len(samples) - 1,
+                    "handover_count": int(response.get("handoverCount") or (len(handover_events) + 1)),
+                    "pre_handover_messages": copy.deepcopy(messages),
+                    "compacted_messages": copy.deepcopy(compacted_msgs),
+                })
+                samples[-1]["is_handover_turn"] = True
+                messages = prompt_messages(compacted_msgs, config)
+                segment_index += 1
+                segment_start_sample = len(samples)
+            else:
+                messages.extend(copy.deepcopy(observations))
             done = bool(response.get("done"))
             if done:
                 grade = response.get("grade") or bridge.request("grade", sessionId=session_id,
@@ -1028,6 +1126,8 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
         grade["success"] = bool(done and grade.get("success") and not forced_failure)
         if not grade["success"] and not forced_failure and thinking_only_turn:
             grade["failureCategory"] = "thinking_without_text"
+        if handover_enabled or handover_events:
+            grade["handoverCount"] = max(int(grade.get("handoverCount") or 0), len(handover_events))
         expected_ext = grade.get("expectedExternalCalls")
         if expected_ext is None:
             expected_ext = grade.get("expected_external_calls")
@@ -1050,10 +1150,14 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
         else:
             grade["reward"] = external_prefix_shaping_reward(grade, config)
         grade["generatedTokens"] = total
-        return {"task_id": task.get("id"), "family": task.get("family"), "seed": seed,
-                "backend": getattr(adapter, "backend_name", "test-double"), "samples": samples, "messages": messages,
-                "generated_tokens": total, "complete": bool(done and not forced_failure and grade.get("complete", True)),
-                "grade": grade}
+        result_record = {"task_id": task.get("id"), "family": task.get("family"), "seed": seed,
+                         "backend": getattr(adapter, "backend_name", "test-double"), "samples": samples, "messages": messages,
+                         "generated_tokens": total, "complete": bool(done and not forced_failure and grade.get("complete", True)),
+                         "grade": grade}
+        if handover_events:
+            result_record["handover_count"] = len(handover_events)
+            result_record["handover_events"] = handover_events
+        return result_record
     except Exception as error:
         partial_record = {"task_id": task.get("id"), "family": task.get("family"), "seed": seed,
                           "backend": getattr(adapter, "backend_name", "test-double"),
@@ -2086,6 +2190,34 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
             and bool(config.get("multiturn_opsd_on_failure", False))
             and hasattr(adapter, "score_rollout_turn_failure")
         )
+        handover_opsd_enabled = (
+            bool(config.get("handover_continuation_opsd", False))
+            and float(config.get("opsd_coef", 0.0)) > 0.0
+            and hasattr(adapter, "score_handover_opsd")
+        )
+
+        def _extract_post_handover_gold(row_item: dict) -> tuple[list[dict], str | None]:
+            meta = row_item.get("metadata") or {}
+            segs = meta.get("handoverSegments") if isinstance(meta, dict) else None
+            if isinstance(segs, dict) and isinstance(segs.get("segment1"), list):
+                seg1 = segs["segment1"]
+                first_asst = next((i for i, m in enumerate(seg1) if isinstance(m, dict) and m.get("role") == "assistant"), 0)
+                pre_traces = []
+                for m in (segs.get("segment0") or []):
+                    if isinstance(m, dict) and m.get("role") == "assistant" and isinstance(m.get("content"), list):
+                        for part in m["content"]:
+                            if isinstance(part, dict) and part.get("type") == "thinking" and part.get("thinking"):
+                                pre_traces.append(str(part["thinking"]).strip())
+                return list(seg1[first_asst:]), ("\n---\n".join(pre_traces) if pre_traces else None)
+            msgs = row_item.get("messages") or []
+            for idx, m in enumerate(msgs):
+                if isinstance(m, dict) and m.get("role") == "tool" and m.get("name") == "context.handover":
+                    rest = msgs[idx + 1 :]
+                    first_asst = next((i for i, rm in enumerate(rest) if isinstance(rm, dict) and rm.get("role") == "assistant"), 0)
+                    return list(rest[first_asst:]), None
+            first_asst = next((i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "assistant"), len(msgs))
+            return list(msgs[first_asst:]), None
+
         for group_idx, (row, curriculum_selection, _seeds, turn_target, group_mode) in enumerate(batch_groups):
             group_records = records[group_idx * group_size:(group_idx + 1) * group_size]
             is_likelihood_group = (group_mode == "likelihood")
@@ -2300,6 +2432,57 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                     sig["opsd_active_rollouts"] = sig.get("opsd_active_rollouts", 0) + mt_opsd_active
                     if mt_opsd_ratios:
                         sig["opsd_mean_log_ratio"] = statistics.fmean(mt_opsd_ratios)
+            if (not is_likelihood_group) and handover_opsd_enabled:
+                remaining_gold, gold_pre_trace = _extract_post_handover_gold(row)
+                teacher_scorer = adapter.reference_client if config.get("opsd_teacher") == "reference" else None
+                ho_scored = 0
+                ho_active = 0
+                ho_ratios: list[float] = []
+                for index, record in enumerate(group_records):
+                    if record["grade"].get("success"):
+                        continue
+                    ho_events = record.get("handover_events") or []
+                    samples = record.get("samples") or []
+                    if not ho_events or not samples or not remaining_gold:
+                        continue
+                    last_ev = ho_events[-1]
+                    h_idx = int(last_ev["sample_index"])
+                    if not (0 <= h_idx < len(samples)):
+                        continue
+                    h_sample = samples[h_idx]
+                    if h_sample.get("provenance_error"):
+                        continue
+                    pre_msgs = last_ev.get("pre_handover_messages") or []
+                    pre_prefix = pre_msgs[:-1] if (pre_msgs and pre_msgs[-1].get("role") == "assistant") else pre_msgs
+                    if not pre_prefix:
+                        continue
+                    ho_credit = adapter.score_handover_opsd(
+                        h_sample,
+                        pre_prefix,
+                        remaining_gold,
+                        opsd_coef=float(config.get("opsd_coef", 0.0)),
+                        opsd_clip=float(config.get("opsd_clip", 5.0)),
+                        teacher_scorer=teacher_scorer,
+                        full_trace_text=gold_pre_trace,
+                    )
+                    ho_deltas = ho_credit.get("opsd_token_deltas")
+                    if ho_deltas is not None and int(ho_credit.get("opsd_tokens_scored", 0) or 0) > 0:
+                        base_adv = float(sig["advantages"][index])
+                        h_sample["opsd_token_deltas"] = ho_deltas
+                        h_sample["token_advantages"] = [base_adv + float(d) for d in ho_deltas]
+                        ho_scored += 1
+                        if ho_credit.get("opsd_mean_log_ratio") is not None:
+                            ho_ratios.append(float(ho_credit["opsd_mean_log_ratio"]))
+                        if any(abs(float(d)) > 1e-12 for d in ho_deltas):
+                            ho_active += 1
+                            record["has_token_advantages"] = True
+                            record["handover_opsd_applied"] = True
+                            sig["zero_advantage_group"] = False
+                if ho_scored > 0:
+                    sig["opsd_scored_rollouts"] = sig.get("opsd_scored_rollouts", 0) + ho_scored
+                    sig["opsd_active_rollouts"] = sig.get("opsd_active_rollouts", 0) + ho_active
+                    if ho_ratios:
+                        sig["opsd_mean_log_ratio"] = statistics.fmean(ho_ratios)
             counters[sig["group_kind"]] += 1
             counters["zero_advantage" if sig["zero_advantage_group"] else "useful"] += 1
             curriculum_results.append(update_curriculum(train_rows, config, state, curriculum_selection, group_records))
