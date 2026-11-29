@@ -13,6 +13,8 @@ EVAL_BUCKETS = (
     "java",
     "rust",
     "c",
+    "cpp",
+    "bash",
     "wasm",
     "multifile",
     "sql",
@@ -53,6 +55,10 @@ def task_eval_bucket(row_or_record: dict) -> str:
         return "java"
     if language == "rust" or task_id.startswith("rust-") or "rust" in features:
         return "rust"
+    if language == "cpp" or task_id.startswith("cpp-") or "cpp" in features:
+        return "cpp"
+    if language == "bash" or task_id.startswith(("bash-", "shell-")) or "bash" in features or "shell" in features:
+        return "bash"
     if language == "c" or task_id.startswith("c-") or "c-lang" in features or "lang-c" in features:
         return "c"
     if language == "wasm" or task_id.startswith("wasm-") or "wasm" in features:
