@@ -344,10 +344,11 @@ def encode_readable(value: Any, *, allow_exceptions: bool = False) -> Any:
 
 
 class _RefMarker:
-    __slots__ = ("path",)
+    __slots__ = ("path", "optional")
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, optional: bool = False) -> None:
         self.path = path
+        self.optional = optional
 
 
 class _TupleBox:
@@ -578,6 +579,9 @@ def decode_readable(value: Any) -> Any:
 
             raise TypeError(f"Unknown Python value tag: {tag!r}")
 
+        if len(item) == 1 and isinstance(item.get("$ref"), str) and item["$ref"].startswith("/"):
+            return _RefMarker(item["$ref"], optional=True)
+
         target_plain: dict[Any, Any] = {}
         locations[path] = target_plain
         plain_pairs: list[tuple[Any, Any]] = []
@@ -592,6 +596,8 @@ def decode_readable(value: Any) -> Any:
     def resolve_ref(obj: Any) -> Any:
         seen_paths: set[str] = set()
         while isinstance(obj, _RefMarker):
+            if obj.optional and obj.path not in locations:
+                return {"$ref": obj.path}
             _demand(obj.path in locations, f"Reference must identify an existing data object: {obj.path!r}")
             _demand(obj.path not in seen_paths, "Direct reference cycle")
             seen_paths.add(obj.path)

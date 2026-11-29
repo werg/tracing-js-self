@@ -289,12 +289,21 @@ export function decodeReadable(value) {
       }
       throw new TypeError('Unknown JavaScript value tag');
     }
+    if (plain(item) && Object.keys(item).length === 1 && typeof item.$ref === 'string' && item.$ref.startsWith('/')) {
+      const marker = {};
+      references.push({marker, path: item.$ref, optional: true});
+      return marker;
+    }
     const output = Array.isArray(item) ? [] : {}; locations.set(path, output);
     for (const [key, child] of Object.entries(item)) setOwn(output, key, visit(child, pointer(path, key), depth + 1));
     return output;
   }
   const root = visit(value, '', 0), replacements = new Map();
-  for (const {marker, path} of references) {
+  for (const {marker, path, optional} of references) {
+    if (optional && !locations.has(path)) {
+      replacements.set(marker, {$ref: path});
+      continue;
+    }
     demand(locations.has(path), 'Reference must identify an existing data object');
     replacements.set(marker, locations.get(path));
   }
