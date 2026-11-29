@@ -1150,7 +1150,8 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
     handover_events: list[dict] = []
     segment_index = 0
     segment_start_sample = 0
-    segment_start_tokens = 0
+    initial_prompt_tokens = _estimate_active_prompt_tokens(messages, [], 0)
+    segment_start_tokens = initial_prompt_tokens
     pressure_notified_segment = -1
     pressure_notified_count = 0
     handover_enabled = already_handover or auto_handover
@@ -1178,13 +1179,20 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
                 and pressure_threshold is not None
                 and pressure_notified_segment < segment_index
                 and pressure_notified_count < 3
-                and (segment_index == 0 or len(samples) > segment_start_sample)
+                and len(samples) > segment_start_sample
             ):
                 active_tokens = _estimate_active_prompt_tokens(messages, samples, segment_start_sample)
+                base_seg0_tokens = (
+                    len(samples[0]["prompt_tokens"])
+                    if samples and isinstance(samples[0].get("prompt_tokens"), list)
+                    else initial_prompt_tokens
+                )
+                seg0_margin = min(1536, max(1, pressure_threshold // 3))
+                seg_next_margin = max(1024, min(2048, pressure_threshold // 2))
                 effective_threshold = (
-                    pressure_threshold
+                    max(pressure_threshold, base_seg0_tokens + seg0_margin)
                     if segment_index == 0
-                    else max(pressure_threshold, segment_start_tokens + 1024)
+                    else max(pressure_threshold, segment_start_tokens + seg_next_margin)
                 )
                 if active_tokens >= effective_threshold:
                     messages.append({
@@ -1192,9 +1200,9 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
                         "content": (
                             f"[Context Budget Notice] Active context (~{active_tokens} tokens) has reached "
                             f"the compaction threshold ({effective_threshold} tokens). Call context.handover "
-                            "with a complete structured state summary (active call stack, live mutated variables "
-                            "& aliases, completed external effects, exact next step) and only the code slices "
-                            "needed for the next phase before continuing."
+                            "with a complete structured state summary (active call stack, live mutated variables, "
+                            "completed external effects, exact next step), optional aliases notes ($ref paths), "
+                            "and only the code slices needed for the next phase before continuing."
                         ),
                     })
                     pressure_notified_segment = segment_index
@@ -2046,6 +2054,127 @@ def require_training_data(rows: list[dict], config: dict) -> None:
         raise ValueError("evaluation-only or diagnosticOnly datasets are prohibited from training")
 
 
+def _compact_initial_user_text_for_sft(initial_user_text: str) -> str:
+    """Strip inline preloaded code blocks from initial user prompt to match compacted window."""
+    if "```" not in initial_user_text:
+        return initial_user_text.strip()
+    lines = initial_user_text.splitlines()
+    kept: list[str] = []
+    in_fence = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if stripped.startswith("File: ") and ("(" in stripped and ")" in stripped):
+            continue
+        kept.append(line)
+    compact = "\n".join(kept).strip()
+    return compact or initial_user_text.strip()
+
+
+def _merge_leading_user_messages(segment_msgs: list[dict]) -> list[dict]:
+    """Ensure a compacted segment has a single merged user turn (no consecutive user messages)."""
+    out: list[dict] = []
+    for msg in segment_msgs:
+        if (
+            out
+            and out[-1].get("role") == "user"
+            and msg.get("role") == "user"
+            and isinstance(out[-1].get("content"), str)
+            and isinstance(msg.get("content"), str)
+        ):
+            out[-1] = {
+                "role": "user",
+                "content": f"{out[-1]['content'].rstrip()}\n\n{msg['content'].lstrip()}",
+            }
+        else:
+            out.append(copy.deepcopy(msg))
+    return out
+
+
+def expand_handover_sft_examples(row: dict) -> list[dict]:
+    """Expand handover rows into true fresh-window Segment 0 + Segment 1..K SFT examples.
+
+    Without splitting, flat handover transcripts keep the entire pre-handover history above
+    `[Context Handover #N]`, creating a train/eval mismatch where SFT can cheat by reading
+    back across the boundary while live RL/eval replaces history with `compactedMessages`.
+    """
+    meta = task_metadata(row)
+    raw_meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    segs = raw_meta.get("handoverSegments") if isinstance(raw_meta, dict) else None
+    if isinstance(segs, dict) and isinstance(segs.get("segment0"), list) and isinstance(segs.get("segment1"), list):
+        expanded: list[dict] = []
+        seg_keys = sorted(
+            (k for k in segs.keys() if k.startswith("segment") and isinstance(segs[k], list)),
+            key=lambda k: int(k[7:]) if k[7:].isdigit() else 999,
+        )
+        for sk in seg_keys:
+            seg_msgs = _merge_leading_user_messages(segs[sk])
+            if any(isinstance(m, dict) and m.get("role") == "assistant" for m in seg_msgs):
+                expanded.append({"messages": seg_msgs, "metadata": {**meta, "handover_sft_segment": sk}})
+        if expanded:
+            return expanded
+
+    msgs = row.get("messages") or []
+    boundaries: list[tuple[int, int]] = []  # (assistant_handover_idx, handover_user_idx)
+    for idx, msg in enumerate(msgs):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        tcs = msg.get("tool_calls") or []
+        if not any(
+            isinstance(tc, dict)
+            and ((tc.get("function") or {}).get("name") or tc.get("name")) == "context.handover"
+            for tc in tcs
+        ):
+            continue
+        # Find the immediately following `[Context Handover #...]` user message after tool obs.
+        ho_user_idx = None
+        for j in range(idx + 1, min(len(msgs), idx + 8)):
+            mj = msgs[j]
+            if not isinstance(mj, dict):
+                continue
+            if mj.get("role") == "assistant":
+                break
+            if mj.get("role") == "user" and "[Context Handover #" in str(mj.get("content") or ""):
+                ho_user_idx = j
+                break
+        if ho_user_idx is not None:
+            boundaries.append((idx, ho_user_idx))
+
+    if not boundaries:
+        return [{"messages": msgs, "metadata": meta}]
+
+    prefix = [copy.deepcopy(m) for m in msgs[:3] if isinstance(m, dict) and m.get("role") in ("system", "tool_declare")]
+    first_user = next((m for m in msgs if isinstance(m, dict) and m.get("role") == "user"), None)
+    compact_header = _compact_initial_user_text_for_sft(str(first_user.get("content") or "")) if first_user else ""
+
+    expanded_rows: list[dict] = []
+    # Segment 0: from start up to & including the first context.handover assistant turn
+    seg0 = copy.deepcopy(msgs[: boundaries[0][0] + 1])
+    if any(isinstance(m, dict) and m.get("role") == "assistant" for m in seg0):
+        expanded_rows.append({"messages": seg0, "metadata": {**meta, "handover_sft_segment": "segment0"}})
+
+    # Segments 1..K: fresh compacted window starting from `[system, tool_declare, merged_user]`
+    for b_idx, (_asst_idx, ho_user_idx) in enumerate(boundaries):
+        end_idx = (boundaries[b_idx + 1][0] + 1) if (b_idx + 1 < len(boundaries)) else len(msgs)
+        ho_user_text = str(msgs[ho_user_idx].get("content") or "")
+        merged_content = f"{compact_header}\n\n{ho_user_text}".strip() if compact_header else ho_user_text
+        seg_msgs = [
+            *copy.deepcopy(prefix),
+            {"role": "user", "content": merged_content},
+            *copy.deepcopy(msgs[ho_user_idx + 1 : end_idx]),
+        ]
+        if any(isinstance(m, dict) and m.get("role") == "assistant" for m in seg_msgs):
+            expanded_rows.append(
+                {"messages": seg_msgs, "metadata": {**meta, "handover_sft_segment": f"segment{b_idx + 1}"}}
+            )
+
+    return expanded_rows if expanded_rows else [{"messages": msgs, "metadata": meta}]
+
+
 def train_sft(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_dir: Path,
               state: dict, rng: random.Random) -> None:
     require_training_data(rows, config)
@@ -2071,7 +2200,9 @@ def train_sft(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_
                 continue
             batch_started = time.monotonic()
             batch = ordered[start:start + config["batch_size"]]
-            examples = [{"messages": row["messages"], "metadata": task_metadata(row)} for row in batch]
+            examples: list[dict] = []
+            for row in batch:
+                examples.extend(expand_handover_sft_examples(row))
             lr = scheduled_learning_rate(config["sft_learning_rate"], batch_index - 1, total_batches, config)
             options = {"learning_rate": lr}
             metrics, pending = _submit_update(adapter, output_dir, state, config, stage="sft", step=batch_index,

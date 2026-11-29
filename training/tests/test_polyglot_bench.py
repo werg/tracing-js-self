@@ -384,11 +384,12 @@ class FrozenBenchmarkAndBridgeTests(unittest.TestCase):
                         script = self._active_scripts[self.task_idx]
                         asst = copy.deepcopy(script[self.turn_idx])
                         self.turn_idx += 1
+                        est_prompt = max(128, sum(len(str(m.get("content", ""))) for m in messages) // 3)
                         return {
                             "message": asst,
                             "text": visible_text(asst),
                             "token_ids": [2] * tokens_per_turn,
-                            "prompt_tokens": [0] * 128,
+                            "prompt_tokens": [0] * est_prompt,
                             "complete": True,
                             "stop_reason": "stop",
                         }

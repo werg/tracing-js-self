@@ -7650,15 +7650,26 @@ def _format_multilang_handover_continuation(
     state: str,
     load_results: list[dict[str, Any]],
     language: str,
+    *,
+    aliases: Any = None,
+    completed_external_calls: int = 0,
+    completed_world_calls: int = 0,
 ) -> dict[str, Any]:
     lang_fence = _LANG_FENCES.get(language, "text")
     sections = [
         f"[Context Handover #{handover_count}]",
         "Continue execution from this exact handover checkpoint. All completed external effects and mutable virtual world state remain intact—do NOT repeat already-completed external calls.",
+        f"Completed runtime summary (harness-verified): external calls={completed_external_calls}, world calls={completed_world_calls}.",
         "",
         "### Handover State",
         state.strip(),
     ]
+    if isinstance(aliases, str) and aliases.strip():
+        sections.extend(["", "### Live Mutations & Aliases", aliases.strip()])
+    elif isinstance(aliases, list):
+        alias_lines = [str(a).strip() for a in aliases if a is not None and str(a).strip()]
+        if alias_lines:
+            sections.extend(["", "### Live Mutations & Aliases", *(f"- {ln}" for ln in alias_lines)])
     if load_results:
         sections.extend(["", "### Preloaded Code Slices"])
         for item in load_results:
@@ -7949,6 +7960,15 @@ class MultilangExecutionSession:
                         "context.handover requires a non-empty bounded state string",
                     )
                     assert isinstance(payload, dict)
+                    raw_aliases = payload.get("aliases")
+                    if raw_aliases is None:
+                        raw_aliases = payload.get("mutations")
+                    _demand(
+                        raw_aliases is None
+                        or (isinstance(raw_aliases, str) and len(raw_aliases) <= 8192)
+                        or (isinstance(raw_aliases, list) and len(raw_aliases) <= 64),
+                        "context.handover aliases must be a bounded string or list",
+                    )
                     raw_load = payload.get("load")
                     if raw_load is None:
                         raw_load = []
@@ -7981,14 +8001,23 @@ class MultilangExecutionSession:
                     base_user = next(m for m in self._base_messages if m.get("role") == "user")
                     compact_task = _build_multilang_compact_initial_user_message(self._prepared, base_user, drop_prev)
                     cont_msg = _format_multilang_handover_continuation(
-                        self._handover_count, payload["state"], load_results, self._language
+                        self._handover_count,
+                        payload["state"],
+                        load_results,
+                        self._language,
+                        aliases=raw_aliases,
+                        completed_external_calls=self._calls,
+                        completed_world_calls=self._world_calls,
                     )
+                    merged_user = {
+                        "role": "user",
+                        "content": f"{compact_task['content']}\n\n{cont_msg['content']}",
+                    }
                     compacted = True
                     compacted_messages = [
                         copy.deepcopy(sys_msg),
                         *([copy.deepcopy(td_msg)] if td_msg is not None else []),
-                        compact_task,
-                        cont_msg,
+                        merged_user,
                     ]
                     tc_id = item.get("toolCallId") or f"handover_{self._handover_count}"
                     observations.append(

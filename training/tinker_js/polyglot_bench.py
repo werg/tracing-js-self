@@ -400,7 +400,8 @@ def _execute_one_polyglot_task(
 
     segment_index = 0
     segment_start_sample = 0
-    segment_start_tokens = 0
+    initial_prompt_tokens = _estimate_active_prompt_tokens(messages, [], 0)
+    segment_start_tokens = initial_prompt_tokens
     pressure_notified_segment = -1
     pressure_notified_count = 0
 
@@ -436,13 +437,20 @@ def _execute_one_polyglot_task(
                 and pressure_threshold is not None
                 and pressure_notified_segment < segment_index
                 and pressure_notified_count < 3
-                and (segment_index == 0 or len(samples) > segment_start_sample)
+                and len(samples) > segment_start_sample
             ):
                 active_tokens = _estimate_active_prompt_tokens(messages, samples, segment_start_sample)
+                base_seg0_tokens = (
+                    len(samples[0]["prompt_tokens"])
+                    if samples and isinstance(samples[0].get("prompt_tokens"), list)
+                    else initial_prompt_tokens
+                )
+                seg0_margin = min(1536, max(1, pressure_threshold // 3))
+                seg_next_margin = max(1024, min(2048, pressure_threshold // 2))
                 effective_threshold = (
-                    pressure_threshold
+                    max(pressure_threshold, base_seg0_tokens + seg0_margin)
                     if segment_index == 0
-                    else max(pressure_threshold, segment_start_tokens + 1024)
+                    else max(pressure_threshold, segment_start_tokens + seg_next_margin)
                 )
                 if active_tokens >= effective_threshold:
                     messages.append({
@@ -450,9 +458,9 @@ def _execute_one_polyglot_task(
                         "content": (
                             f"[Context Budget Notice] Active context (~{active_tokens} tokens) has reached "
                             f"the compaction threshold ({effective_threshold} tokens). Call context.handover "
-                            "with a complete structured state summary (active call stack, live mutated variables "
-                            "& aliases, completed external effects, exact next step) and only the code slices "
-                            "needed for the next phase before continuing."
+                            "with a complete structured state summary (active call stack, live mutated variables, "
+                            "completed external effects, exact next step), optional aliases notes ($ref paths), "
+                            "and only the code slices needed for the next phase before continuing."
                         ),
                     })
                     pressure_notified_segment = segment_index

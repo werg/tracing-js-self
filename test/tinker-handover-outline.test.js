@@ -337,14 +337,15 @@ test('context.handover compacts conversation while preserving stateful world, ex
   assert.equal(h1.compacted, true);
   assert.equal(h1.handoverCount, 1);
   assert.ok(Array.isArray(h1.compactedMessages));
+  assert.equal(h1.compactedMessages.length, 3);
   assert.equal(h1.compactedMessages[0].role, 'system');
   assert.equal(h1.compactedMessages[1].role, 'tool_declare');
   assert.equal(h1.compactedMessages[2].role, 'user');
-  assert.equal(h1.compactedMessages[3].role, 'user');
   assert.match(h1.compactedMessages[2].content, /compacted window/);
   assert.ok(!h1.compactedMessages[2].content.includes('module.exports = {run};'), 'dropped initial code body');
-  assert.match(h1.compactedMessages[3].content, /\[Context Handover #1\]/);
-  assert.match(h1.compactedMessages[3].content, /function phase2\(state, cfg\)/);
+  assert.match(h1.compactedMessages[2].content, /\[Context Handover #1\]/);
+  assert.match(h1.compactedMessages[2].content, /Completed runtime summary \(harness-verified\):/);
+  assert.match(h1.compactedMessages[2].content, /function phase2\(state, cfg\)/);
 
   // Verify stateful world persisted across Handover #1
   stepRes = await session.step({

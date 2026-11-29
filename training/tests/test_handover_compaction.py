@@ -713,6 +713,10 @@ class ChainedHandoverRLAndOPSDTests(unittest.TestCase):
             )
             self.assertTrue(r2["compacted"])
             self.assertEqual(r2["handoverCount"], 1)
+            # Single merged user turn (no consecutive user messages) + harness-verified tally
+            roles = [m["role"] for m in r2["compactedMessages"]]
+            self.assertEqual(roles.count("user"), 1)
+            self.assertIn("Completed runtime summary (harness-verified):", r2["compactedMessages"][-1]["content"])
 
             r3 = bridge.request(
                 "step",
@@ -724,6 +728,51 @@ class ChainedHandoverRLAndOPSDTests(unittest.TestCase):
             self.assertTrue(r3["grade"]["success"])
             self.assertEqual(r3["grade"]["handoverCount"], 1)
             bridge.request("close", sessionId=sid)
+
+    def test_expand_handover_sft_examples_splits_flat_transcript_into_fresh_windows(self) -> None:
+        from tinker_js.runner import expand_handover_sft_examples
+
+        flat_row = {
+            "id": "demo-ho-sft",
+            "family": "demo-ho",
+            "sourceHash": "h1",
+            "metadata": {"tier": 5, "features": ["handover", "multifile"]},
+            "messages": [
+                {"role": "system", "content": "Execute program."},
+                {"role": "tool_declare", "content": "[]"},
+                {"role": "user", "content": "Execute repo.\nFile: main.js (10 lines)\n```javascript\nconst a = 1;\n```\nEntry: run([1])"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Pre-handover work."}],
+                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "kv.get", "arguments": '{"arguments":["k"]}'}}],
+                },
+                {"role": "tool", "name": "kv.get", "content": '{"status":"fulfilled","value":7}'},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Compact now."}],
+                    "tool_calls": [{"id": "h1", "type": "function", "function": {"name": "context.handover", "arguments": '{"state":"k=7"}'}}],
+                },
+                {"role": "tool", "name": "context.handover", "content": '{"status":"fulfilled","value":{"compacted":true}}'},
+                {"role": "user", "content": "[Context Handover #1]\n### Handover State\nk=7"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Finish from fresh window."}],
+                    "tool_calls": None,
+                },
+            ],
+        }
+        expanded = expand_handover_sft_examples(flat_row)
+        self.assertEqual(len(expanded), 2)
+        seg0, seg1 = expanded[0]["messages"], expanded[1]["messages"]
+        # Segment 0 ends on the context.handover assistant call
+        self.assertEqual(seg0[-1]["role"], "assistant")
+        self.assertEqual(seg0[-1]["tool_calls"][0]["function"]["name"], "context.handover")
+        # Segment 1 is a true wiped fresh window: [system, tool_declare, single merged user, post-handover assistant]
+        self.assertEqual([m["role"] for m in seg1], ["system", "tool_declare", "user", "assistant"])
+        self.assertNotIn("Pre-handover work.", json.dumps(seg1))
+        self.assertNotIn("const a = 1;", seg1[2]["content"])
+        self.assertIn("Entry: run([1])", seg1[2]["content"])
+        self.assertIn("[Context Handover #1]", seg1[2]["content"])
 
 
 if __name__ == "__main__":

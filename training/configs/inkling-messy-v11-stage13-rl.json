@@ -37,7 +37,7 @@
   "max_turns": 48,
   "max_generated_tokens": 49152,
   "evaluation_samples": 1,
-  "max_eval_tasks": 324,
+  "max_eval_tasks": 352,
   "evaluation_manifest": null,
   "checkpoint_every": 15,
   "checkpoint_every_update": true,

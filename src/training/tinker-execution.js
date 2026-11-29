@@ -2335,14 +2335,24 @@ function buildCompactInitialUserMessage(prepared, baseUserMessage, dropPreviousC
   return {role: 'user', content: parts.join('\n')};
 }
 
-function formatHandoverContinuationMessage(handoverCount, state, loadResults) {
+function formatHandoverContinuationMessage(handoverCount, state, loadResults, opts = {}) {
+  const {aliases = null, completedExternalCalls = 0, completedWorldCalls = 0} = opts;
   const sections = [
     `[Context Handover #${handoverCount}]`,
     'Continue execution from this exact handover checkpoint. All completed external effects and mutable virtual world state remain intact—do NOT repeat already-completed external calls.',
+    `Completed runtime summary (harness-verified): external calls=${completedExternalCalls}, world calls=${completedWorldCalls}.`,
     '',
     '### Handover State',
     state.trim(),
   ];
+  if (typeof aliases === 'string' && aliases.trim().length > 0) {
+    sections.push('', '### Live Mutations & Aliases', aliases.trim());
+  } else if (Array.isArray(aliases) && aliases.length > 0) {
+    const lines = aliases.map(a => String(a ?? '').trim()).filter(Boolean);
+    if (lines.length > 0) {
+      sections.push('', '### Live Mutations & Aliases', ...lines.map(l => `- ${l}`));
+    }
+  }
   if (Array.isArray(loadResults) && loadResults.length > 0) {
     sections.push('', '### Preloaded Code Slices');
     for (const item of loadResults) {
@@ -2525,6 +2535,13 @@ export function createTinkerSession(prepared) {
             const payload = Array.isArray(rawArgs) ? (rawArgs.length === 1 ? rawArgs[0] : null) : rawArgs;
             demand(plain(payload) && typeof payload.state === 'string' && payload.state.trim().length > 0 && payload.state.length <= 65536,
               'context.handover requires a non-empty bounded state string');
+            const rawAliases = payload.aliases ?? payload.mutations ?? null;
+            demand(
+              rawAliases === null
+              || (typeof rawAliases === 'string' && rawAliases.length <= 8192)
+              || (Array.isArray(rawAliases) && rawAliases.length <= 64),
+              'context.handover aliases must be a bounded string or array',
+            );
             const rawLoad = payload.load ?? [];
             demand(Array.isArray(rawLoad), 'context.handover load must be an array of code.load directives');
             const dropPreviousCode = payload.drop_previous_code ?? payload.dropPreviousCode ?? true;
@@ -2545,13 +2562,20 @@ export function createTinkerSession(prepared) {
             const toolDeclareMsg = baseMessages.find(m => m.role === 'tool_declare');
             const baseUserMsg = baseMessages.find(m => m.role === 'user');
             const compactTaskMsg = buildCompactInitialUserMessage(prepared, baseUserMsg, dropPreviousCode);
-            const continuationMsg = formatHandoverContinuationMessage(handoverCount, payload.state, loadResults);
+            const continuationMsg = formatHandoverContinuationMessage(handoverCount, payload.state, loadResults, {
+              aliases: rawAliases,
+              completedExternalCalls: calls,
+              completedWorldCalls: worldCalls,
+            });
+            const mergedUserMsg = {
+              role: 'user',
+              content: `${compactTaskMsg.content}\n\n${continuationMsg.content}`,
+            };
             compacted = true;
             compactedMessages = [
               clone(systemMsg),
               ...(toolDeclareMsg ? [clone(toolDeclareMsg)] : []),
-              clone(compactTaskMsg),
-              continuationMsg,
+              mergedUserMsg,
             ];
             const toolCallId = item.toolCallId ?? ('handover_' + handoverCount);
             observations.push(observation(CONTEXT_HANDOVER_OPERATION, 'fulfilled', {
