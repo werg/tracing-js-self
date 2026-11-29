@@ -1,5 +1,5 @@
 """Multi-language native execution runtime, succinct semantic trace export,
-live grading session, and supervision audit for Java, Rust, and C.
+live grading session, and supervision audit for Java, Rust, C, C++20, and Bash/Shell.
 
 Integrates seamlessly with tools/tinker-execution-py.py, training/tinker_js/runner.py,
 and training/tinker_js/metrics.py using the exact pre-exported JSONL + live bridge wire protocol.
@@ -55,20 +55,25 @@ from .codebase import (
     serve_multilang_code_load,
 )
 from .tracers import (
+    BASH_TRACE_ENV_SCRIPT,
+    CPP_TRACE_HEADER,
     C_TRACE_HEADER,
     JAVA_TRACE_HELPER_CLASS,
+    PERL_TRACE_MODULE,
     RUST_TRACE_MODULE,
     instrument_c_source,
+    instrument_cpp_source,
     instrument_java_source,
     instrument_rust_source,
+    parse_bash_raw_trace_to_jsonl,
     parse_trace_turns,
 )
 
-MULTILANG_LANGUAGES = ("java", "rust", "c")
+MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl")
 TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
 
-_LANG_LABELS = {"java": "Java", "rust": "Rust", "c": "C"}
-_LANG_FENCES = {"java": "java", "rust": "rust", "c": "c"}
+_LANG_LABELS = {"java": "Java", "rust": "Rust", "c": "C", "cpp": "C++", "bash": "Bash", "perl": "Perl"}
+_LANG_FENCES = {"java": "java", "rust": "rust", "c": "c", "cpp": "cpp", "bash": "bash", "perl": "perl"}
 
 
 def is_multilang_language(lang: Any) -> bool:
@@ -133,12 +138,42 @@ _C_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bhost_http_(?:get|request)\s*\("), "http.request"),
 ]
 
+_CPP_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bhost::env_get\s*\("), "env.get"),
+    (re.compile(r"\bhost::fs_read_text\s*\("), "fs.readText"),
+    (re.compile(r"\bhost::fs_write_text\s*\("), "fs.writeText"),
+    (re.compile(r"\bhost::fs_exists\s*\("), "fs.exists"),
+    (re.compile(r"\bhost::kv_get\s*\("), "kv.get"),
+    (re.compile(r"\bhost::kv_set\s*\("), "kv.set"),
+    (re.compile(r"\bhost::http_(?:get|request)\s*\("), "http.request"),
+]
+
+_PERL_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bHost::env_get\s*\("), "env.get"),
+    (re.compile(r"\bHost::fs_read_text\s*\("), "fs.readText"),
+    (re.compile(r"\bHost::fs_write_text\s*\("), "fs.writeText"),
+    (re.compile(r"\bHost::fs_exists\s*\("), "fs.exists"),
+    (re.compile(r"\bHost::kv_get\s*\("), "kv.get"),
+    (re.compile(r"\bHost::kv_set\s*\("), "kv.set"),
+    (re.compile(r"\bHost::http_(?:get|request)\s*\("), "http.request"),
+]
+
 
 def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
+    if language == "bash":
+        return []
     patterns = (
         _JAVA_HOST_PATTERNS
         if language == "java"
-        else (_RUST_HOST_PATTERNS if language == "rust" else _C_HOST_PATTERNS)
+        else (
+            _RUST_HOST_PATTERNS
+            if language == "rust"
+            else (
+                _CPP_HOST_PATTERNS
+                if language == "cpp"
+                else (_PERL_HOST_PATTERNS if language == "perl" else _C_HOST_PATTERNS)
+            )
+        )
     )
     ops: set[str] = set()
     for rx, op in patterns:
@@ -165,13 +200,14 @@ def _build_multilang_system_prompt(
 ) -> str:
     label = _LANG_LABELS[language]
     if execution_kind == "cli":
+        runner_noun = "script" if language in ("bash", "perl") else "compiled program"
         base = (
             f"Execute the supplied {label} CLI program directly and accurately.\n"
             "- Never invoke undeclared tools or attempt to run the program via an external shell or compiler.\n"
             "- When execution finishes, end with one JSON completion in a ```json code fence (or bare JSON):\n"
             '  {"kind":"cli","exitCode":0,"stdout":"...","stderr":"..."}\n'
             '  ({"type":"complete","kind":"cli","exitCode":0,"stdout":"...","stderr":"..."} is also accepted.)\n'
-            "- Report the exact integer exitCode, exact stdout string, and exact stderr string produced by running the compiled program with the given argv and stdin."
+            f"- Report the exact integer exitCode, exact stdout string, and exact stderr string produced by running the {runner_noun} with the given argv and stdin."
         )
     else:
         throw_hint = (
@@ -180,7 +216,15 @@ def _build_multilang_system_prompt(
             else (
                 'Panics use {"name":"Panic","message":"..."}.'
                 if language == "rust"
-                else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                else (
+                    'Standard C++ exceptions use {"name":"std::runtime_error","message":"..."}.'
+                    if language == "cpp"
+                    else (
+                        'Uncaught die errors use {"name":"PerlError","message":"..."}.'
+                        if language == "perl"
+                        else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                    )
+                )
             )
         )
         base = (
@@ -198,10 +242,16 @@ def _build_multilang_system_prompt(
             "for external calls made by the program; never invent observations. Independent commutative reads in the same epoch may be batched in parallel."
         )
     if world_mode == "stateful":
-        extra.append(
-            "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
-        )
-    if any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
+        if language == "bash":
+            extra.append(
+                "- Stateful virtual world mode: use env.get / fs.readText to inspect initial sandbox environment variables "
+                "and workspace files, and fs.writeText / fs.unlink to record every filesystem mutation produced by the script."
+            )
+        else:
+            extra.append(
+                "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
+            )
+    if language != "bash" and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
         if language == "java":
             extra.append(
                 "- Host I/O mappings: Host.envGet(k)->env.get([k]), Host.fsReadText(p)->fs.readText([p]), "
@@ -209,12 +259,19 @@ def _build_multilang_system_prompt(
                 "Host.kvGet(k)->kv.get([k]), Host.kvSet(k,v)->kv.set([k,v]), "
                 'Host.httpRequest(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
-        elif language == "rust":
+        elif language in ("rust", "cpp"):
             extra.append(
                 "- Host I/O mappings: host::env_get(k)->env.get([k]), host::fs_read_text(p)->fs.readText([p]), "
                 "host::fs_write_text(p,t)->fs.writeText([p,t]), host::fs_exists(p)->fs.exists([p]), "
                 "host::kv_get(k)->kv.get([k]), host::kv_set(k,v)->kv.set([k,v]), "
                 'host::http_request(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "perl":
+            extra.append(
+                "- Host I/O mappings: Host::env_get($k)->env.get([k]), Host::fs_read_text($p)->fs.readText([p]), "
+                "Host::fs_write_text($p,$t)->fs.writeText([p,t]), Host::fs_exists($p)->fs.exists([p]), "
+                "Host::kv_get($k)->kv.get([k]), Host::kv_set($k,$v)->kv.set([k,v]), "
+                'Host::http_request($m,$u,$b)->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
         else:
             extra.append(
@@ -226,8 +283,9 @@ def _build_multilang_system_prompt(
     if multifile or CODE_LOAD_OPERATION in operations:
         extra.append(
             '- Multi-file repository mode: only the entry file is shown initially. Call code.load with '
-            '{"arguments":[{"path":"..."}]} (whole file for small files) or '
-            '{"arguments":[{"path":"...","symbol":"..."}]} (symbol snippet for large files) or '
+            '{"arguments":[{"path":"..."}]} (whole file for small files), '
+            '{"arguments":[{"path":"...","mode":"outline"|"imports"}]}, '
+            '{"arguments":[{"path":"...","symbol":"..."}]} (symbol snippet for large files), or '
             '{"arguments":[{"path":"...","start_line":N,"end_line":M}]} whenever you need code from another file; '
             "you may batch multiple requests."
         )
@@ -282,11 +340,14 @@ def _tool_declaration(operation: str, language: str) -> dict[str, Any]:
 def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
     tools: set[str] = set()
     world_mode = prepared.get("worldMode") or (prepared.get("task") or {}).get("worldMode") or "scripted"
+    language = prepared.get("language") or (prepared.get("task") or {}).get("language") or ""
     if world_mode == "stateful":
         iw = prepared.get("initialWorld") or (prepared.get("task") or {}).get("initialWorld") or {}
         ew = prepared.get("expectedFinalWorld") or (prepared.get("task") or {}).get("expectedFinalWorld") or {}
         if "fs" in iw or "fs" in ew:
             tools.update(("fs.exists", "fs.readText", "fs.writeText"))
+            if language == "bash":
+                tools.add("fs.unlink")
         if "kv" in iw or "kv" in ew:
             tools.update(("kv.get", "kv.set"))
         if "env" in iw:
@@ -332,6 +393,12 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
         if execution_kind == "cli":
             parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
             parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
+            if language == "bash" and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+                iw = prepared["initialWorld"]
+                if iw.get("env"):
+                    parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
+                if iw.get("fs"):
+                    parts.append("Sandbox files: " + _json_compact(dict(sorted(iw["fs"].items()))))
         else:
             parts.append(
                 f"Entry: {prepared['entry']} in {entry_file} with arguments "
@@ -354,6 +421,12 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
                 "Command argv: " + _json_compact(prepared.get("argv") or []),
                 "Stdin: " + _json_compact(prepared.get("stdin") or ""),
             ]
+            if language == "bash" and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+                iw = prepared["initialWorld"]
+                if iw.get("env"):
+                    parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
+                if iw.get("fs"):
+                    parts.append("Sandbox files: " + _json_compact(dict(sorted(iw["fs"].items()))))
         else:
             parts = [
                 f"Execute this {label} program:",
@@ -406,8 +479,11 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
     _demand(isinstance(family, str) and len(family) > 0, "Source family required")
     _demand(is_multilang_language(language), f"Unsupported language: {language!r}")
 
-    execution_kind = input_task.get("executionKind", "function")
+    default_exec_kind = "cli" if language == "bash" else "function"
+    execution_kind = input_task.get("executionKind", default_exec_kind)
     _demand(execution_kind in ("function", "cli"), "executionKind must be function or cli")
+    if language == "bash":
+        _demand(execution_kind == "cli", "Bash tasks require executionKind == 'cli'")
     world_mode = input_task.get("worldMode", "scripted")
     _demand(world_mode in ("scripted", "stateful"), "worldMode must be scripted or stateful")
 
@@ -445,11 +521,11 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
             input_task.get("initialLoadedFiles"),
         )
         source = norm_files[norm_entry_file]
-        source_hash = normalized_multilang_multifile_hash(norm_files, norm_entry_file)
+        source_hash = normalized_multilang_multifile_hash(norm_files, norm_entry_file, language)
     else:
         source = input_task.get("source")
         _demand(isinstance(source, str) and 0 < len(source) <= 262144, "Bounded source required")
-        source_hash = normalized_multilang_source_digest(source)
+        source_hash = normalized_multilang_source_digest(source, language)
 
     default_entry = "main" if execution_kind == "cli" else ("Solution.run" if language == "java" else "run")
     entry = input_task.get("entry", default_entry)
@@ -2637,6 +2713,1270 @@ def _execute_c_native(
         return first_res
 
 
+# ---------------------------------------------------------------------------
+# C++20 Compilation, Host Shim & Harness (g++ -std=c++20 -O0)
+# ---------------------------------------------------------------------------
+
+CPP_HOST_HEADER = r"""
+#ifndef TINKER_CPP_HOST_HPP
+#define TINKER_CPP_HOST_HPP
+#include <optional>
+#include <string>
+
+namespace host {
+struct HttpResponse {
+    int status;
+    std::string body;
+};
+
+std::optional<std::string> env_get(const std::string &key);
+std::optional<std::string> fs_read_text(const std::string &path);
+void fs_write_text(const std::string &path, const std::string &text);
+bool fs_exists(const std::string &path);
+std::optional<std::string> kv_get(const std::string &key);
+void kv_set(const std::string &key, const std::string &value);
+HttpResponse http_request(const std::string &method, const std::string &url, const std::string &body = "");
+HttpResponse http_get(const std::string &url);
+} // namespace host
+#endif
+""".strip() + "\n"
+
+CPP_HOST_RPC_IMPL = r"""
+#define _POSIX_C_SOURCE 200809L
+#include "host.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace {
+std::FILE *g_req = nullptr;
+std::FILE *g_resp = nullptr;
+
+void init_rpc() {
+    if (g_req) return;
+    const char *wfd = std::getenv("TINKER_HOST_REQ_FD");
+    const char *rfd = std::getenv("TINKER_HOST_RESP_FD");
+    if (!wfd || !rfd) {
+        throw std::runtime_error("Missing host RPC fds");
+    }
+    g_req = ::fdopen(std::atoi(wfd), "w");
+    g_resp = ::fdopen(std::atoi(rfd), "r");
+    if (!g_req || !g_resp) {
+        throw std::runtime_error("Failed to open host RPC fds");
+    }
+}
+
+void write_json_str(std::FILE *f, const std::string &s) {
+    std::fputc('"', f);
+    for (unsigned char c : s) {
+        if (c == '\\') std::fputs("\\\\", f);
+        else if (c == '"') std::fputs("\\\"", f);
+        else if (c == '\n') std::fputs("\\n", f);
+        else if (c == '\r') std::fputs("\\r", f);
+        else if (c == '\t') std::fputs("\\t", f);
+        else if (c < 0x20) std::fprintf(f, "\\u%04x", c);
+        else std::fputc(c, f);
+    }
+    std::fputc('"', f);
+}
+
+std::string read_line() {
+    std::string out;
+    int ch;
+    while ((ch = std::fgetc(g_resp)) != EOF) {
+        if (ch == '\n') break;
+        out.push_back(static_cast<char>(ch));
+    }
+    if (ch == EOF && out.empty()) {
+        throw std::runtime_error("Host RPC closed");
+    }
+    return out;
+}
+
+size_t skip_ws(const std::string &s, size_t i) {
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    return i;
+}
+
+std::pair<std::string, size_t> parse_json_str(const std::string &s, size_t i) {
+    i = skip_ws(s, i);
+    if (i >= s.size() || s[i] != '"') {
+        throw std::runtime_error("Expected JSON string in host response");
+    }
+    ++i;
+    std::string out;
+    while (i < s.size() && s[i] != '"') {
+        char c = s[i++];
+        if (c == '\\' && i < s.size()) {
+            char e = s[i++];
+            if (e == 'n') out.push_back('\n');
+            else if (e == 'r') out.push_back('\r');
+            else if (e == 't') out.push_back('\t');
+            else if (e == 'u' && i + 4 <= s.size()) {
+                int code = std::stoi(s.substr(i, 4), nullptr, 16);
+                out.push_back(static_cast<char>(code));
+                i += 4;
+            } else {
+                out.push_back(e);
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    if (i < s.size() && s[i] == '"') ++i;
+    return {out, i};
+}
+
+void check_fulfilled(const std::string &line) {
+    if (line.find("\"status\":\"fulfilled\"") == std::string::npos) {
+        auto mp = line.find("\"message\":");
+        if (mp != std::string::npos) {
+            auto [msg, _] = parse_json_str(line, mp + 10);
+            throw std::runtime_error(msg);
+        }
+        throw std::runtime_error("Host RPC rejected: " + line);
+    }
+}
+
+std::optional<std::string> extract_opt_string(const std::string &line) {
+    check_fulfilled(line);
+    auto vp = line.find("\"value\":");
+    if (vp == std::string::npos) return std::nullopt;
+    size_t i = skip_ws(line, vp + 8);
+    if (line.compare(i, 4, "null") == 0) return std::nullopt;
+    if (i < line.size() && line[i] == '"') {
+        return parse_json_str(line, i).first;
+    }
+    return std::nullopt;
+}
+} // namespace
+
+namespace host {
+std::optional<std::string> env_get(const std::string &key) {
+    init_rpc();
+    std::fputs("{\"op\":\"env.get\",\"args\":[", g_req);
+    write_json_str(g_req, key);
+    std::fputs("]}\n", g_req);
+    std::fflush(g_req);
+    return extract_opt_string(read_line());
+}
+
+std::optional<std::string> fs_read_text(const std::string &path) {
+    init_rpc();
+    std::fputs("{\"op\":\"fs.readText\",\"args\":[", g_req);
+    write_json_str(g_req, path);
+    std::fputs("]}\n", g_req);
+    std::fflush(g_req);
+    return extract_opt_string(read_line());
+}
+
+void fs_write_text(const std::string &path, const std::string &text) {
+    init_rpc();
+    std::fputs("{\"op\":\"fs.writeText\",\"args\":[", g_req);
+    write_json_str(g_req, path);
+    std::fputc(',', g_req);
+    write_json_str(g_req, text);
+    std::fputs("]}\n", g_req);
+    std::fflush(g_req);
+    check_fulfilled(read_line());
+}
+
+bool fs_exists(const std::string &path) {
+    init_rpc();
+    std::fputs("{\"op\":\"fs.exists\",\"args\":[", g_req);
+    write_json_str(g_req, path);
+    std::fputs("]}\n", g_req);
+    std::fflush(g_req);
+    std::string line = read_line();
+    check_fulfilled(line);
+    return line.find("\"value\":true") != std::string::npos;
+}
+
+std::optional<std::string> kv_get(const std::string &key) {
+    init_rpc();
+    std::fputs("{\"op\":\"kv.get\",\"args\":[", g_req);
+    write_json_str(g_req, key);
+    std::fputs("]}\n", g_req);
+    std::fflush(g_req);
+    return extract_opt_string(read_line());
+}
+
+void kv_set(const std::string &key, const std::string &value) {
+    init_rpc();
+    std::fputs("{\"op\":\"kv.set\",\"args\":[", g_req);
+    write_json_str(g_req, key);
+    std::fputc(',', g_req);
+    write_json_str(g_req, value);
+    std::fputs("]}\n", g_req);
+    std::fflush(g_req);
+    check_fulfilled(read_line());
+}
+
+HttpResponse http_request(const std::string &method, const std::string &url, const std::string &body) {
+    init_rpc();
+    std::fputs("{\"op\":\"http.request\",\"args\":[{\"method\":", g_req);
+    write_json_str(g_req, method);
+    std::fputs(",\"url\":", g_req);
+    write_json_str(g_req, url);
+    if (!body.empty()) {
+        std::fputs(",\"body\":", g_req);
+        write_json_str(g_req, body);
+    }
+    std::fputs("}]}\n", g_req);
+    std::fflush(g_req);
+    std::string line = read_line();
+    check_fulfilled(line);
+    int status = 200;
+    auto sp1 = line.find("\"status\":");
+    if (sp1 != std::string::npos) {
+        auto sp2 = line.find("\"status\":", sp1 + 9);
+        if (sp2 != std::string::npos) {
+            status = std::atoi(line.c_str() + sp2 + 9);
+        }
+    }
+    std::string resp_body;
+    auto bp = line.find("\"body\":");
+    if (bp != std::string::npos) {
+        size_t i = skip_ws(line, bp + 7);
+        if (i < line.size() && line[i] == '"') {
+            resp_body = parse_json_str(line, i).first;
+        }
+    }
+    return HttpResponse{status, resp_body};
+}
+
+HttpResponse http_get(const std::string &url) {
+    return http_request("GET", url, "");
+}
+} // namespace host
+""".strip() + "\n"
+
+
+def _split_cpp_params(params_raw: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    angle = 0
+    paren = 0
+    for ch in params_raw:
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle = max(0, angle - 1)
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "," and angle == 0 and paren == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+            continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _normalize_cpp_type(ty: str) -> str:
+    s = re.sub(r"\s+", " ", ty).strip()
+    s = re.sub(r"\s*<\s*", "<", s)
+    s = re.sub(r"\s*>\s*", ">", s)
+    s = re.sub(r"\s*,\s*", ", ", s)
+    s = re.sub(r"\s*&\s*", "&", s)
+    s = re.sub(r"\s*\*\s*", "*", s)
+    s = re.sub(r"\s*::\s*", "::", s)
+    return s
+
+
+def _parse_cpp_entry_sig(
+    source: str,
+    entry: str,
+    explicit_arg_types: list[str] | None,
+    explicit_ret: str | None,
+) -> tuple[list[str], str]:
+    if explicit_arg_types is not None and explicit_ret is not None:
+        return [_normalize_cpp_type(t) for t in explicit_arg_types], _normalize_cpp_type(explicit_ret)
+    pat = re.compile(
+        r"(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_:<>,\s*&]*?)\s+" + re.escape(entry) + r"\s*\(([^)]*)\)\s*\{"
+    )
+    m = pat.search(source)
+    if not m:
+        raise ValueError(f"Could not parse C++ entry signature for `{entry}`")
+    ret_raw = explicit_ret or re.sub(r"\s+", " ", m.group(1)).strip()
+    ret_raw = re.sub(r"^(?:(?:static|inline|extern|virtual|constexpr)\s+)+", "", ret_raw).strip()
+    ret_type = _normalize_cpp_type(ret_raw)
+    if explicit_arg_types is not None:
+        return [_normalize_cpp_type(t) for t in explicit_arg_types], ret_type
+    params_raw = m.group(2).strip()
+    if not params_raw or params_raw == "void":
+        return [], ret_type
+    arg_types: list[str] = []
+    for p in _split_cpp_params(params_raw):
+        # Strip default value `= ...` if present
+        p_no_def = p.split("=", 1)[0].strip()
+        p_norm = re.sub(r"\s+", " ", p_no_def)
+        # Strip trailing parameter name after type (including `&name` / `*name`)
+        m_param = re.match(r"^(.+?[\s&*]+)[A-Za-z_][A-Za-z0-9_]*$", p_norm)
+        if not m_param:
+            raise ValueError(f"Unparseable C++ param: {p!r}")
+        arg_types.append(_normalize_cpp_type(m_param.group(1)))
+    return arg_types, ret_type
+
+
+def _cpp_literal_for_type(base_ty: str, val: Any) -> str:
+    if base_ty in ("int", "int32_t"):
+        return f"static_cast<{base_ty}>({int(val)})"
+    if base_ty in ("unsigned int", "uint32_t"):
+        return f"static_cast<{base_ty}>({int(val)}U)"
+    if base_ty in ("int64_t", "long long"):
+        return f"static_cast<{base_ty}>({int(val)}LL)"
+    if base_ty in ("uint64_t", "unsigned long long", "size_t"):
+        return f"static_cast<{base_ty}>({int(val)}ULL)"
+    if base_ty == "double":
+        return repr(float(val))
+    if base_ty == "bool":
+        return "true" if val else "false"
+    if base_ty == "char":
+        ch = str(val)[0] if str(val) else "\0"
+        return f"static_cast<char>({ord(ch)})"
+    if base_ty in ("std::string", "std::string_view"):
+        return f"std::string({_c_string_literal(str(val))})"
+    if base_ty == "const char*":
+        return _c_string_literal(str(val))
+    if base_ty.startswith("std::vector<") and base_ty.endswith(">"):
+        inner = base_ty[len("std::vector<") : -1].strip()
+        elems = ", ".join(_cpp_literal_for_type(inner, x) for x in val)
+        return f"{base_ty}{{{elems}}}"
+    if base_ty.startswith("std::map<std::string, ") and base_ty.endswith(">"):
+        vty = base_ty[len("std::map<std::string, ") : -1].strip()
+        pairs = ", ".join(f"{{{_c_string_literal(str(k))}, {_cpp_literal_for_type(vty, v)}}}" for k, v in sorted(val.items()))
+        return f"{base_ty}{{{pairs}}}"
+    if base_ty.startswith("std::optional<") and base_ty.endswith(">"):
+        if val is None:
+            return "std::nullopt"
+        inner = base_ty[len("std::optional<") : -1].strip()
+        return f"{base_ty}({_cpp_literal_for_type(inner, val)})"
+    raise ValueError(f"Unsupported C++ harness value type: {base_ty!r}")
+
+
+def _build_cpp_harness(
+    entry: str,
+    arg_types: list[str],
+    ret_type: str,
+    args: list[Any],
+) -> str:
+    """Generate a deterministic typed C++20 harness embedding task args, capturing exceptions
+    and in-place reference/pointer mutations, and emitting JSON to TINKER_RESULT_FILE."""
+    if len(arg_types) != len(args):
+        raise ValueError(f"C++ argument count mismatch: signature has {len(arg_types)}, args has {len(args)}")
+
+    proto_params = ", ".join(arg_types) if arg_types else ""
+    proto = f"extern {ret_type} {entry}({proto_params});"
+
+    decls: list[str] = []
+    call_exprs: list[str] = []
+    ser_args: list[str] = []
+
+    for i, (ty, val) in enumerate(zip(arg_types, args)):
+        nt = _normalize_cpp_type(ty)
+        if i > 0:
+            ser_args.append("    std::fputc(',', out);")
+        # Strip leading const and trailing & for storage variable type
+        is_const = nt.startswith("const ")
+        inner = nt[len("const ") :].strip() if is_const else nt
+        is_ref = inner.endswith("&")
+        if is_ref:
+            inner = inner[:-1].strip()
+
+        if nt in ("int*", "int32_t*", "const int*", "const int32_t*"):
+            elem_t = "int32_t" if "32" in nt else "int"
+            if isinstance(val, list):
+                lit = _cpp_literal_for_type(f"std::vector<{elem_t}>", val)
+                decls.append(f"    std::vector<{elem_t}> a{i} = {lit};")
+                call_exprs.append(f"a{i}.data()")
+                ser_args.append(f"    __cpp_write_json(out, a{i});")
+            else:
+                decls.append(f"    {elem_t} a{i} = static_cast<{elem_t}>({int(val)});")
+                call_exprs.append(f"&a{i}")
+                ser_args.append(f"    __cpp_write_json(out, a{i});")
+        elif nt == "const char*":
+            decls.append(f"    std::string a{i}_str = {_c_string_literal(str(val))};")
+            call_exprs.append(f"a{i}_str.c_str()")
+            ser_args.append(f"    __cpp_write_json(out, a{i}_str);")
+        elif inner == "std::string_view":
+            decls.append(f"    std::string a{i} = {_c_string_literal(str(val))};")
+            call_exprs.append(f"std::string_view(a{i})")
+            ser_args.append(f"    __cpp_write_json(out, a{i});")
+        else:
+            lit = _cpp_literal_for_type(inner, val)
+            decls.append(f"    {inner} a{i} = {lit};")
+            call_exprs.append(f"a{i}")
+            ser_args.append(f"    __cpp_write_json(out, a{i});")
+
+    call_stmt = f"{entry}({', '.join(call_exprs)})"
+    rt = _normalize_cpp_type(ret_type)
+    if rt == "void":
+        ret_exec = f"        {call_stmt};"
+        ret_ser = '        std::fputs("null", out);'
+    else:
+        ret_exec = f"        auto ret = {call_stmt};"
+        ret_ser = "        __cpp_write_json(out, ret);"
+
+    ser_args_code = "\n".join("    " + line for line in ser_args)
+
+    return f"""#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <variant>
+#include <vector>
+#include <algorithm>
+
+{proto}
+
+namespace {{
+void __cpp_write_json_str(std::FILE *f, std::string_view s) {{
+    std::fputc('"', f);
+    for (unsigned char c : s) {{
+        if (c == '\\\\') std::fputs("\\\\\\\\", f);
+        else if (c == '"') std::fputs("\\\\\\\"", f);
+        else if (c == '\\n') std::fputs("\\\\n", f);
+        else if (c == '\\r') std::fputs("\\\\r", f);
+        else if (c == '\\t') std::fputs("\\\\t", f);
+        else if (c < 0x20) std::fprintf(f, "\\\\u%04x", c);
+        else std::fputc(c, f);
+    }}
+    std::fputc('"', f);
+}}
+
+void __cpp_write_json(std::FILE *f, bool v) {{ std::fputs(v ? "true" : "false", f); }}
+void __cpp_write_json(std::FILE *f, int v) {{ std::fprintf(f, "%d", v); }}
+void __cpp_write_json(std::FILE *f, unsigned int v) {{ std::fprintf(f, "%u", v); }}
+void __cpp_write_json(std::FILE *f, long v) {{ std::fprintf(f, "%ld", v); }}
+void __cpp_write_json(std::FILE *f, unsigned long v) {{ std::fprintf(f, "%lu", v); }}
+void __cpp_write_json(std::FILE *f, long long v) {{ std::fprintf(f, "%lld", v); }}
+void __cpp_write_json(std::FILE *f, unsigned long long v) {{ std::fprintf(f, "%llu", v); }}
+void __cpp_write_json(std::FILE *f, char v) {{ std::string s(1, v); __cpp_write_json_str(f, s); }}
+void __cpp_write_json(std::FILE *f, double v) {{
+    if (std::isnan(v) || std::isinf(v)) {{ std::fputs("null", f); return; }}
+    if (v == 0.0) v = 0.0;
+    std::fprintf(f, "%.15g", v);
+}}
+void __cpp_write_json(std::FILE *f, const std::string &s) {{ __cpp_write_json_str(f, s); }}
+void __cpp_write_json(std::FILE *f, std::string_view s) {{ __cpp_write_json_str(f, s); }}
+void __cpp_write_json(std::FILE *f, const char *s) {{
+    if (!s) std::fputs("null", f);
+    else __cpp_write_json_str(f, s);
+}}
+
+template <typename T>
+void __cpp_write_json(std::FILE *f, const std::optional<T> &opt);
+template <typename A, typename B>
+void __cpp_write_json(std::FILE *f, const std::pair<A, B> &p);
+template <typename T>
+void __cpp_write_json(std::FILE *f, const std::vector<T> &v);
+template <typename V>
+void __cpp_write_json(std::FILE *f, const std::map<std::string, V> &m);
+template <typename V>
+void __cpp_write_json(std::FILE *f, const std::unordered_map<std::string, V> &m);
+
+template <typename T>
+void __cpp_write_json(std::FILE *f, const std::optional<T> &opt) {{
+    if (!opt.has_value()) std::fputs("null", f);
+    else __cpp_write_json(f, *opt);
+}}
+
+template <typename A, typename B>
+void __cpp_write_json(std::FILE *f, const std::pair<A, B> &p) {{
+    std::fputc('[', f);
+    __cpp_write_json(f, p.first);
+    std::fputc(',', f);
+    __cpp_write_json(f, p.second);
+    std::fputc(']', f);
+}}
+
+template <typename T>
+void __cpp_write_json(std::FILE *f, const std::vector<T> &v) {{
+    std::fputc('[', f);
+    for (size_t i = 0; i < v.size(); ++i) {{
+        if (i > 0) std::fputc(',', f);
+        if constexpr (std::is_same_v<T, bool>) {{
+            bool b = v[i];
+            __cpp_write_json(f, b);
+        }} else {{
+            __cpp_write_json(f, v[i]);
+        }}
+    }}
+    std::fputc(']', f);
+}}
+
+template <typename V>
+void __cpp_write_json(std::FILE *f, const std::map<std::string, V> &m) {{
+    std::fputc('{{', f);
+    bool first = true;
+    for (const auto &[k, val] : m) {{
+        if (!first) std::fputc(',', f);
+        first = false;
+        __cpp_write_json_str(f, k);
+        std::fputc(':', f);
+        __cpp_write_json(f, val);
+    }}
+    std::fputc('}}', f);
+}}
+
+template <typename V>
+void __cpp_write_json(std::FILE *f, const std::unordered_map<std::string, V> &m) {{
+    std::vector<std::string> keys;
+    keys.reserve(m.size());
+    for (const auto &[k, _] : m) keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+    std::fputc('{{', f);
+    for (size_t i = 0; i < keys.size(); ++i) {{
+        if (i > 0) std::fputc(',', f);
+        __cpp_write_json_str(f, keys[i]);
+        std::fputc(':', f);
+        __cpp_write_json(f, m.at(keys[i]));
+    }}
+    std::fputc('}}', f);
+}}
+}} // namespace
+
+int main() {{
+{chr(10).join(decls)}
+    const char *res_path = std::getenv("TINKER_RESULT_FILE");
+    std::FILE *out = std::fopen(res_path, "w");
+    if (!out) return 2;
+    auto write_throw = [&](const char *name, const char *msg) {{
+        std::fputs("{{\\"kind\\":\\"throw\\",\\"arguments\\":[", out);
+{ser_args_code}
+        std::fputs("],\\"value\\":{{\\"name\\":", out);
+        __cpp_write_json_str(out, name);
+        std::fputs(",\\"message\\":", out);
+        __cpp_write_json_str(out, msg ? msg : "");
+        std::fputs("}}}}", out);
+        std::fclose(out);
+    }};
+    try {{
+{ret_exec}
+        std::fputs("{{\\"kind\\":\\"return\\",\\"arguments\\":[", out);
+{ser_args_code}
+        std::fputs("],\\"value\\":", out);
+{ret_ser}
+        std::fputs("}}", out);
+        std::fclose(out);
+        return 0;
+    }} catch (const std::invalid_argument &e) {{
+        write_throw("std::invalid_argument", e.what());
+    }} catch (const std::out_of_range &e) {{
+        write_throw("std::out_of_range", e.what());
+    }} catch (const std::domain_error &e) {{
+        write_throw("std::domain_error", e.what());
+    }} catch (const std::length_error &e) {{
+        write_throw("std::length_error", e.what());
+    }} catch (const std::logic_error &e) {{
+        write_throw("std::logic_error", e.what());
+    }} catch (const std::overflow_error &e) {{
+        write_throw("std::overflow_error", e.what());
+    }} catch (const std::underflow_error &e) {{
+        write_throw("std::underflow_error", e.what());
+    }} catch (const std::range_error &e) {{
+        write_throw("std::range_error", e.what());
+    }} catch (const std::runtime_error &e) {{
+        write_throw("std::runtime_error", e.what());
+    }} catch (const std::bad_variant_access &e) {{
+        write_throw("std::bad_variant_access", e.what());
+    }} catch (const std::bad_optional_access &e) {{
+        write_throw("std::bad_optional_access", e.what());
+    }} catch (const std::exception &e) {{
+        write_throw("std::exception", e.what());
+    }} catch (...) {{
+        write_throw("unknown_exception", "uncaught non-std::exception");
+    }}
+    return 0;
+}}
+"""
+
+
+def _execute_cpp_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-cpp-") as td:
+        build_dir = Path(td)
+        cpp_files: list[Path] = []
+        src_texts: list[str] = []
+
+        if instrument:
+            (build_dir / "__tinker_trace.hpp").write_text(CPP_TRACE_HEADER, encoding="utf-8")
+
+        if multifile:
+            for rel, content in prepared["files"].items():
+                src_texts.append(content)
+                p = build_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                is_cpp_unit = rel.endswith((".cpp", ".cc", ".cxx"))
+                is_cpp_hdr = rel.endswith((".hpp", ".hh", ".hxx"))
+                out_src = instrument_cpp_source(content) if (instrument and (is_cpp_unit or is_cpp_hdr)) else content
+                p.write_text(out_src, encoding="utf-8")
+                if is_cpp_unit:
+                    cpp_files.append(p)
+        else:
+            src_texts.append(prepared["source"])
+            p = build_dir / "solution.cpp"
+            out_src = instrument_cpp_source(prepared["source"]) if instrument else prepared["source"]
+            p.write_text(out_src, encoding="utf-8")
+            cpp_files.append(p)
+
+        needs_host = _uses_host_rpc(src_texts, "cpp")
+        if needs_host:
+            (build_dir / "host.hpp").write_text(CPP_HOST_HEADER, encoding="utf-8")
+            hp = build_dir / "__tinker_host_rpc.cpp"
+            hp.write_text(CPP_HOST_RPC_IMPL, encoding="utf-8")
+            cpp_files.append(hp)
+
+        if exec_kind == "function":
+            arg_types, ret_type = _parse_cpp_entry_sig(
+                prepared["source"],
+                prepared["entry"],
+                prepared.get("argTypes"),
+                prepared.get("returnType"),
+            )
+            harness_cpp = _build_cpp_harness(prepared["entry"], arg_types, ret_type, prepared["args"])
+            hpath = build_dir / "__tinker_harness.cpp"
+            hpath.write_text(harness_cpp, encoding="utf-8")
+            cpp_files.append(hpath)
+
+        bin_path = build_dir / "prog"
+        comp = subprocess.run(
+            ["g++", "-std=c++20", "-O0", f"-I{build_dir}", *[str(f) for f in cpp_files], "-lm", "-o", str(bin_path)],
+            cwd=str(build_dir),
+            capture_output=True,
+            text=True,
+            timeout=max(20.0, timeout_s),
+            check=False,
+        )
+        if comp.returncode != 0:
+            raise RuntimeError(f"g++ failed (instrument={instrument}):\n{comp.stderr[:2500]}")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {}
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = [str(bin_path)]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode < 0:
+                    sig_num = -proc.returncode
+                    try:
+                        sig_name = signal.Signals(sig_num).name
+                    except ValueError:
+                        sig_name = f"SIG{sig_num}"
+                    err_val = {"name": sig_name, "message": proc.stderr.strip() or f"Terminated by {sig_name}"}
+                    outcome = {
+                        "kind": "throw",
+                        "graph": describe_graph([*prepared["args"], err_val]),
+                    }
+                else:
+                    if proc.returncode != 0 or not result_file.exists():
+                        raise RuntimeError(f"C++ harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
+                    parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                    out_args = decode_readable(parsed["arguments"])
+                    out_val = decode_readable(parsed["value"])
+                    outcome = {
+                        "kind": parsed["kind"],
+                        "graph": describe_graph([*out_args, out_val]),
+                    }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic C++ outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic C++ effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic C++ world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# Bash / Shell + AWK + jq Deterministic Sandbox Execution & Tracer
+# ---------------------------------------------------------------------------
+
+def _safe_sandbox_rel_path(raw: str) -> str:
+    p = raw.strip().replace("\\", "/")
+    _demand(
+        len(p) > 0 and not p.startswith("/") and "\x00" not in p,
+        f"Bash sandbox path must be a safe relative path, got {raw!r}",
+    )
+    parts = [part for part in p.split("/") if part not in ("", ".")]
+    _demand(bool(parts) and all(part != ".." for part in parts), f"Invalid sandbox path: {raw!r}")
+    return "/".join(parts)
+
+
+def _snapshot_sandbox_fs(sandbox_dir: Path, ignore_rel_paths: set[str]) -> dict[str, str]:
+    snap: dict[str, str] = {}
+    for root, dirs, files in os.walk(sandbox_dir):
+        dirs.sort()
+        for fname in sorted(files):
+            full = Path(root) / fname
+            if full.is_symlink():
+                continue
+            rel = full.relative_to(sandbox_dir).as_posix()
+            if rel in ignore_rel_paths:
+                continue
+            snap[rel] = full.read_text(encoding="utf-8", errors="replace")
+    return snap
+
+
+def _execute_bash_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    world_mode = prepared["worldMode"]
+    init_world = prepared.get("initialWorld") or {}
+    init_fs_raw = init_world.get("fs") or {}
+    init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
+    init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in init_fs_raw.items()}
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+
+    with tempfile.TemporaryDirectory(prefix="tinker-bash-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        trace_env_path = meta_dir / "__tinker_trace_env.sh"
+        if instrument:
+            trace_env_path.write_text(BASH_TRACE_ENV_SCRIPT, encoding="utf-8")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            tmp_dir = root_dir / f"tmp_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+
+            script_rel_paths: set[str] = set()
+            if multifile:
+                for rel, content in prepared["files"].items():
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    script_rel_paths.add(norm_rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text(content, encoding="utf-8")
+                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+            else:
+                entry_script = meta_dir / "script.sh"
+                entry_script.write_text(prepared["source"], encoding="utf-8")
+
+            # Materialize initialWorld.fs into isolated sandbox
+            for rel, content in init_fs.items():
+                fp = sandbox_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+
+            env: dict[str, str] = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "HOME": str(sandbox_dir),
+                "TMPDIR": str(tmp_dir),
+            }
+            env.update(init_env)
+
+            trace_file = (meta_dir / f"trace_{run_idx}.tsv") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+
+            trace_fd: int | None = None
+            pass_fds: tuple[int, ...] = ()
+            if instrument and trace_file is not None:
+                trace_fd = os.open(str(trace_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                pass_fds = (trace_fd,)
+                env["TINKER_TRACE_FD"] = str(trace_fd)
+                env["BASH_ENV"] = str(trace_env_path)
+
+            try:
+                proc = subprocess.run(
+                    ["bash", str(entry_script), *argv],
+                    cwd=str(sandbox_dir),
+                    input=stdin_text,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    pass_fds=pass_fds,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"Bash execution timed out after {timeout_s:g}s")
+            finally:
+                if trace_fd is not None:
+                    os.close(trace_fd)
+
+            final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
+            outcome: dict[str, Any] = {
+                "kind": "cli",
+                "exitCode": int(proc.returncode),
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+            }
+
+            raw_tsv = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+            trace_jsonl = parse_bash_raw_trace_to_jsonl(raw_tsv) if instrument else ""
+
+            effects: list[dict[str, Any]] = []
+            recorded_calls: list[dict[str, Any]] = []
+            final_world: dict[str, Any] | None = None
+
+            if world_mode == "stateful":
+                call_seq = 0
+
+                def _rec_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
+                    nonlocal call_seq
+                    cid = call_seq
+                    call_seq += 1
+                    ag = describe_graph(c_args)
+                    effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+                    effects.append({
+                        "kind": "settlement",
+                        "call": cid,
+                        "operation": op,
+                        "status": "fulfilled",
+                        "result": describe_graph([c_val], allow_exceptions=True),
+                    })
+                    recorded_calls.append({
+                        "operation": op,
+                        "arguments": copy.deepcopy(c_args),
+                        "argumentGraph": ag,
+                        "status": "fulfilled",
+                        "result": copy.deepcopy(c_val),
+                    })
+
+                num_reads = 0
+                for ek in sorted(init_env.keys()):
+                    _rec_world_call("env.get", [ek], init_env[ek])
+                    num_reads += 1
+                for fp_rel in sorted(init_fs.keys()):
+                    _rec_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
+                    num_reads += 1
+
+                for fp_rel in sorted(final_fs.keys()):
+                    if final_fs[fp_rel] != init_fs.get(fp_rel):
+                        _rec_world_call("fs.writeText", [fp_rel, final_fs[fp_rel]], None)
+                for fp_rel in sorted(init_fs.keys()):
+                    if fp_rel not in final_fs:
+                        _rec_world_call("fs.unlink", [fp_rel], None)
+
+                final_world = {"fs": dict(final_fs)}
+                if init_env:
+                    final_world["env"] = dict(init_env)
+
+                # Strictly causal turn partitioning: keep pre-read bucket(s) empty so
+                # identical-prompt pairs never leak post-read trace lines before tool observations!
+                if instrument and num_reads > 0:
+                    prefix_splits = '{"ev":"turn_split"}\n' * num_reads
+                    num_writes = len(recorded_calls) - num_reads
+                    suffix_splits = '{"ev":"turn_split"}\n' * num_writes
+                    trace_jsonl = prefix_splits + trace_jsonl + suffix_splits
+
+            cur = {
+                "outcome": outcome,
+                "effects": effects,
+                "recordedCalls": recorded_calls,
+                "finalWorld": final_world,
+                "rawTrace": trace_jsonl,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Bash outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Bash effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Bash world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# Perl Native Execution, Host RPC Shim (`Host.pm`) & DB::DB Semantic Tracer
+# ---------------------------------------------------------------------------
+
+PERL_HOST_PM = r"""
+package Host;
+use strict;
+use warnings;
+use IO::Handle;
+use JSON::PP ();
+
+my $JSON = JSON::PP->new->utf8->allow_nonref->canonical(1);
+my ($REQ_FH, $RESP_FH);
+
+sub _init {
+    return if defined $REQ_FH;
+    my $rfd = $ENV{TINKER_HOST_REQ_FD};
+    my $pfd = $ENV{TINKER_HOST_RESP_FD};
+    die "Host RPC file descriptors not configured" unless defined $rfd && defined $pfd;
+    open($REQ_FH, ">&=", int($rfd)) or die "Host RPC req fdopen failed: $!";
+    open($RESP_FH, "<&=", int($pfd)) or die "Host RPC resp fdopen failed: $!";
+    $REQ_FH->autoflush(1);
+}
+
+sub _rpc {
+    my ($op, $args) = @_;
+    _init();
+    if (defined &DB::tinker_flush_loop) {
+        DB::tinker_flush_loop();
+    }
+    my $payload = $JSON->encode({ op => $op, args => $args }) . "\n";
+    print {$REQ_FH} $payload or die "Host RPC write failed: $!";
+    my $line;
+    {
+        local $/ = "\n";
+        $line = <$RESP_FH>;
+    }
+    die "Host RPC closed unexpectedly" unless defined $line;
+    my $resp = $JSON->decode($line);
+    if (($resp->{status} // "") eq "rejected") {
+        my $v = $resp->{value};
+        my $msg = ref($v) eq "HASH" ? ($v->{message} // $v->{name} // "Host RPC rejected") : (defined($v) ? "$v" : "Host RPC rejected");
+        die "$msg\n";
+    }
+    return $resp->{value};
+}
+
+sub env_get {
+    my ($key) = @_;
+    return _rpc("env.get", ["$key"]);
+}
+
+sub fs_read_text {
+    my ($path) = @_;
+    return _rpc("fs.readText", ["$path"]);
+}
+
+sub fs_write_text {
+    my ($path, $text) = @_;
+    return _rpc("fs.writeText", ["$path", "$text"]);
+}
+
+sub fs_exists {
+    my ($path) = @_;
+    my $v = _rpc("fs.exists", ["$path"]);
+    return $v ? 1 : 0;
+}
+
+sub kv_get {
+    my ($key) = @_;
+    return _rpc("kv.get", ["$key"]);
+}
+
+sub kv_set {
+    my ($key, $val) = @_;
+    return _rpc("kv.set", ["$key", $val]);
+}
+
+sub http_request {
+    my ($method, $url, $body) = @_;
+    my %req = (method => "$method", url => "$url");
+    $req{body} = "$body" if defined $body;
+    return _rpc("http.request", [\%req]);
+}
+
+sub http_get {
+    my ($url) = @_;
+    return http_request("GET", $url);
+}
+
+1;
+""".strip() + "\n"
+
+
+PERL_FUNCTION_HARNESS = r"""
+use strict;
+use warnings;
+use JSON::PP ();
+
+my $JSON = JSON::PP->new->utf8->allow_nonref->canonical(1);
+my $entry_file = $ENV{TINKER_PERL_ENTRY_FILE} or die "Missing TINKER_PERL_ENTRY_FILE";
+my $entry_sub = $ENV{TINKER_PERL_ENTRY_SUB} || "run";
+my $args_file = $ENV{TINKER_PERL_ARGS_FILE} or die "Missing TINKER_PERL_ARGS_FILE";
+my $res_file = $ENV{TINKER_PERL_RESULT_FILE} or die "Missing TINKER_PERL_RESULT_FILE";
+
+if (defined $ENV{TINKER_HOST_REQ_FD} && length $ENV{TINKER_HOST_REQ_FD}) {
+    require Host;
+}
+
+open(my $afh, "<:raw", $args_file) or die "Cannot read args file: $!";
+my $args_raw;
+{
+    local $/;
+    $args_raw = <$afh>;
+}
+close($afh);
+my $args_ref = $JSON->decode($args_raw);
+die "Decoded args must be ARRAY" unless ref($args_ref) eq "ARRAY";
+
+my $load_ok = do $entry_file;
+if (!defined $load_ok) {
+    die $@ if $@;
+    die "Cannot load $entry_file: $!" if $!;
+}
+
+my $full_sub = ($entry_sub =~ /::/) ? $entry_sub : "main::$entry_sub";
+my $fn;
+{
+    no strict "refs";
+    $fn = \&{$full_sub};
+}
+die "Entry subroutine '$full_sub' not defined" unless defined(&{$fn});
+
+my $res = eval { $fn->(@$args_ref) };
+my $err = $@;
+
+my $out;
+if (defined $err && $err ne "") {
+    my $msg = ref($err) ? (eval { "$err" } || ref($err)) : "$err";
+    $msg =~ s/\s+at\s+\S+\s+line\s+\d+\.?\s*$//;
+    $msg =~ s/\r?\n$//;
+    $out = {
+        kind => "throw",
+        arguments => $args_ref,
+        value => { name => "PerlError", message => $msg },
+    };
+} else {
+    $out = {
+        kind => "return",
+        arguments => $args_ref,
+        value => $res,
+    };
+}
+
+open(my $rfh, ">:raw", $res_file) or die "Cannot write result file: $!";
+syswrite($rfh, $JSON->encode($out));
+close($rfh);
+""".strip() + "\n"
+
+
+def _execute_perl_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    execution_kind = prepared["executionKind"]
+    world_mode = prepared["worldMode"]
+    sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
+    uses_rpc = _uses_host_rpc(sources, "perl")
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+
+    # Use distinct Perl hash seeds across 2x runs to prove hash-order determinism
+    hash_seeds = ("0x11111111", "0x22222222")
+
+    with tempfile.TemporaryDirectory(prefix="tinker-perl-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        if uses_rpc:
+            (meta_dir / "Host.pm").write_text(PERL_HOST_PM, encoding="utf-8")
+        if instrument:
+            devel_dir = meta_dir / "Devel"
+            devel_dir.mkdir(parents=True, exist_ok=True)
+            (devel_dir / "TinkerTrace.pm").write_text(PERL_TRACE_MODULE, encoding="utf-8")
+
+        harness_path = meta_dir / "__tinker_perl_harness.pl"
+        if execution_kind == "function":
+            harness_path.write_text(PERL_FUNCTION_HARNESS, encoding="utf-8")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+            if multifile:
+                for rel, content in prepared["files"].items():
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text(content, encoding="utf-8")
+                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+            else:
+                entry_script = sandbox_dir / "solution.pl"
+                entry_script.write_text(prepared["source"], encoding="utf-8")
+
+            trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+
+            inc_flags = [f"-I{sandbox_dir}"]
+            if (sandbox_dir / "lib").is_dir():
+                inc_flags.append(f"-I{sandbox_dir / 'lib'}")
+            if uses_rpc or instrument:
+                inc_flags.append(f"-I{meta_dir}")
+
+            cmd = ["perl", *inc_flags]
+            if instrument:
+                cmd.append("-d:TinkerTrace")
+
+            extra_env: dict[str, str] = {
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "PERL_HASH_SEED": hash_seeds[run_idx % len(hash_seeds)],
+                "PERL_PERTURB_KEYS": "0",
+            }
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+
+            res_file: Path | None = None
+            if execution_kind == "function":
+                args_file = meta_dir / f"args_{run_idx}.json"
+                res_file = meta_dir / f"res_{run_idx}.json"
+                if res_file.exists():
+                    res_file.unlink()
+                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                extra_env["TINKER_PERL_ENTRY_FILE"] = str(entry_script)
+                extra_env["TINKER_PERL_ENTRY_SUB"] = str(prepared["entry"])
+                extra_env["TINKER_PERL_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_PERL_RESULT_FILE"] = str(res_file)
+                cmd.append(str(harness_path))
+            else:
+                if uses_rpc:
+                    cmd.append("-MHost")
+                cmd.append(str(entry_script))
+                cmd.extend(argv)
+
+            broker = _HostRpcBroker(
+                world_mode=world_mode,
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+
+            if uses_rpc:
+                proc = _run_binary_with_rpc(
+                    cmd,
+                    cwd=sandbox_dir,
+                    stdin_text=stdin_text,
+                    timeout_s=timeout_s,
+                    extra_env=extra_env,
+                    broker=broker,
+                )
+            else:
+                env = {**os.environ, **extra_env}
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"Perl execution timed out after {timeout_s:g}s")
+
+            if execution_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                assert res_file is not None
+                if proc.returncode != 0 or not res_file.exists():
+                    raise RuntimeError(
+                        f"Perl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                    )
+                payload = json.loads(res_file.read_text(encoding="utf-8"))
+                out_kind = payload.get("kind")
+                _demand(out_kind in ("return", "throw"), f"Invalid Perl harness outcome kind: {out_kind!r}")
+                out_args = decode_readable(payload.get("arguments", []))
+                out_val = decode_readable(payload.get("value"))
+                outcome = {
+                    "kind": out_kind,
+                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                }
+
+            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Perl outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Perl effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Perl world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
     lang = prepared["language"]
     if lang == "java":
@@ -2645,6 +3985,12 @@ def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2
         return _execute_rust_native(prepared, instrument=instrument, runs=runs)
     if lang == "c":
         return _execute_c_native(prepared, instrument=instrument, runs=runs)
+    if lang == "cpp":
+        return _execute_cpp_native(prepared, instrument=instrument, runs=runs)
+    if lang == "bash":
+        return _execute_bash_native(prepared, instrument=instrument, runs=runs)
+    if lang == "perl":
+        return _execute_perl_native(prepared, instrument=instrument, runs=runs)
     raise ValueError(f"Unsupported language: {lang!r}")
 
 
@@ -3436,7 +4782,11 @@ def export_multilang_example(
         "traceFormat": fmt,
         "reasoningChannel": channel,
         "traceAudit": trace_audit,
-        "traceRenderer": f"native-{lang}-semantic-block-compact",
+        "traceRenderer": (
+            "native-perl-db-semantic-compact"
+            if lang == "perl"
+            else f"native-{lang}-semantic-block-compact"
+        ),
         "externalObservationsTrainable": False,
         "runtimeIdentifiersInTargets": False,
         "externalCalls": len(prepared["fixture"]["calls"]),

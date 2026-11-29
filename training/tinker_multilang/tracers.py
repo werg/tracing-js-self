@@ -1,13 +1,13 @@
 """Lightweight, deterministic lexical block-level semantic trace instrumentors
-and causal trace renderers for Java, Rust, and C.
+and causal trace renderers for Java, Rust, C, C++20, Bash/Shell, and Perl (`DB::DB`).
 
 Key invariants:
 1. Student prompts ALWAYS show 100% clean, uninstrumented, idiomatic source.
-2. Instrumentation runs ONLY on a temporary copy during reference export, and
-   the execution engine asserts 100% behavioral parity against 2x uninstrumented
-   native compilation + execution.
-3. Trace events are written to a dedicated file via env var `TINKER_TRACE_FILE`,
-   so `stdout` and `stderr` remain 100% pristine (critical for CLI tasks).
+2. Instrumentation runs ONLY on a temporary copy (or via isolated BASH_ENV for Bash)
+   during reference export, and the execution engine asserts 100% behavioral parity
+   against 2x uninstrumented native compilation/execution.
+3. Trace events are written to a dedicated file/FD via env var `TINKER_TRACE_FILE`
+   or `TINKER_TRACE_FD`, so `stdout` and `stderr` remain 100% pristine (critical for CLI tasks).
 4. Host I/O RPC inserts synchronous `turn_split` markers into the trace file
    before delivering each tool response, guaranteeing strict causal partitioning
    with zero future leakage across turns.
@@ -81,6 +81,18 @@ def _scan_tokens(source: str, language: str) -> list[tuple[str, int, int]]:
                 pos = source.find(end_seq, j)
                 i = n if pos < 0 else pos + len(end_seq)
                 continue
+        # C++ raw string literal R"delim(...)delim"
+        if language == "cpp" and ch == "R" and nxt == '"' and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            j = i + 2
+            delim_start = j
+            while j < n and source[j] != "(" and source[j] != "\n" and (j - delim_start) <= 16:
+                j += 1
+            if j < n and source[j] == "(":
+                delim = source[delim_start:j]
+                end_seq = ")" + delim + '"'
+                pos = source.find(end_seq, j + 1)
+                i = n if pos < 0 else pos + len(end_seq)
+                continue
         # Java text block """..."""
         if language == "java" and source[i : i + 3] == '"""':
             pos = source.find('"""', i + 3)
@@ -98,8 +110,11 @@ def _scan_tokens(source: str, language: str) -> list[tuple[str, int, int]]:
                     break
                 i += 1
             continue
-        # Single-quoted char literal (careful with Rust lifetimes like 'a)
+        # Single-quoted char literal (careful with Rust lifetimes like 'a and C++14 digit separators like 1'000)
         if ch == "'":
+            if language == "cpp" and i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_"):
+                i += 1
+                continue
             if language == "rust":
                 if i + 1 < n and source[i + 1] == "\\":
                     i += 2
@@ -124,8 +139,8 @@ def _scan_tokens(source: str, language: str) -> list[tuple[str, int, int]]:
                     break
                 i += 1
             continue
-        # C preprocessor line (#include, #define, ...)
-        if language == "c" and ch == "#":
+        # C/C++ preprocessor line (#include, #define, ...)
+        if language in ("c", "cpp") and ch == "#":
             while i < n:
                 if source[i] == "\\" and i + 1 < n and source[i + 1] == "\n":
                     i += 2
@@ -153,9 +168,10 @@ def _scan_tokens(source: str, language: str) -> list[tuple[str, int, int]]:
 def _header_before_brace(source: str, brace_pos: int, prev_delim_pos: int) -> str:
     start = max(prev_delim_pos + 1, brace_pos - 260)
     segment = source[start:brace_pos]
-    # Strip line comments inside header segment
+    # Strip line/block comments and C/C++ preprocessor directives inside header segment
     segment = re.sub(r"//[^\n]*", " ", segment)
     segment = re.sub(r"/\*[\s\S]*?\*/", " ", segment)
+    segment = re.sub(r"(?m)^\s*#[^\n]*", " ", segment)
     return segment.strip()
 
 
@@ -298,6 +314,10 @@ def instrument_java_source(source: str, *, class_prefix: str = "") -> str:
             paren_depth = max(0, paren_depth - 1)
             continue
         if kind == "brace_open":
+            if paren_depth > 0:
+                brace_depth += 1
+                prev_delim = start
+                continue
             hdr = _header_before_brace(source, start, prev_delim)
             # Check if opening a class/interface/enum/record
             m_cls = _JAVA_SKIP_CLASS_RE.search(hdr)
@@ -547,8 +567,8 @@ def instrument_rust_source(source: str, *, module_prefix: str = "") -> str:
                 if m_ctrl:
                     kw = re.sub(r"\s+", " ", m_ctrl.group(1))
                     cond = _compact_ws(m_ctrl.group(2), 72)
-                    # Guard against struct literals inside `if let` or `if x == Foo { ... }`
-                    if not re.search(r"\b[A-Z][A-Za-z0-9_]*\s*$", cond):
+                    # Guard against struct literals or `if !match x {` inside conditions
+                    if not re.search(r"\b[A-Z][A-Za-z0-9_]*\s*$", cond) and not re.search(r"\bmatch\b", cond):
                         if kw in ("if", "else if"):
                             insertions.append((end, f' crate::__tinker_trace::branch("{kw} {_c_escape(cond)} -> true");'))
                         else:
@@ -671,6 +691,10 @@ def instrument_c_source(source: str) -> str:
             paren_depth = max(0, paren_depth - 1)
             continue
         if kind == "brace_open":
+            if paren_depth > 0:
+                brace_depth += 1
+                prev_delim = start
+                continue
             hdr = _header_before_brace(source, start, prev_delim)
             trimmed = hdr.strip()
 
@@ -726,10 +750,615 @@ def instrument_c_source(source: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# C++20 Instrumentor & Runtime Helper (inline globals for multi-TU safety)
+# ---------------------------------------------------------------------------
+
+CPP_TRACE_HEADER = r"""
+#ifndef TINKER_CPP_TRACE_HPP
+#define TINKER_CPP_TRACE_HPP
+#include <concepts>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <type_traits>
+
+namespace __tinker_rt {
+inline std::FILE *trace_fp = nullptr;
+inline int trace_inited = 0;
+inline int trace_count = 0;
+inline char last_loop[160] = "";
+inline int last_loop_count = 0;
+
+inline void esc(std::FILE *f, const char *s) {
+    if (!s) { std::fputs("null", f); return; }
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+        if (*p == '\\') std::fputs("\\\\", f);
+        else if (*p == '"') std::fputs("\\\"", f);
+        else if (*p == '\n') std::fputs("\\n", f);
+        else if (*p == '\r') std::fputs("\\r", f);
+        else if (*p == '\t') std::fputs("\\t", f);
+        else if (*p < 0x20) std::fputc(' ', f);
+        else std::fputc(*p, f);
+    }
+}
+
+inline std::FILE *open_fp();
+
+inline void flush_loop() {
+    if (last_loop_count > 0 && last_loop[0] != '\0') {
+        std::FILE *f = open_fp();
+        if (f && trace_count < 2500) {
+            ++trace_count;
+            std::fputs("{\"ev\":\"loop\",\"msg\":\"", f);
+            esc(f, last_loop);
+            std::fprintf(f, "\",\"count\":%d}\n", last_loop_count);
+            std::fflush(f);
+        }
+    }
+    last_loop[0] = '\0';
+    last_loop_count = 0;
+}
+
+inline std::FILE *open_fp() {
+    if (!trace_inited) {
+        trace_inited = 1;
+        const char *path = std::getenv("TINKER_TRACE_FILE");
+        if (path && path[0] != '\0') {
+            trace_fp = std::fopen(path, "a");
+            std::atexit(flush_loop);
+        }
+    }
+    return trace_fp;
+}
+
+inline void ev(const char *kind, const char *msg) {
+    flush_loop();
+    std::FILE *f = open_fp();
+    if (!f || trace_count >= 2500) return;
+    ++trace_count;
+    std::fputs("{\"ev\":\"", f);
+    esc(f, kind);
+    std::fputs("\",\"msg\":\"", f);
+    esc(f, msg);
+    std::fputs("\"}\n", f);
+    std::fflush(f);
+}
+
+inline void loop_iter(const char *hdr) {
+    if (std::strcmp(last_loop, hdr) == 0) {
+        ++last_loop_count;
+        return;
+    }
+    flush_loop();
+    std::strncpy(last_loop, hdr, sizeof(last_loop) - 1);
+    last_loop[sizeof(last_loop) - 1] = '\0';
+    last_loop_count = 1;
+}
+
+template <typename T>
+inline void caught(const T &ex, const char *label) {
+    if constexpr (std::derived_from<std::decay_t<T>, std::exception>) {
+        std::string msg = std::string(label) + ": " + ex.what();
+        ev("catch", msg.c_str());
+    } else {
+        ev("catch", label);
+    }
+}
+} // namespace __tinker_rt
+#endif
+""".strip() + "\n"
+
+_CPP_NON_FUNC_KW = frozenset({
+    "if", "else", "for", "while", "switch", "do", "struct", "class", "enum", "union",
+    "typedef", "return", "try", "catch", "namespace", "using", "new", "delete", "throw",
+    "co_return", "co_yield", "requires", "decltype", "sizeof", "alignof", "noexcept",
+})
+_CPP_SCOPE_DECL_RE = re.compile(
+    r"\b(class|struct|enum\s+class|enum|union|namespace)\s+(?:final\s+)?([A-Za-z_][A-Za-z0-9_]*)\b"
+)
+
+
+def _strip_cpp_ctor_init_list(hdr: str) -> str:
+    """Strip constructor member-initializer list `: a(x), b(y)` after closing `)` at paren depth 0."""
+    depth = 0
+    angle = 0
+    seen_paren_close = False
+    i = 0
+    n = len(hdr)
+    while i < n:
+        ch = hdr[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                seen_paren_close = True
+        elif ch == "<" and depth == 0:
+            angle += 1
+        elif ch == ">" and depth == 0 and angle > 0:
+            angle -= 1
+        elif ch == ":" and depth == 0 and angle == 0 and seen_paren_close:
+            prev_c = hdr[i - 1] if i > 0 else ""
+            next_c = hdr[i + 1] if i + 1 < n else ""
+            if prev_c != ":" and next_c != ":":
+                return hdr[:i].rstrip()
+        i += 1
+    return hdr
+
+
+def _strip_cpp_fn_qualifiers(hdr: str) -> str:
+    """Strip trailing C++ method qualifiers (`const`, `noexcept(...)`, `override`, `final`, `-> Ret`)."""
+    s = _strip_cpp_ctor_init_list(hdr).rstrip()
+    # Remove trailing `-> ReturnType` if present at paren depth 0
+    # Iteratively strip trailing qualifiers after final `)`
+    changed = True
+    while changed:
+        changed = False
+        m_trail = re.search(
+            r"\)\s*(?:const|volatile|mutable|override|final|&|&&|noexcept(?:\s*\([^)]*\))?|\s*->\s*[^({;]+)+\s*$",
+            s,
+        )
+        if m_trail:
+            s = s[: m_trail.start() + 1].rstrip()
+            changed = True
+    return s
+
+
+def instrument_cpp_source(source: str) -> str:
+    """Inject clean `__tinker_rt::*` hooks into C++20 functions, methods, ctors, dtors, branches, loops, try/catch."""
+    tokens = _scan_tokens(source, "cpp")
+    insertions: list[tuple[int, str]] = []
+    brace_depth = 0
+    paren_depth = 0
+    prev_delim = -1
+    # Stack of (brace_depth_inside, kind, name) for class/struct/namespace/enum/union
+    scope_stack: list[tuple[int, str, str]] = []
+    # Stack of brace_depth_inside for active function/method/ctor/dtor bodies
+    fn_depth_stack: list[int] = []
+
+    for kind, start, end in tokens:
+        if kind == "paren_open":
+            paren_depth += 1
+            continue
+        if kind == "paren_close":
+            paren_depth = max(0, paren_depth - 1)
+            continue
+        if kind == "brace_open":
+            if paren_depth > 0:
+                brace_depth += 1
+                prev_delim = start
+                continue
+            hdr = _header_before_brace(source, start, prev_delim)
+            trimmed = hdr.strip()
+            in_fn = len(fn_depth_stack) > 0
+
+            # Skip initializers (`= {`, `, {`, `( {`, `[ {`, `] {`, `-> {`)
+            if not trimmed or trimmed.endswith(("=", ",", "(", "[", "]", "->")):
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            if not in_fn:
+                # Check for namespace / class / struct / enum / union declaration
+                # Must not be a function whose return/param type contains `struct Foo`
+                m_scope = _CPP_SCOPE_DECL_RE.search(trimmed)
+                is_type_scope = False
+                if m_scope:
+                    before_kw = trimmed[: m_scope.start()].strip()
+                    after_name = trimmed[m_scope.end() :].strip()
+                    # A class/struct/namespace def does not have `(` before its name unless inside template<...>
+                    if "(" not in after_name and "(" not in before_kw:
+                        is_type_scope = True
+                if is_type_scope and m_scope is not None:
+                    brace_depth += 1
+                    skind = m_scope.group(1).split()[0]
+                    sname = m_scope.group(2)
+                    scope_stack.append((brace_depth, skind, sname))
+                    prev_delim = start
+                    continue
+                # Anonymous namespace `namespace {` or `extern "C" {`
+                if re.search(r"(?:^|\b)(?:namespace|extern\s+\"[^\"]+\")\s*$", trimmed):
+                    brace_depth += 1
+                    scope_stack.append((brace_depth, "namespace", ""))
+                    prev_delim = start
+                    continue
+
+                # Skip constexpr / consteval functions (including uppercase CONSTEXPR macros)
+                if re.search(r"\b(?:constexpr|consteval|[A-Z0-9_]*CONSTEXPR[A-Z0-9_]*)\b", trimmed):
+                    brace_depth += 1
+                    fn_depth_stack.append(brace_depth)
+                    prev_delim = start
+                    continue
+
+                # Skip lambdas at namespace/class initializer scope (`[...] (...) {`)
+                if re.search(r"\]\s*(?:<[^>]*>)?\s*\(", trimmed):
+                    brace_depth += 1
+                    fn_depth_stack.append(brace_depth)
+                    prev_delim = start
+                    continue
+
+                cleaned_hdr = _strip_cpp_fn_qualifiers(trimmed)
+                paren = _extract_balanced_parens_from_end(cleaned_hdr)
+                if paren is not None:
+                    before_p, _inside_p = paren
+                    # Match operator overloads, destructors (~Name), qualified (A::B), or regular identifiers
+                    m_op = re.search(r"(operator\s*(?:\(\)|\[\]|[^\s(]+))\s*$", before_p)
+                    m_fn = re.search(r"((?:[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*)\s*$", before_p)
+                    fn_raw = m_op.group(1) if m_op else (m_fn.group(1) if m_fn else "")
+                    base_name = fn_raw.split("::")[-1] if fn_raw else ""
+                    if fn_raw and base_name not in _CPP_NON_FUNC_KW and not before_p.rstrip().endswith((":", "?")):
+                        # Qualify with enclosing class/struct if inside one
+                        enclosing_cls = ""
+                        for _d, sk, sn in reversed(scope_stack):
+                            if sk in ("class", "struct") and sn:
+                                enclosing_cls = sn
+                                break
+                        label = (
+                            f"{enclosing_cls}::{fn_raw}"
+                            if (enclosing_cls and "::" not in fn_raw)
+                            else fn_raw
+                        )
+                        if base_name.startswith("~"):
+                            ev_kind = "dtor"
+                        elif enclosing_cls and base_name == enclosing_cls:
+                            ev_kind = "ctor"
+                        else:
+                            ev_kind = "enter"
+                        insertions.append((end, f' __tinker_rt::ev("{ev_kind}", "{_c_escape(label)}");'))
+                        brace_depth += 1
+                        fn_depth_stack.append(brace_depth)
+                        prev_delim = start
+                        continue
+
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # Inside a function body (`in_fn == True`): only instrument control-flow blocks
+            if re.search(r"(?:^|\b)else\s*$", trimmed):
+                insertions.append((end, ' __tinker_rt::ev("branch", "else");'))
+            elif re.search(r"(?:^|\b)try\s*$", trimmed):
+                insertions.append((end, ' __tinker_rt::ev("try", "try");'))
+            elif re.search(r"(?:^|\b)do\s*$", trimmed):
+                insertions.append((end, ' __tinker_rt::loop_iter("do-while");'))
+            else:
+                paren = _extract_balanced_parens_from_end(trimmed)
+                if paren is not None:
+                    before_p, inside_p = paren
+                    if re.search(r"(?:^|\b)else\s+if(?:\s+constexpr)?\s*$", before_p):
+                        cond = _compact_ws(inside_p, 72)
+                        insertions.append((end, f' __tinker_rt::ev("branch", "else if ({_c_escape(cond)}) -> true");'))
+                    elif re.search(r"(?:^|\b)if(?:\s+constexpr)?\s*$", before_p):
+                        cond = _compact_ws(inside_p, 72)
+                        insertions.append((end, f' __tinker_rt::ev("branch", "if ({_c_escape(cond)}) -> true");'))
+                    elif re.search(r"(?:^|\b)for\s*$", before_p):
+                        cond = _compact_ws(inside_p, 72)
+                        insertions.append((end, f' __tinker_rt::loop_iter("for ({_c_escape(cond)})");'))
+                    elif re.search(r"(?:^|\b)while\s*$", before_p):
+                        cond = _compact_ws(inside_p, 72)
+                        insertions.append((end, f' __tinker_rt::loop_iter("while ({_c_escape(cond)})");'))
+                    elif re.search(r"(?:^|\b)catch\s*$", before_p):
+                        inside_clean = inside_p.strip()
+                        if inside_clean == "...":
+                            insertions.append((end, ' __tinker_rt::ev("catch", "...");'))
+                        else:
+                            m_var = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", inside_clean)
+                            ex_var = m_var.group(1) if m_var else ""
+                            type_part = _compact_ws(inside_clean[: m_var.start()].strip(), 56) if m_var else _compact_ws(inside_clean, 56)
+                            if ex_var and type_part and ex_var not in ("int", "double", "char", "bool", "long", "short", "const", "auto", "exception"):
+                                insertions.append((end, f' __tinker_rt::caught({ex_var}, "{_c_escape(type_part)}");'))
+                            else:
+                                insertions.append((end, f' __tinker_rt::ev("catch", "{_c_escape(_compact_ws(inside_clean, 64))}");'))
+
+            brace_depth += 1
+            prev_delim = start
+        elif kind == "brace_close":
+            if fn_depth_stack and brace_depth == fn_depth_stack[-1]:
+                fn_depth_stack.pop()
+            if scope_stack and brace_depth == scope_stack[-1][0]:
+                scope_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            prev_delim = start
+        elif kind == "semi":
+            if paren_depth == 0:
+                prev_delim = start
+
+    return '#include "__tinker_trace.hpp"\n' + _apply_insertions(source, insertions)
+
+
+# ---------------------------------------------------------------------------
+# Bash / Shell + AWK + jq Deterministic DEBUG-Trap Semantic Tracer
+# ---------------------------------------------------------------------------
+
+BASH_TRACE_ENV_SCRIPT = r"""
+unset BASH_ENV
+__tinker_tr_cnt=0
+__tinker_tr_dbg() {
+  local __rc=$?
+  local __fn="${FUNCNAME[1]:-main}"
+  local __ln="${BASH_LINENO[0]:-0}"
+  local __cmd="${BASH_COMMAND:-}"
+  if [[ "$__fn" == __tinker_tr_* || "$__cmd" == *__tinker_tr_* ]]; then return 0; fi
+  if (( __tinker_tr_cnt >= 2500 )); then return 0; fi
+  __tinker_tr_cnt=$((__tinker_tr_cnt + 1))
+  if [[ -n "${TINKER_TRACE_FD:-}" ]]; then
+    printf '%s\t%s\t%s\t%s\n' "$__fn" "$__ln" "$__rc" "${__cmd//$'\n'/ }" >&"${TINKER_TRACE_FD}" 2>/dev/null || true
+  fi
+  return 0
+}
+set -T
+trap __tinker_tr_dbg DEBUG
+""".strip() + "\n"
+
+
+def parse_bash_raw_trace_to_jsonl(raw_tsv: str) -> str:
+    """Convert raw Bash DEBUG-trap TSV lines (`fn\\tlineno\\tprev_rc\\tcmd`) into JSONL trace events."""
+    events: list[dict[str, Any]] = []
+    cur_fn = "main"
+    last_cmd_key: str | None = None
+    last_cmd_count = 0
+
+    def _flush_cmd() -> None:
+        nonlocal last_cmd_key, last_cmd_count
+        if last_cmd_key is not None and last_cmd_count > 0:
+            if last_cmd_count > 1:
+                events.append({"ev": "loop", "msg": last_cmd_key, "count": last_cmd_count})
+            else:
+                events.append({"ev": "cmd", "msg": last_cmd_key})
+        last_cmd_key = None
+        last_cmd_count = 0
+
+    for line in raw_tsv.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t", 3)
+        if len(parts) != 4:
+            continue
+        fn, _lineno, prev_rc_str, cmd_raw = parts
+        cmd = _compact_ws(cmd_raw, 96)
+        if not cmd or any(tok in cmd for tok in ("__tinker_tr_", "TINKER_TRACE_FD", "BASH_ENV", "trap __tinker_tr_")):
+            continue
+        if fn == "source" and cmd.startswith("trap "):
+            continue
+
+        try:
+            prev_rc = int(prev_rc_str)
+        except ValueError:
+            prev_rc = 0
+
+        if prev_rc != 0:
+            _flush_cmd()
+            events.append({"ev": "rc", "msg": f"prev_exit={prev_rc}"})
+
+        if fn != cur_fn:
+            cur_fn = fn
+            if fn not in ("main", "source"):
+                _flush_cmd()
+                events.append({"ev": "enter", "msg": fn})
+
+        if cmd == last_cmd_key:
+            last_cmd_count += 1
+        else:
+            _flush_cmd()
+            last_cmd_key = cmd
+            last_cmd_count = 1
+
+    _flush_cmd()
+    return "\n".join(json.dumps(ev, ensure_ascii=False, separators=(",", ":")) for ev in events) + ("\n" if events else "")
+
+
+# ---------------------------------------------------------------------------
+# Perl Built-In DB::DB Semantic Tracer (`Devel::TinkerTrace`)
+# ---------------------------------------------------------------------------
+
+PERL_TRACE_MODULE = r"""
+package DB;
+use strict;
+
+my $TFH;
+my $EVENT_COUNT = 0;
+my $MAX_EVENTS = 2500;
+my @CALL_STACK = ();
+my $LAST_LOOP_KEY = undef;
+my $LAST_LOOP_COUNT = 0;
+my $LAST_CAP = "";
+my $LAST_ERR = "";
+my %SEEN_LINE = ();
+
+BEGIN {
+    $^P |= 0x400;
+    if (defined $ENV{TINKER_TRACE_FILE} && length $ENV{TINKER_TRACE_FILE}) {
+        open($TFH, ">>:raw", $ENV{TINKER_TRACE_FILE});
+    }
+}
+
+sub _esc {
+    my ($s) = @_;
+    $s = "" unless defined $s;
+    $s =~ s/\\/\\\\/g;
+    $s =~ s/"/\\"/g;
+    $s =~ s/\n/\\n/g;
+    $s =~ s/\r/\\r/g;
+    $s =~ s/\t/\\t/g;
+    $s =~ s/[\x00-\x1f]/ /g;
+    return $s;
+}
+
+sub _compact {
+    my ($s, $lim) = @_;
+    $lim ||= 88;
+    $s = "" unless defined $s;
+    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\s+/ /g;
+    $s =~ s/\s+at\s+\S+\s+line\s+\d+\.?\s*$//;
+    if (length($s) > $lim) {
+        $s = substr($s, 0, $lim - 3) . "...";
+    }
+    return $s;
+}
+
+sub tinker_flush_loop {
+    return unless $TFH;
+    if (defined $LAST_LOOP_KEY && $LAST_LOOP_COUNT > 0) {
+        if ($EVENT_COUNT < $MAX_EVENTS) {
+            $EVENT_COUNT++;
+            my $line = '{"ev":"loop","msg":"' . _esc($LAST_LOOP_KEY) . '","count":' . $LAST_LOOP_COUNT . "}\n";
+            syswrite($TFH, $line);
+        }
+    }
+    $LAST_LOOP_KEY = undef;
+    $LAST_LOOP_COUNT = 0;
+}
+
+sub _emit {
+    my ($ev, $msg) = @_;
+    return unless $TFH;
+    tinker_flush_loop();
+    return if $EVENT_COUNT >= $MAX_EVENTS;
+    $EVENT_COUNT++;
+    my $line = '{"ev":"' . _esc($ev) . '","msg":"' . _esc($msg) . "\"}\n";
+    syswrite($TFH, $line);
+}
+
+sub tinker_emit_io {
+    my ($msg) = @_;
+    _emit("io", _compact($msg, 88));
+}
+
+sub _is_ignored_file {
+    my ($file) = @_;
+    return 1 unless defined $file;
+    return 1 if $file =~ m{^/usr/|^/lib/|Devel/TinkerTrace\.pm$|(?:/|^)Host\.pm$|__tinker_perl_harness\.pl$|^\(eval};
+    return 0;
+}
+
+sub DB {
+    return unless $TFH;
+    return if $EVENT_COUNT >= $MAX_EVENTS;
+
+    # Capture caller regex matches and eval error BEFORE running any regex in DB::DB
+    my $c1 = defined($1) ? "$1" : undef;
+    my $c2 = defined($2) ? "$2" : undef;
+    my $c3 = defined($3) ? "$3" : undef;
+    my $raw_err = "";
+    if (defined $@ && $@ ne "") {
+        $raw_err = ref($@) ? ref($@) : "$@";
+    }
+
+    local ($!, $^E, $?, $_, $,, $\);
+
+    my ($pkg, $file, $line) = caller(0);
+    return if _is_ignored_file($file);
+
+    # Compute current user call-stack frames
+    my @frames = ();
+    my $d = 1;
+    while (my @c = caller($d)) {
+        my ($cf, $csub) = ($c[1], $c[3]);
+        if (defined $csub && $csub ne "(eval)" && $csub !~ /^DB::/ && $csub !~ /::(?:BEGIN|END|INIT|CHECK|UNITCHECK)$/ && !_is_ignored_file($cf)) {
+            unshift @frames, $csub;
+        }
+        $d++;
+        last if $d > 40;
+    }
+
+    # Emit ret / enter transitions by diffing @CALL_STACK vs @frames
+    my $common = 0;
+    while ($common < scalar(@CALL_STACK) && $common < scalar(@frames) && $CALL_STACK[$common] eq $frames[$common]) {
+        $common++;
+    }
+    while (scalar(@CALL_STACK) > $common) {
+        my $left = pop @CALL_STACK;
+        _emit("ret", $left);
+    }
+    for (my $i = $common; $i < scalar(@frames); $i++) {
+        push @CALL_STACK, $frames[$i];
+        _emit("enter", $frames[$i]);
+    }
+
+    # Emit eval error transitions
+    my $norm_err = _compact($raw_err, 80);
+    if ($norm_err ne $LAST_ERR) {
+        $LAST_ERR = $norm_err;
+        if ($norm_err ne "") {
+            _emit("catch", "eval: $norm_err");
+        }
+    }
+
+    # Emit regex capture transitions
+    my @caps = ();
+    push @caps, '$1=' . _compact($c1, 28) if defined $c1;
+    push @caps, '$2=' . _compact($c2, 28) if defined $c2;
+    push @caps, '$3=' . _compact($c3, 24) if defined $c3;
+    my $cap_str = join(" ", @caps);
+    if ($cap_str ne $LAST_CAP) {
+        $LAST_CAP = $cap_str;
+        if ($cap_str ne "") {
+            _emit("regex", $cap_str);
+        }
+    }
+
+    # Inspect source line for branch & loop checkpoints
+    my $lines_ref;
+    { no strict "refs"; $lines_ref = \@{"main::_<$file"}; }
+    my $src = ($lines_ref && defined $lines_ref->[$line]) ? _compact($lines_ref->[$line], 80) : "";
+    return unless length($src);
+
+    my $loc_key = "L$line: $src";
+    if ($src =~ /^(?:for|foreach|while|until)\b/) {
+        if (defined $LAST_LOOP_KEY && $LAST_LOOP_KEY eq $loc_key) {
+            $LAST_LOOP_COUNT++;
+        } else {
+            tinker_flush_loop();
+            $LAST_LOOP_KEY = $loc_key;
+            $LAST_LOOP_COUNT = 1;
+        }
+        return;
+    }
+
+    if ($src =~ /^(?:if|elsif|unless|when)\b/) {
+        _emit("branch", $loc_key);
+        return;
+    }
+
+    # Collapse repeated non-header loop body hits cleanly
+    my $hit = ++$SEEN_LINE{"$file:$line"};
+    if ($hit > 1 && defined $LAST_LOOP_KEY) {
+        $LAST_LOOP_COUNT++;
+    }
+}
+
+END {
+    tinker_flush_loop();
+    while (@CALL_STACK) {
+        my $left = pop @CALL_STACK;
+        _emit("ret", $left);
+    }
+}
+
+1;
+""".strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
 # Causal Succinct Trace Renderer
 # ---------------------------------------------------------------------------
 
-_FORBIDDEN_TRACE_SUBSTRINGS = ("__TinkerTrace", "__tinker_trace", "__TinkerHarness", "TINKER_TRACE_FILE", "TINKER_HOST_")
+_FORBIDDEN_TRACE_SUBSTRINGS = (
+    "__TinkerTrace",
+    "__tinker_trace",
+    "__tinker_rt",
+    "__tinker_tr_",
+    "__TinkerHarness",
+    "__tinker_perl_harness",
+    "Devel::TinkerTrace",
+    "TinkerTrace",
+    "TINKER_TRACE_FILE",
+    "TINKER_TRACE_FD",
+    "TINKER_HOST_",
+)
 
 
 def parse_trace_turns(
@@ -770,6 +1399,14 @@ def parse_trace_turns(
             continue
         if ev == "enter":
             formatted = f"call {msg}"
+        elif ev == "ret":
+            formatted = f"return {msg}"
+        elif ev == "regex":
+            formatted = f"regex {msg}"
+        elif ev == "ctor":
+            formatted = f"ctor {msg}"
+        elif ev == "dtor":
+            formatted = f"dtor {msg}"
         elif ev == "branch":
             formatted = f"branch {msg}"
         elif ev == "loop":
@@ -781,6 +1418,10 @@ def parse_trace_turns(
             formatted = "enter try"
         elif ev == "finally":
             formatted = "enter finally"
+        elif ev == "cmd":
+            formatted = f"cmd {msg}"
+        elif ev == "rc":
+            formatted = f"rc {msg}"
         elif ev == "io":
             formatted = f"io {msg}"
         elif ev == "state":
@@ -810,11 +1451,16 @@ def parse_trace_turns(
 
 
 __all__ = [
+    "BASH_TRACE_ENV_SCRIPT",
+    "CPP_TRACE_HEADER",
     "C_TRACE_HEADER",
     "JAVA_TRACE_HELPER_CLASS",
+    "PERL_TRACE_MODULE",
     "RUST_TRACE_MODULE",
     "instrument_c_source",
+    "instrument_cpp_source",
     "instrument_java_source",
     "instrument_rust_source",
+    "parse_bash_raw_trace_to_jsonl",
     "parse_trace_turns",
 ]
