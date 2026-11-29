@@ -22,6 +22,8 @@ from typing import Any
 
 from tinker_py.codec import decode_readable, describe_graph, encode_readable, realize_graph
 from tinker_py.execution import (
+    CONTEXT_HANDOVER_OPERATION,
+    CONTEXT_HANDOVER_TOOL_SPEC,
     PY_HOST_OPERATIONS,
     StatefulVirtualWorld,
     TINKER_REASONING_CHANNELS,
@@ -61,9 +63,11 @@ from .tracers import (
     BASH_TRACE_ENV_SCRIPT,
     CPP_TRACE_HEADER,
     C_TRACE_HEADER,
+    HASKELL_TRACE_MODULE,
     JAVA_TRACE_HELPER_CLASS,
     LUA_TRACE_MODULE,
     PERL_TRACE_MODULE,
+    RACKET_TRACE_MODULE,
     RUST_TRACE_MODULE,
     TCL_TRACE_MODULE,
     ZIG_TRACE_HELPER,
@@ -71,15 +75,31 @@ from .tracers import (
     instrument_awk_source,
     instrument_c_source,
     instrument_cpp_source,
+    instrument_haskell_source,
     instrument_java_source,
     instrument_jq_source,
+    instrument_racket_source,
     instrument_rust_source,
     instrument_zig_source,
     parse_bash_raw_trace_to_jsonl,
     parse_trace_turns,
 )
 
-MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig")
+MULTILANG_LANGUAGES = (
+    "java",
+    "rust",
+    "c",
+    "cpp",
+    "bash",
+    "perl",
+    "tcl",
+    "awk",
+    "lua",
+    "jq",
+    "zig",
+    "racket",
+    "haskell",
+)
 TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
 
 _LANG_LABELS = {
@@ -94,6 +114,8 @@ _LANG_LABELS = {
     "lua": "Lua",
     "jq": "jq",
     "zig": "Zig",
+    "racket": "Racket",
+    "haskell": "Haskell",
 }
 _LANG_FENCES = {
     "java": "java",
@@ -107,6 +129,8 @@ _LANG_FENCES = {
     "lua": "lua",
     "jq": "jq",
     "zig": "zig",
+    "racket": "racket",
+    "haskell": "haskell",
 }
 
 
@@ -222,35 +246,41 @@ _ZIG_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bhost\.(?:httpGet|httpRequest|http_get|http_request)\s*\("), "http.request"),
 ]
 
+_RACKET_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\(\s*host-env-get\b"), "env.get"),
+    (re.compile(r"\(\s*host-fs-read-text\b"), "fs.readText"),
+    (re.compile(r"\(\s*host-fs-write-text\b"), "fs.writeText"),
+    (re.compile(r"\(\s*host-fs-exists\b"), "fs.exists"),
+    (re.compile(r"\(\s*host-kv-get(?:-(?:str|int))?\b"), "kv.get"),
+    (re.compile(r"\(\s*host-kv-set\b"), "kv.set"),
+    (re.compile(r"\(\s*host-http-(?:get|request)\b"), "http.request"),
+]
+
+_HASKELL_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(?:Host\.)?envGet\b"), "env.get"),
+    (re.compile(r"\b(?:Host\.)?fsReadText\b"), "fs.readText"),
+    (re.compile(r"\b(?:Host\.)?fsWriteText\b"), "fs.writeText"),
+    (re.compile(r"\b(?:Host\.)?fsExists\b"), "fs.exists"),
+    (re.compile(r"\b(?:Host\.)?kvGet(?:Str|Int)?\b"), "kv.get"),
+    (re.compile(r"\b(?:Host\.)?kvSet\b"), "kv.set"),
+    (re.compile(r"\b(?:Host\.)?http(?:Get|Request)\b"), "http.request"),
+]
+
 
 def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
     if language in ("bash", "awk", "jq"):
         return []
-    patterns = (
-        _JAVA_HOST_PATTERNS
-        if language == "java"
-        else (
-            _RUST_HOST_PATTERNS
-            if language == "rust"
-            else (
-                _CPP_HOST_PATTERNS
-                if language == "cpp"
-                else (
-                    _PERL_HOST_PATTERNS
-                    if language == "perl"
-                    else (
-                        _TCL_HOST_PATTERNS
-                        if language == "tcl"
-                        else (
-                            _LUA_HOST_PATTERNS
-                            if language == "lua"
-                            else (_ZIG_HOST_PATTERNS if language == "zig" else _C_HOST_PATTERNS)
-                        )
-                    )
-                )
-            )
-        )
-    )
+    patterns = {
+        "java": _JAVA_HOST_PATTERNS,
+        "rust": _RUST_HOST_PATTERNS,
+        "cpp": _CPP_HOST_PATTERNS,
+        "perl": _PERL_HOST_PATTERNS,
+        "tcl": _TCL_HOST_PATTERNS,
+        "lua": _LUA_HOST_PATTERNS,
+        "zig": _ZIG_HOST_PATTERNS,
+        "racket": _RACKET_HOST_PATTERNS,
+        "haskell": _HASKELL_HOST_PATTERNS,
+    }.get(language, _C_HOST_PATTERNS)
     ops: set[str] = set()
     for rx, op in patterns:
         if rx.search(source):
@@ -307,7 +337,15 @@ def _build_multilang_system_prompt(
                                 else (
                                     'Error union returns use {"name":"ZigError","message":"..."}.'
                                     if language == "zig"
-                                    else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                                    else (
+                                        'Uncaught Racket exceptions use {"name":"RacketError","message":"..."}.'
+                                        if language == "racket"
+                                        else (
+                                            'Uncaught Haskell exceptions use {"name":"HaskellException","message":"..."}.'
+                                            if language == "haskell"
+                                            else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                                        )
+                                    )
                                 )
                             )
                         )
@@ -382,6 +420,20 @@ def _build_multilang_system_prompt(
                 "host.kvGet/kvGetInt(...,k)->kv.get([k]), host.kvSet/kvSetInt(k,v)->kv.set([k,v]), "
                 'host.httpRequest(alloc,m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
+        elif language == "racket":
+            extra.append(
+                "- Host I/O mappings: (host-env-get k)->env.get([k]), (host-fs-read-text p)->fs.readText([p]), "
+                "(host-fs-write-text p t)->fs.writeText([p,t]), (host-fs-exists p)->fs.exists([p]), "
+                "(host-kv-get k)->kv.get([k]), (host-kv-set k v)->kv.set([k,v]), "
+                '(host-http-request m u [b])->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "haskell":
+            extra.append(
+                "- Host I/O mappings: Host.envGet k->env.get([k]), Host.fsReadText p->fs.readText([p]), "
+                "Host.fsWriteText p t->fs.writeText([p,t]), Host.fsExists p->fs.exists([p]), "
+                "Host.kvGet/kvGetStr/kvGetInt k->kv.get([k]), Host.kvSet k v->kv.set([k,v]), "
+                'Host.httpRequest m u mb->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
         else:
             extra.append(
                 "- Host I/O mappings: host_env_get(k,...)->env.get([k]), host_fs_read_text(p,...)->fs.readText([p]), "
@@ -398,10 +450,27 @@ def _build_multilang_system_prompt(
             '{"arguments":[{"path":"...","start_line":N,"end_line":M}]} whenever you need code from another file; '
             "you may batch multiple requests."
         )
+    if CONTEXT_HANDOVER_OPERATION in operations:
+        extra.append(
+            '- Context compaction: you may invoke context.handover with {"state":"...","load":[...],"drop_previous_code":true} '
+            "to compact conversation history into a fresh lean window while preserving all completed external effects and mutable virtual world state."
+        )
     return base + ("\n" + "\n".join(extra) if extra else "")
 
 
+def _is_handover_enabled(prepared: dict[str, Any]) -> bool:
+    task = prepared.get("task") if isinstance(prepared.get("task"), dict) else {}
+    declared = prepared.get("declaredTools") or task.get("declaredTools")
+    return bool(
+        prepared.get("enableHandover")
+        or task.get("enableHandover")
+        or (isinstance(declared, list) and CONTEXT_HANDOVER_OPERATION in declared)
+    )
+
+
 def _tool_declaration(operation: str, language: str) -> dict[str, Any]:
+    if operation == CONTEXT_HANDOVER_OPERATION:
+        return copy.deepcopy(CONTEXT_HANDOVER_TOOL_SPEC)
     if operation == CODE_SEARCH_OPERATION:
         return copy.deepcopy(CODE_SEARCH_TOOL_SPEC)
     if operation == CODE_LIST_OPERATION:
@@ -464,6 +533,8 @@ def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
     declared = prepared.get("declaredTools")
     if isinstance(declared, list):
         tools.update(t for t in declared if isinstance(t, str) and t)
+    if _is_handover_enabled(prepared):
+        tools.add(CONTEXT_HANDOVER_OPERATION)
     return tools
 
 
@@ -676,6 +747,7 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
     arg_types = list(input_task["argTypes"]) if isinstance(input_task.get("argTypes"), list) else None
     return_type = str(input_task["returnType"]) if isinstance(input_task.get("returnType"), str) else None
     batch_reads = bool(input_task.get("batchCommutativeReads", False))
+    enable_handover = bool(input_task.get("enableHandover", False))
     code_load_plan = input_task.get("codeLoadPlan") if isinstance(input_task.get("codeLoadPlan"), list) else None
 
     canonical_task: dict[str, Any] = {
@@ -719,6 +791,8 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
         canonical_task["returnType"] = return_type
     if batch_reads:
         canonical_task["batchCommutativeReads"] = True
+    if enable_handover:
+        canonical_task["enableHandover"] = True
     if multifile:
         assert norm_files is not None and norm_entry_file is not None and norm_initial_loaded is not None
         canonical_task["files"] = norm_files
@@ -740,6 +814,7 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
         "executionKind": execution_kind,
         "worldMode": world_mode,
         "batchCommutativeReads": batch_reads,
+        "enableHandover": enable_handover,
         "codeLoadPlan": code_load_plan,
         "timeoutMs": timeout_ms,
         "task": canonical_task,
@@ -6373,6 +6448,796 @@ def _execute_zig_native(
         return first_res
 
 
+# ---------------------------------------------------------------------------
+# Typed Racket / Racket 8.15 Native Runner, Host RPC Module & Function Driver
+# ---------------------------------------------------------------------------
+
+def _resolve_racket_bin() -> str:
+    local_bin = Path("/home/werg/.local/bin/racket")
+    if local_bin.is_file():
+        return str(local_bin)
+    found = shutil.which("racket")
+    if found:
+        return found
+    raise RuntimeError("racket binary not found in /home/werg/.local/bin/racket or PATH")
+
+
+def _build_racket_host_module(*, instrumented: bool) -> str:
+    tr_req = '(require "__tinker_racket_trace.rkt")\n' if instrumented else ""
+    tr_flush = "  (tinker-flush!)\n" if instrumented else ""
+    return (
+        "#lang racket/base\n"
+        "(require json)\n"
+        + tr_req
+        + "(provide host-env-get host-fs-read-text host-fs-write-text host-fs-exists\n"
+        "         host-kv-get host-kv-get-str host-kv-get-int host-kv-set\n"
+        "         host-http-get host-http-request)\n\n"
+        "(define __req-port #f)\n"
+        "(define __resp-port #f)\n\n"
+        "(define (ensure-ports!)\n"
+        "  (unless __req-port\n"
+        '    (define wfd (getenv "TINKER_HOST_REQ_FD"))\n'
+        '    (define rfd (getenv "TINKER_HOST_RESP_FD"))\n'
+        '    (set! __req-port (open-output-file (string-append "/proc/self/fd/" wfd) #:exists \'append))\n'
+        "    (file-stream-buffer-mode __req-port 'line)\n"
+        '    (set! __resp-port (open-input-file (string-append "/proc/self/fd/" rfd)))))\n\n'
+        "(define (rpc-call op args)\n"
+        + tr_flush
+        + "  (ensure-ports!)\n"
+        "  (display (jsexpr->string (hasheq 'op op 'args args)) __req-port)\n"
+        "  (newline __req-port)\n"
+        "  (flush-output __req-port)\n"
+        "  (define line (read-line __resp-port 'any))\n"
+        '  (when (eof-object? line) (error "Host RPC EOF"))\n'
+        "  (define resp (string->jsexpr line))\n"
+        '  (when (equal? (hash-ref resp \'status "") "rejected")\n'
+        '    (define err (hash-ref resp \'value (hasheq)))\n'
+        '    (error (if (hash? err) (format "~a: ~a" (hash-ref err \'name "HostError") (hash-ref err \'message "")) (format "~a" err))))\n'
+        "  (hash-ref resp 'value 'null))\n\n"
+        "(define (host-env-get k)\n"
+        '  (define v (rpc-call "env.get" (list k)))\n'
+        "  (if (eq? v 'null) #f v))\n\n"
+        "(define (host-fs-read-text p)\n"
+        '  (rpc-call "fs.readText" (list p)))\n\n'
+        "(define (host-fs-write-text p txt)\n"
+        '  (rpc-call "fs.writeText" (list p txt))\n'
+        "  (void))\n\n"
+        "(define (host-fs-exists p)\n"
+        '  (and (rpc-call "fs.exists" (list p)) #t))\n\n'
+        "(define (host-kv-get k)\n"
+        '  (define v (rpc-call "kv.get" (list k)))\n'
+        "  (if (eq? v 'null) #f v))\n\n"
+        "(define (host-kv-get-str k)\n"
+        "  (define v (host-kv-get k))\n"
+        "  (cond [(string? v) v] [(not v) #f] [else (format \"~a\" v)]))\n\n"
+        "(define (host-kv-get-int k)\n"
+        "  (define v (host-kv-get k))\n"
+        "  (cond [(exact-integer? v) v] [(number? v) (inexact->exact (truncate v))] [else #f]))\n\n"
+        "(define (host-kv-set k v)\n"
+        '  (rpc-call "kv.set" (list k v))\n'
+        "  (void))\n\n"
+        "(define (host-http-request method url [body #f])\n"
+        "  (define req (if body (hasheq 'method method 'url url 'body body) (hasheq 'method method 'url url)))\n"
+        '  (rpc-call "http.request" (list req)))\n\n'
+        "(define (host-http-get url)\n"
+        '  (host-http-request "GET" url #f))\n'
+    )
+
+
+def _build_racket_function_driver(entry_rel: str, entry_fn: str, *, instrumented: bool) -> str:
+    tr_req = '(require "__tinker_racket_trace.rkt")\n' if instrumented else ""
+    tr_flush = "  (tinker-flush!)\n" if instrumented else ""
+    return (
+        "#lang racket/base\n"
+        "(require json racket/file)\n"
+        + tr_req
+        + f'(require "{entry_rel}")\n\n'
+        "(define (val->js v)\n"
+        "  (cond\n"
+        "    [(eq? v 'null) 'null]\n"
+        "    [(void? v) 'null]\n"
+        "    [(boolean? v) v]\n"
+        "    [(exact-integer? v) v]\n"
+        "    [(real? v) (exact->inexact v)]\n"
+        "    [(string? v) v]\n"
+        "    [(symbol? v) (symbol->string v)]\n"
+        "    [(null? v) '()]\n"
+        "    [(list? v) (map val->js v)]\n"
+        "    [(pair? v) (list (val->js (car v)) (val->js (cdr v)))]\n"
+        "    [(vector? v) (map val->js (vector->list v))]\n"
+        "    [(hash? v)\n"
+        "     (for/hasheq ([(k val) (in-hash v)])\n"
+        '       (values (if (symbol? k) k (string->symbol (format "~a" k))) (val->js val)))]\n'
+        '    [else (format "~a" v)]))\n\n'
+        '(define args-path (getenv "TINKER_ARGS_FILE"))\n'
+        '(define res-path (getenv "TINKER_RESULT_FILE"))\n'
+        "(define raw-args (string->jsexpr (file->string args-path)))\n"
+        "(define out-obj\n"
+        "  (with-handlers ([exn:fail?\n"
+        "                   (lambda (e)\n"
+        + tr_flush
+        + "                     (hasheq 'kind \"throw\" 'arguments raw-args\n"
+        '                             \'value (hasheq \'name "RacketError" \'message (exn-message e))))])\n'
+        f"    (define res (apply {entry_fn} raw-args))\n"
+        + tr_flush
+        + "    (hasheq 'kind \"return\" 'arguments raw-args 'value (val->js res))))\n"
+        "(call-with-output-file res-path\n"
+        "  (lambda (out) (display (jsexpr->string out-obj) out))\n"
+        "  #:exists 'replace)\n"
+    )
+
+
+def _ensure_racket_provide(source: str, entry_fn: str) -> str:
+    if re.search(rf"\(\s*provide\b[^)]*\b{re.escape(entry_fn)}\b", source) or "(all-defined-out)" in source:
+        return source
+    return source.rstrip() + f"\n(provide {entry_fn})\n"
+
+
+def _execute_racket_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    racket_bin = _resolve_racket_bin()
+    timeout_s = max(15.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-racket-") as td:
+        build_dir = Path(td)
+        src_texts: list[str] = []
+        if multifile:
+            entry_rel = prepared["entryFile"]
+            for rel, content in sorted(prepared["files"].items()):
+                src_texts.append(content)
+                p = build_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                depth = len(Path(rel).parent.parts)
+                rel_trace = ("../" * depth) + "__tinker_racket_trace.rkt"
+                out_src = content
+                if rel == entry_rel and exec_kind == "function":
+                    out_src = _ensure_racket_provide(out_src, prepared["entry"])
+                if instrument and rel.endswith((".rkt", ".ss", ".scm")):
+                    mod_pref = "" if rel == entry_rel else Path(rel).stem
+                    out_src = instrument_racket_source(out_src, module_prefix=mod_pref, trace_rel_path=rel_trace)
+                p.write_text(out_src, encoding="utf-8")
+        else:
+            entry_rel = "main.rkt"
+            src = prepared["source"]
+            src_texts.append(src)
+            if exec_kind == "function":
+                src = _ensure_racket_provide(src, prepared["entry"])
+            if instrument:
+                src = instrument_racket_source(src, trace_rel_path="__tinker_racket_trace.rkt")
+            (build_dir / entry_rel).write_text(src, encoding="utf-8")
+
+        needs_host = _uses_host_rpc(src_texts, "racket")
+        if instrument:
+            (build_dir / "__tinker_racket_trace.rkt").write_text(RACKET_TRACE_MODULE, encoding="utf-8")
+        if needs_host:
+            host_src = _build_racket_host_module(instrumented=instrument)
+            (build_dir / "host.rkt").write_text(host_src, encoding="utf-8")
+            entry_parent = (build_dir / entry_rel).parent
+            if entry_parent != build_dir and not (entry_parent / "host.rkt").exists():
+                depth = len(Path(entry_rel).parent.parts)
+                sub_host = host_src.replace('"__tinker_racket_trace.rkt"', f'"{"../" * depth}__tinker_racket_trace.rkt"')
+                (entry_parent / "host.rkt").write_text(sub_host, encoding="utf-8")
+
+        if exec_kind == "function":
+            driver_path = build_dir / "__tinker_racket_driver.rkt"
+            driver_path.write_text(
+                _build_racket_function_driver(entry_rel, prepared["entry"], instrumented=instrument),
+                encoding="utf-8",
+            )
+            run_target = str(driver_path)
+        else:
+            run_target = str(build_dir / entry_rel)
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            args_file = build_dir / f"args_{run_idx}.json"
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {}
+            if trace_file is not None:
+                extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
+                extra_env["TINKER_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = [racket_bin, run_target]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode != 0 or not result_file.exists():
+                    raise RuntimeError(f"Racket harness failed (rc={proc.returncode}, instrument={instrument}): {proc.stderr[:2000]}")
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                out_args = decode_readable(parsed["arguments"])
+                out_val = decode_readable(parsed["value"])
+                outcome = {
+                    "kind": parsed["kind"],
+                    "graph": describe_graph([*out_args, out_val]),
+                }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Racket outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Racket effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Racket world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# Haskell GHC 9.10.1 (`runghc`) Native Runner, TinkerJson, Host RPC & Driver
+# ---------------------------------------------------------------------------
+
+def _resolve_runghc_bin() -> str:
+    local_bin = Path("/home/werg/.local/bin/runghc")
+    if local_bin.is_file():
+        return str(local_bin)
+    found = shutil.which("runghc")
+    if found:
+        return found
+    raise RuntimeError("runghc binary not found in /home/werg/.local/bin/runghc or PATH")
+
+
+_HASKELL_JSON_MODULE = r"""{-# LANGUAGE FlexibleInstances, UndecidableInstances #-}
+module TinkerJson
+  ( JVal(..)
+  , parseJson
+  , encodeJson
+  , ToJson(..)
+  , FromJson(..)
+  , TinkerEval(..)
+  ) where
+
+import Data.Char (chr, digitToInt, isDigit, isHexDigit, isSpace, ord)
+import Data.List (intercalate)
+import qualified Data.Map.Strict as M
+import Numeric (showHex)
+
+data JVal
+  = JNull
+  | JBool Bool
+  | JInt Integer
+  | JNum Double
+  | JStr String
+  | JArr [JVal]
+  | JObj [(String, JVal)]
+  deriving (Eq, Show)
+
+escStr :: String -> String
+escStr s = "\"" ++ concatMap esc s ++ "\""
+  where
+    esc '"'  = "\\\""
+    esc '\\' = "\\\\"
+    esc '\n' = "\\n"
+    esc '\r' = "\\r"
+    esc '\t' = "\\t"
+    esc c
+      | ord c < 32 = "\\u" ++ pad4 (showHex (ord c) "")
+      | otherwise  = [c]
+    pad4 cs = replicate (max 0 (4 - length cs)) '0' ++ cs
+
+encodeJson :: JVal -> String
+encodeJson JNull = "null"
+encodeJson (JBool True) = "true"
+encodeJson (JBool False) = "false"
+encodeJson (JInt n) = show n
+encodeJson (JNum d)
+  | isNaN d || isInfinite d = "null"
+  | otherwise = show d
+encodeJson (JStr s) = escStr s
+encodeJson (JArr xs) = "[" ++ intercalate "," (map encodeJson xs) ++ "]"
+encodeJson (JObj kvs) = "{" ++ intercalate "," [escStr k ++ ":" ++ encodeJson v | (k, v) <- kvs] ++ "}"
+
+parseJson :: String -> JVal
+parseJson input =
+  case parseVal (dropWhile isSpace input) of
+    (v, rest) | null (dropWhile isSpace rest) -> v
+    _ -> error ("Invalid JSON: " ++ take 80 input)
+
+parseVal :: String -> (JVal, String)
+parseVal ('n':'u':'l':'l':r) = (JNull, r)
+parseVal ('t':'r':'u':'e':r) = (JBool True, r)
+parseVal ('f':'a':'l':'s':'e':r) = (JBool False, r)
+parseVal ('"':r) = let (s, rest) = parseStr r in (JStr s, rest)
+parseVal ('[':r) = parseArr (dropWhile isSpace r)
+parseVal ('{':r) = parseObj (dropWhile isSpace r)
+parseVal s@(c:_) | c == '-' || isDigit c = parseNum s
+parseVal s = error ("Unexpected JSON token: " ++ take 40 s)
+
+parseStr :: String -> (String, String)
+parseStr ('"':r) = ("", r)
+parseStr ('\\':c:r) =
+  case c of
+    '"'  -> let (s, rest) = parseStr r in ('"' : s, rest)
+    '\\' -> let (s, rest) = parseStr r in ('\\' : s, rest)
+    '/'  -> let (s, rest) = parseStr r in ('/' : s, rest)
+    'n'  -> let (s, rest) = parseStr r in ('\n' : s, rest)
+    'r'  -> let (s, rest) = parseStr r in ('\r' : s, rest)
+    't'  -> let (s, rest) = parseStr r in ('\t' : s, rest)
+    'b'  -> let (s, rest) = parseStr r in ('\b' : s, rest)
+    'f'  -> let (s, rest) = parseStr r in ('\f' : s, rest)
+    'u'  ->
+      let (hex, r') = splitAt 4 r
+          code = foldl (\acc h -> acc * 16 + digitToInt h) 0 hex
+          (s, rest) = parseStr r'
+      in if length hex == 4 && all isHexDigit hex then (chr code : s, rest) else error "Bad \\u escape"
+    _ -> error ("Bad escape: \\" ++ [c])
+parseStr (c:r) = let (s, rest) = parseStr r in (c : s, rest)
+parseStr [] = error "Unterminated JSON string"
+
+parseArr :: String -> (JVal, String)
+parseArr (']':r) = (JArr [], r)
+parseArr s = go [] s
+  where
+    go acc cur =
+      let (v, r1) = parseVal (dropWhile isSpace cur)
+          r2 = dropWhile isSpace r1
+      in case r2 of
+           (',':r3) -> go (v : acc) r3
+           (']':r3) -> (JArr (reverse (v : acc)), r3)
+           _ -> error ("Expected , or ] in JSON array near: " ++ take 30 r2)
+
+parseObj :: String -> (JVal, String)
+parseObj ('}':r) = (JObj [], r)
+parseObj s = go [] s
+  where
+    go acc cur =
+      case dropWhile isSpace cur of
+        ('"':r0) ->
+          let (k, r1) = parseStr r0
+          in case dropWhile isSpace r1 of
+               (':':r2) ->
+                 let (v, r3) = parseVal (dropWhile isSpace r2)
+                 in case dropWhile isSpace r3 of
+                      (',':r4) -> go ((k, v) : acc) r4
+                      ('}':r4) -> (JObj (reverse ((k, v) : acc)), r4)
+                      other -> error ("Expected , or } in JSON object near: " ++ take 30 other)
+               other -> error ("Expected : in JSON object near: " ++ take 30 other)
+        other -> error ("Expected JSON key near: " ++ take 30 other)
+
+parseNum :: String -> (JVal, String)
+parseNum s =
+  let (tok, rest) = span (\c -> isDigit c || c `elem` "-+.eE") s
+  in if any (`elem` ".eE") tok
+       then (JNum (read tok), rest)
+       else (JInt (read tok), rest)
+
+class ToJson a where
+  toJson :: a -> JVal
+
+instance ToJson JVal where toJson = id
+instance ToJson () where toJson () = JNull
+instance ToJson Bool where toJson = JBool
+instance ToJson Int where toJson = JInt . fromIntegral
+instance ToJson Integer where toJson = JInt
+instance ToJson Double where toJson = JNum
+instance ToJson Char where toJson c = JStr [c]
+instance {-# OVERLAPPING #-} ToJson String where toJson = JStr
+instance {-# OVERLAPPABLE #-} ToJson a => ToJson [a] where toJson = JArr . map toJson
+instance ToJson a => ToJson (Maybe a) where
+  toJson Nothing = JNull
+  toJson (Just x) = toJson x
+instance (ToJson a, ToJson b) => ToJson (a, b) where
+  toJson (a, b) = JArr [toJson a, toJson b]
+instance (ToJson a, ToJson b, ToJson c) => ToJson (a, b, c) where
+  toJson (a, b, c) = JArr [toJson a, toJson b, toJson c]
+instance (ToJson a, ToJson b) => ToJson (Either a b) where
+  toJson (Left e) = JObj [("left", toJson e)]
+  toJson (Right v) = JObj [("right", toJson v)]
+instance ToJson a => ToJson (M.Map String a) where
+  toJson m = JObj [(k, toJson v) | (k, v) <- M.toAscList m]
+
+class FromJson a where
+  fromJson :: JVal -> a
+
+instance FromJson JVal where fromJson = id
+instance FromJson Bool where
+  fromJson (JBool b) = b
+  fromJson v = error ("Expected Bool, got " ++ show v)
+instance FromJson Int where
+  fromJson (JInt n) = fromIntegral n
+  fromJson (JNum d) = truncate d
+  fromJson v = error ("Expected Int, got " ++ show v)
+instance FromJson Integer where
+  fromJson (JInt n) = n
+  fromJson (JNum d) = truncate d
+  fromJson v = error ("Expected Integer, got " ++ show v)
+instance FromJson Double where
+  fromJson (JNum d) = d
+  fromJson (JInt n) = fromIntegral n
+  fromJson v = error ("Expected Double, got " ++ show v)
+instance {-# OVERLAPPING #-} FromJson String where
+  fromJson (JStr s) = s
+  fromJson v = error ("Expected String, got " ++ show v)
+instance {-# OVERLAPPABLE #-} FromJson a => FromJson [a] where
+  fromJson (JArr xs) = map fromJson xs
+  fromJson v = error ("Expected Array, got " ++ show v)
+instance FromJson a => FromJson (Maybe a) where
+  fromJson JNull = Nothing
+  fromJson v = Just (fromJson v)
+instance (FromJson a, FromJson b) => FromJson (a, b) where
+  fromJson (JArr [a, b]) = (fromJson a, fromJson b)
+  fromJson v = error ("Expected 2-tuple, got " ++ show v)
+instance (FromJson a, FromJson b, FromJson c) => FromJson (a, b, c) where
+  fromJson (JArr [a, b, c]) = (fromJson a, fromJson b, fromJson c)
+  fromJson v = error ("Expected 3-tuple, got " ++ show v)
+instance FromJson a => FromJson (M.Map String a) where
+  fromJson (JObj kvs) = M.fromList [(k, fromJson v) | (k, v) <- kvs]
+  fromJson v = error ("Expected Object, got " ++ show v)
+
+class TinkerEval a where
+  evalToJson :: a -> IO JVal
+
+instance {-# OVERLAPPING #-} ToJson a => TinkerEval (IO a) where
+  evalToJson act = toJson <$> act
+
+instance {-# OVERLAPPABLE #-} ToJson a => TinkerEval a where
+  evalToJson x = return (toJson x)
+""".strip() + "\n"
+
+
+def _build_haskell_host_module(*, instrumented: bool) -> str:
+    return r"""module Host
+  ( envGet
+  , fsReadText
+  , fsWriteText
+  , fsExists
+  , kvGet
+  , kvGetStr
+  , kvGetInt
+  , kvSet
+  , httpRequest
+  , httpGet
+  ) where
+
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import System.Environment (getEnv)
+import System.IO (BufferMode(LineBuffering), Handle, hFlush, hGetLine, hPutStrLn, hSetBuffering)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Posix.IO (fdToHandle)
+import System.Posix.Types (Fd(..))
+import TinkerJson (JVal(..), ToJson(..), encodeJson, parseJson)
+
+{-# NOINLINE portsRef #-}
+portsRef :: IORef (Maybe (Handle, Handle))
+portsRef = unsafePerformIO (newIORef Nothing)
+
+getPorts :: IO (Handle, Handle)
+getPorts = do
+  m <- readIORef portsRef
+  case m of
+    Just ps -> return ps
+    Nothing -> do
+      wfd <- read <$> getEnv "TINKER_HOST_REQ_FD"
+      rfd <- read <$> getEnv "TINKER_HOST_RESP_FD"
+      wh <- fdToHandle (Fd wfd)
+      rh <- fdToHandle (Fd rfd)
+      hSetBuffering wh LineBuffering
+      hSetBuffering rh LineBuffering
+      writeIORef portsRef (Just (wh, rh))
+      return (wh, rh)
+
+rpcCall :: String -> [JVal] -> IO JVal
+rpcCall op args = do
+  (wh, rh) <- getPorts
+  hPutStrLn wh (encodeJson (JObj [("op", JStr op), ("args", JArr args)]))
+  hFlush wh
+  line <- hGetLine rh
+  case parseJson line of
+    JObj kvs ->
+      case lookup "status" kvs of
+        Just (JStr "rejected") ->
+          let msg = case lookup "value" kvs of
+                      Just (JObj ekvs) ->
+                        let nm = case lookup "name" ekvs of Just (JStr s) -> s; _ -> "HostError"
+                            ms = case lookup "message" ekvs of Just (JStr s) -> s; _ -> ""
+                        in nm ++ ": " ++ ms
+                      Just v -> encodeJson v
+                      Nothing -> "HostError"
+          in error msg
+        _ -> return (maybe JNull id (lookup "value" kvs))
+    _ -> error "Invalid host RPC response"
+
+envGet :: String -> IO (Maybe String)
+envGet k = do
+  v <- rpcCall "env.get" [JStr k]
+  case v of
+    JNull -> return Nothing
+    JStr s -> return (Just s)
+    _ -> return (Just (encodeJson v))
+
+fsReadText :: String -> IO String
+fsReadText p = do
+  v <- rpcCall "fs.readText" [JStr p]
+  case v of
+    JStr s -> return s
+    _ -> error ("fs.readText expected string, got " ++ show v)
+
+fsWriteText :: String -> String -> IO ()
+fsWriteText p txt = do
+  _ <- rpcCall "fs.writeText" [JStr p, JStr txt]
+  return ()
+
+fsExists :: String -> IO Bool
+fsExists p = do
+  v <- rpcCall "fs.exists" [JStr p]
+  case v of
+    JBool b -> return b
+    _ -> return False
+
+kvGet :: String -> IO (Maybe JVal)
+kvGet k = do
+  v <- rpcCall "kv.get" [JStr k]
+  case v of
+    JNull -> return Nothing
+    other -> return (Just other)
+
+kvGetStr :: String -> IO (Maybe String)
+kvGetStr k = do
+  mv <- kvGet k
+  return $ case mv of
+    Nothing -> Nothing
+    Just (JStr s) -> Just s
+    Just (JInt n) -> Just (show n)
+    Just other -> Just (encodeJson other)
+
+kvGetInt :: String -> IO (Maybe Int)
+kvGetInt k = do
+  mv <- kvGet k
+  return $ case mv of
+    Just (JInt n) -> Just (fromIntegral n)
+    Just (JNum d) -> Just (truncate d)
+    _ -> Nothing
+
+kvSet :: ToJson a => String -> a -> IO ()
+kvSet k v = do
+  _ <- rpcCall "kv.set" [JStr k, toJson v]
+  return ()
+
+httpRequest :: String -> String -> Maybe String -> IO (Int, String)
+httpRequest method url mbody = do
+  let fields = [("method", JStr method), ("url", JStr url)]
+               ++ maybe [] (\b -> [("body", JStr b)]) mbody
+  v <- rpcCall "http.request" [JObj fields]
+  case v of
+    JObj kvs ->
+      let st = case lookup "status" kvs of Just (JInt n) -> fromIntegral n; _ -> 0
+          bd = case lookup "body" kvs of Just (JStr s) -> s; Just other -> encodeJson other; Nothing -> ""
+      in return (st, bd)
+    _ -> return (0, encodeJson v)
+
+httpGet :: String -> IO (Int, String)
+httpGet url = httpRequest "GET" url Nothing
+""".strip() + "\n"
+
+
+def _detect_haskell_module_name(source: str) -> str | None:
+    m = re.search(r"^\s*module\s+([A-Z][A-Za-z0-9_.']*)\b", source, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _build_haskell_function_driver(mod_name: str, entry_fn: str, arity: int) -> str:
+    arg_pats = ", ".join(f"a{i}" for i in range(arity))
+    arg_exprs = " ".join(f"(fromJson a{i})" for i in range(arity))
+    call_expr = f"UserMod.{entry_fn}" + (f" {arg_exprs}" if arity > 0 else "")
+    return (
+        "module Main where\n"
+        "import Control.Exception (SomeException, catch, evaluate)\n"
+        "import System.Environment (getEnv)\n"
+        "import TinkerJson (FromJson(..), JVal(..), TinkerEval(..), encodeJson, parseJson)\n"
+        f"import qualified {mod_name} as UserMod\n\n"
+        "cleanExn :: SomeException -> String\n"
+        "cleanExn e = head (lines (show e) ++ [\"HaskellException\"])\n\n"
+        "main :: IO ()\n"
+        "main = do\n"
+        '  argsPath <- getEnv "TINKER_ARGS_FILE"\n'
+        '  resPath <- getEnv "TINKER_RESULT_FILE"\n'
+        "  rawStr <- readFile argsPath\n"
+        "  let rawVal = parseJson rawStr\n"
+        "  outStr <- catch\n"
+        "    (case rawVal of\n"
+        f"       JArr [{arg_pats}] -> do\n"
+        f"         v <- evalToJson ({call_expr})\n"
+        "         let s = encodeJson (JObj [(\"kind\", JStr \"return\"), (\"arguments\", rawVal), (\"value\", v)])\n"
+        "         _ <- evaluate (length s)\n"
+        "         return s\n"
+        '       _ -> error "Argument arity mismatch")\n'
+        "    (\\(e :: SomeException) -> do\n"
+        "       let msg = cleanExn e\n"
+        "       let s = encodeJson (JObj [(\"kind\", JStr \"throw\"), (\"arguments\", rawVal), (\"value\", JObj [(\"name\", JStr \"HaskellException\"), (\"message\", JStr msg)])])\n"
+        "       _ <- evaluate (length s)\n"
+        "       return s)\n"
+        "  writeFile resPath outStr\n"
+    )
+
+
+def _execute_haskell_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    runghc_bin = _resolve_runghc_bin()
+    timeout_s = max(15.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-haskell-") as td:
+        build_dir = Path(td)
+        src_texts: list[str] = []
+        import_dirs: list[Path] = [build_dir]
+
+        if multifile:
+            entry_rel = prepared["entryFile"]
+            entry_src = prepared["files"][entry_rel]
+            for rel, content in sorted(prepared["files"].items()):
+                src_texts.append(content)
+                p = build_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                if p.parent not in import_dirs:
+                    import_dirs.append(p.parent)
+                out_src = content
+                if rel == entry_rel and exec_kind == "function" and _detect_haskell_module_name(out_src) is None:
+                    out_src = "module Solution where\n" + out_src
+                if instrument and rel.endswith(".hs"):
+                    mod_pref = "" if rel == entry_rel else Path(rel).stem
+                    out_src = instrument_haskell_source(out_src, module_prefix=mod_pref)
+                p.write_text(out_src, encoding="utf-8")
+            mod_name = _detect_haskell_module_name(entry_src) or "Solution"
+            # Ensure module file matches detected module name when top-level
+            if exec_kind == "function":
+                expected_rel = mod_name.replace(".", "/") + ".hs"
+                if not (build_dir / expected_rel).is_file():
+                    (build_dir / expected_rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(build_dir / entry_rel, build_dir / expected_rel)
+        else:
+            src = prepared["source"]
+            src_texts.append(src)
+            mod_name = _detect_haskell_module_name(src)
+            if exec_kind == "function":
+                if mod_name is None:
+                    mod_name = "Solution"
+                    src = "module Solution where\n" + src
+                entry_rel = mod_name.replace(".", "/") + ".hs"
+            else:
+                entry_rel = "Main.hs"
+            out_src = instrument_haskell_source(src) if instrument else src
+            ep = build_dir / entry_rel
+            ep.parent.mkdir(parents=True, exist_ok=True)
+            ep.write_text(out_src, encoding="utf-8")
+
+        needs_host = _uses_host_rpc(src_texts, "haskell")
+        if instrument:
+            (build_dir / "TinkerTrace.hs").write_text(HASKELL_TRACE_MODULE, encoding="utf-8")
+        if exec_kind == "function" or needs_host or any("TinkerJson" in s for s in src_texts):
+            (build_dir / "TinkerJson.hs").write_text(_HASKELL_JSON_MODULE, encoding="utf-8")
+        if needs_host:
+            (build_dir / "Host.hs").write_text(_build_haskell_host_module(instrumented=instrument), encoding="utf-8")
+
+        if exec_kind == "function":
+            assert mod_name is not None
+            driver_path = build_dir / "__TinkerDriver.hs"
+            driver_path.write_text(
+                _build_haskell_function_driver(mod_name, prepared["entry"], len(prepared["args"])),
+                encoding="utf-8",
+            )
+            run_target = str(driver_path)
+        else:
+            run_target = str(build_dir / entry_rel)
+
+        # Include src/ or lib/ subdirs in -i search path if present
+        for sub in ("src", "lib"):
+            sp = build_dir / sub
+            if sp.is_dir() and sp not in import_dirs:
+                import_dirs.append(sp)
+        inc_flags = [f"-i{d}" for d in import_dirs]
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            args_file = build_dir / f"args_{run_idx}.json"
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {}
+            if trace_file is not None:
+                extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
+                extra_env["TINKER_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = [runghc_bin, "--", "-Wno-missed-extra-shared-lib", *inc_flags, run_target]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode != 0 or not result_file.exists():
+                    raise RuntimeError(f"Haskell harness failed (rc={proc.returncode}, instrument={instrument}): {proc.stderr[:2000]}")
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                out_args = decode_readable(parsed["arguments"])
+                out_val = decode_readable(parsed["value"])
+                outcome = {
+                    "kind": parsed["kind"],
+                    "graph": describe_graph([*out_args, out_val]),
+                }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Haskell outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Haskell effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Haskell world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
     lang = prepared["language"]
     if lang == "java":
@@ -6397,6 +7262,10 @@ def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2
         return _execute_jq_native(prepared, instrument=instrument, runs=runs)
     if lang == "zig":
         return _execute_zig_native(prepared, instrument=instrument, runs=runs)
+    if lang == "racket":
+        return _execute_racket_native(prepared, instrument=instrument, runs=runs)
+    if lang == "haskell":
+        return _execute_haskell_native(prepared, instrument=instrument, runs=runs)
     raise ValueError(f"Unsupported language: {lang!r}")
 
 
@@ -6744,8 +7613,75 @@ def readable_messages_from_multilang(
 # stateful virtual world, multi-file code.load, and CLI mode)
 # ---------------------------------------------------------------------------
 
+def _build_multilang_compact_initial_user_message(
+    prepared: dict[str, Any],
+    base_user_message: dict[str, Any],
+    drop_previous_code: bool,
+) -> dict[str, Any]:
+    if not drop_previous_code or not is_multifile_task(prepared):
+        return copy.deepcopy(base_user_message)
+    language = prepared["language"]
+    label = _LANG_LABELS[language]
+    execution_kind = prepared.get("executionKind") or "function"
+    files = prepared["files"]
+    entry_file = prepared["entryFile"]
+    manifest = render_multilang_manifest(files, entry_file, [], language=language)
+    parts = [
+        (
+            f"Execute this multi-file {label} CLI repository (compacted window; use code.load for additional slices):"
+            if execution_kind == "cli"
+            else f"Execute this multi-file {label} repository (compacted window; use code.load for additional slices):"
+        ),
+        manifest,
+    ]
+    if execution_kind == "cli":
+        parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
+        parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
+    else:
+        parts.append(
+            f"Entry: {prepared['entry']} in {entry_file} with arguments "
+            + _json_compact(encode_readable(prepared["args"]))
+        )
+    return {"role": "user", "content": "\n".join(parts)}
+
+
+def _format_multilang_handover_continuation(
+    handover_count: int,
+    state: str,
+    load_results: list[dict[str, Any]],
+    language: str,
+) -> dict[str, Any]:
+    lang_fence = _LANG_FENCES.get(language, "text")
+    sections = [
+        f"[Context Handover #{handover_count}]",
+        "Continue execution from this exact handover checkpoint. All completed external effects and mutable virtual world state remain intact—do NOT repeat already-completed external calls.",
+        "",
+        "### Handover State",
+        state.strip(),
+    ]
+    if load_results:
+        sections.extend(["", "### Preloaded Code Slices"])
+        for item in load_results:
+            if "error" in item:
+                sections.append(f"- {item.get('path') or '(unknown)'}: ERROR: {item['error']}")
+                continue
+            mode = item.get("mode", "file")
+            s_ln = item.get("start_line") if "start_line" in item else item.get("startLine")
+            e_ln = item.get("end_line") if "end_line" in item else item.get("endLine")
+            if s_ln is not None and e_ln is not None:
+                range_tag = f", L{s_ln}-L{e_ln}"
+            elif item.get("symbol"):
+                range_tag = f", symbol={item['symbol']}"
+            else:
+                range_tag = ""
+            fence = "text" if mode in ("outline", "imports") else lang_fence
+            sections.append(f"File: {item.get('path', '')} ({mode}{range_tag})")
+            sections.append(f"```{fence}\n{item.get('content', '')}\n```")
+    return {"role": "user", "content": "\n".join(sections)}
+
+
 class MultilangExecutionSession:
-    """Stateful live grading session for Java, Rust, and C execution tasks."""
+    """Stateful live grading session for multi-language execution tasks (including handover compaction)."""
 
     def __init__(self, prepared: dict[str, Any]) -> None:
         self._prepared = prepared
@@ -6753,6 +7689,7 @@ class MultilangExecutionSession:
         self._execution_kind: str = prepared.get("executionKind") or "function"
         self._world_mode: str = prepared.get("worldMode") or "scripted"
         self._is_stateful = self._world_mode == "stateful"
+        self._handover_enabled = _is_handover_enabled(prepared)
         self._world: StatefulVirtualWorld | None = (
             StatefulVirtualWorld(prepared.get("initialWorld") or {})
             if self._is_stateful
@@ -6762,6 +7699,7 @@ class MultilangExecutionSession:
             prepared.get("expectedFinalWorld") if self._is_stateful else None
         )
         self.messages = initial_messages(prepared)
+        self._base_messages = copy.deepcopy(self.messages)
         self._done = False
         self._completed = False
         self._success = False
@@ -6773,6 +7711,7 @@ class MultilangExecutionSession:
         self._total_tool_calls = 0
         self._code_load_calls = 0
         self._code_load_bytes = 0
+        self._handover_count = 0
         self._turns = 0
 
         raw_fixture_calls = prepared["fixture"]["calls"]
@@ -6846,6 +7785,7 @@ class MultilangExecutionSession:
             "expected_external_calls": expected_external_calls,
             "codeLoadCalls": self._code_load_calls,
             "codeLoadBytes": self._code_load_bytes,
+            "handoverCount": self._handover_count,
             "complete": self._completed,
         }
         if self._is_stateful and self._world is not None:
@@ -6993,9 +7933,78 @@ class MultilangExecutionSession:
         try:
             batch = action["calls"] if action["type"] == "calls" else [action]
             observations: list[dict[str, Any]] = []
+            compacted = False
+            compacted_messages: list[dict[str, Any]] | None = None
             for item in batch:
                 args = decode_readable(item["arguments"])
                 _demand(isinstance(args, list), "Call arguments must be a list")
+                if item["operation"] == CONTEXT_HANDOVER_OPERATION:
+                    _demand(self._handover_enabled, "context.handover is not enabled for this task")
+                    payload = args[0] if len(args) == 1 and isinstance(args[0], dict) else None
+                    _demand(
+                        isinstance(payload, dict)
+                        and isinstance(payload.get("state"), str)
+                        and len(payload["state"].strip()) > 0
+                        and len(payload["state"]) <= 65536,
+                        "context.handover requires a non-empty bounded state string",
+                    )
+                    assert isinstance(payload, dict)
+                    raw_load = payload.get("load")
+                    if raw_load is None:
+                        raw_load = []
+                    _demand(isinstance(raw_load, list), "context.handover load must be a list of code.load directives")
+                    drop_prev = payload.get("drop_previous_code")
+                    if drop_prev is None:
+                        drop_prev = payload.get("dropPreviousCode", True)
+                    _demand(isinstance(drop_prev, bool), "context.handover drop_previous_code must be a boolean")
+                    load_results: list[dict[str, Any]] = []
+                    if raw_load:
+                        if is_multifile_task(self._prepared):
+                            load_results = serve_multilang_code_load(
+                                self._prepared["files"], raw_load, language=self._language
+                            )
+                            self._code_load_calls += 1
+                            self._code_load_bytes += sum(
+                                int(it.get("bytes", 0))
+                                for it in load_results
+                                if isinstance(it, dict) and isinstance(it.get("bytes"), int)
+                            )
+                        else:
+                            load_results = [
+                                {"path": str(r.get("path", "") if isinstance(r, dict) else ""), "error": "No multi-file codebase attached"}
+                                for r in raw_load
+                            ]
+                    self._handover_count += 1
+                    self._total_tool_calls += 1
+                    sys_msg = next(m for m in self._base_messages if m.get("role") == "system")
+                    td_msg = next((m for m in self._base_messages if m.get("role") == "tool_declare"), None)
+                    base_user = next(m for m in self._base_messages if m.get("role") == "user")
+                    compact_task = _build_multilang_compact_initial_user_message(self._prepared, base_user, drop_prev)
+                    cont_msg = _format_multilang_handover_continuation(
+                        self._handover_count, payload["state"], load_results, self._language
+                    )
+                    compacted = True
+                    compacted_messages = [
+                        copy.deepcopy(sys_msg),
+                        *([copy.deepcopy(td_msg)] if td_msg is not None else []),
+                        compact_task,
+                        cont_msg,
+                    ]
+                    tc_id = item.get("toolCallId") or f"handover_{self._handover_count}"
+                    observations.append(
+                        _observation(
+                            CONTEXT_HANDOVER_OPERATION,
+                            "fulfilled",
+                            {
+                                "compacted": True,
+                                "handoverCount": self._handover_count,
+                                "drop_previous_code": drop_prev,
+                                "loaded": load_results,
+                            },
+                            tc_id,
+                        )
+                    )
+                    continue
                 if item["operation"] == CODE_LOAD_OPERATION:
                     _demand(is_multifile_task(self._prepared), "code.load is only available on multi-file tasks")
                     result_items = serve_multilang_code_load(
@@ -7058,7 +8067,11 @@ class MultilangExecutionSession:
                 self._total_tool_calls += 1
                 tc_id = item.get("toolCallId") or f"call_{self._total_tool_calls}"
                 observations.append(_observation(item["operation"], status, value, tc_id))
-            return {"messages": observations, "done": False}
+            out: dict[str, Any] = {"messages": observations, "done": False}
+            if compacted and compacted_messages is not None:
+                out["compacted"] = True
+                out["compactedMessages"] = compacted_messages
+            return out
         except Exception:
             return self._reject("external-request-mismatch", "incorrect-external-request")
 

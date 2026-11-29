@@ -340,6 +340,165 @@ _ZIG_TYPE_CONST_RE = re.compile(
 )
 _ZIG_IMPORT_RE = re.compile(r'@import\s*\(\s*"([^"]+)"\s*\)')
 
+_RACKET_DEFINE_RE = re.compile(r"^\s*\(\s*(define|define-type|struct|define-syntax|define-syntax-rule)\s+\(?\s*([A-Za-z_!$%&*+./:<=>?@^~-][A-Za-z0-9_!$%&*+./:<=>?@^~-]*)")
+_RACKET_REQUIRE_FILE_RE = re.compile(r'"([^"]+\.(?:rkt|ss|scm))"')
+_HS_TYPE_DECL_RE = re.compile(r"^(data|newtype|type|class)\s+([A-Z][A-Za-z0-9_']*)")
+_HS_FN_SIG_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\s*::")
+_HS_FN_EQ_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\b")
+_HS_IMPORT_RE = re.compile(r"^\s*import\s+(?:qualified\s+)?([A-Z][A-Za-z0-9_.']*)")
+_SQL_CREATE_RE = re.compile(
+    r"^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+|UNIQUE\s+)?(TABLE|VIEW|TRIGGER|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?",
+    re.IGNORECASE,
+)
+
+
+def _strip_racket_comments_preserve_lines(source: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == ";":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "#" and i + 1 < n and source[i + 1] == "|":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "#" and i + 1 < n and source[i + 1] == "|":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "|" and i + 1 < n and source[i + 1] == "#":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_haskell_comments_preserve_lines(source: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "-" and nxt == "-":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "{" and nxt == "-":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "{" and i + 1 < n and source[i + 1] == "-":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif source[i] == "-" and i + 1 < n and source[i + 1] == "}":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if source[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == '"':
+            out.append('"')
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    out.append("  ")
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    out.append('"')
+                    i += 1
+                    break
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _find_matching_paren_line(clean_lines: list[str], start_idx: int) -> int:
+    depth = 0
+    seen_open = False
+    for idx in range(start_idx, len(clean_lines)):
+        for ch in clean_lines[idx]:
+            if ch in "([{":
+                depth += 1
+                seen_open = True
+            elif ch in ")]}":
+                depth -= 1
+                if seen_open and depth <= 0:
+                    return idx + 1
+    return min(len(clean_lines), start_idx + 1)
+
+
+def _find_hs_decl_end_line(raw_lines: list[str], start_idx: int, name: str) -> int:
+    end_idx = start_idx
+    n = len(raw_lines)
+    idx = start_idx + 1
+    while idx < n:
+        ln = raw_lines[idx]
+        s = ln.strip()
+        if not s or s.startswith("--"):
+            idx += 1
+            continue
+        if ln[0].isspace():
+            end_idx = idx
+            idx += 1
+            continue
+        # Continuation equation for the same function name
+        m_eq = _HS_FN_EQ_RE.match(ln)
+        if m_eq and m_eq.group(1) == name:
+            end_idx = idx
+            idx += 1
+            continue
+        break
+    return end_idx + 1
+
+
+def _find_sql_stmt_end_line(clean_lines: list[str], start_idx: int) -> int:
+    in_trigger = bool(re.search(r"\bCREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b", clean_lines[start_idx], re.IGNORECASE))
+    for idx in range(start_idx, len(clean_lines)):
+        ln = clean_lines[idx]
+        if in_trigger:
+            if re.search(r"\bEND\s*;", ln, re.IGNORECASE):
+                return idx + 1
+        elif ";" in ln:
+            return idx + 1
+    return min(len(clean_lines), start_idx + 1)
+
 
 def _find_lua_end_line(clean_lines: list[str], start_idx: int) -> int:
     depth = 0
@@ -399,7 +558,7 @@ def _find_jq_def_end_line(clean_lines: list[str], start_idx: int) -> int:
 
 
 def _detect_lang_from_path(path: str, language: str | None = None) -> str:
-    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig"):
+    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig", "racket", "haskell", "sql"):
         return language
     lower = path.lower()
     if lower.endswith(".java"):
@@ -408,6 +567,12 @@ def _detect_lang_from_path(path: str, language: str | None = None) -> str:
         return "rust"
     if lower.endswith(".zig"):
         return "zig"
+    if lower.endswith((".rkt", ".ss", ".scm")):
+        return "racket"
+    if lower.endswith(".hs"):
+        return "haskell"
+    if lower.endswith(".sql"):
+        return "sql"
     if lower.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")):
         return "cpp"
     if lower.endswith(".awk"):
@@ -431,6 +596,12 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
     src_bytes = len(source.encode("utf-8"))
     raw_lines = source.splitlines()
     if lang == "lua":
+        cleaner = _strip_lua_comments_preserve_lines
+    elif lang == "racket":
+        cleaner = _strip_racket_comments_preserve_lines
+    elif lang == "haskell":
+        cleaner = _strip_haskell_comments_preserve_lines
+    elif lang == "sql":
         cleaner = _strip_lua_comments_preserve_lines
     elif lang in ("bash", "perl", "tcl", "awk", "jq"):
         cleaner = _strip_bash_comments_preserve_lines
@@ -665,6 +836,56 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
                     if name not in seen_names:
                         seen_names.add(name)
                         symbols.append(MLFileSymbol(name=name, kind="fn", start_line=lineno, end_line=end_line))
+        elif lang == "racket":
+            raw_s = raw_lines[idx].strip()
+            if raw_s.startswith(("#lang ", "(require", "(provide")):
+                header_ranges.append((lineno, lineno))
+            m_rkt = _RACKET_DEFINE_RE.match(clean)
+            if m_rkt and not raw_lines[idx][:1].isspace():
+                kind_raw, name = m_rkt.group(1), m_rkt.group(2)
+                kind = "type" if kind_raw == "define-type" else ("struct" if kind_raw == "struct" else ("macro" if "syntax" in kind_raw else "fn"))
+                end_line = _find_matching_paren_line(clean_lines, idx)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    symbols.append(MLFileSymbol(name=name, kind=kind, start_line=lineno, end_line=end_line))
+        elif lang == "haskell":
+            raw_ln = raw_lines[idx]
+            raw_s = raw_ln.strip()
+            if raw_s.startswith(("module ", "import ", "{-#")):
+                header_ranges.append((lineno, lineno))
+            if raw_ln and not raw_ln[0].isspace():
+                m_ht = _HS_TYPE_DECL_RE.match(clean)
+                if m_ht:
+                    kind, name = m_ht.group(1), m_ht.group(2)
+                    end_line = _find_hs_decl_end_line(raw_lines, idx, name)
+                    if name not in seen_names:
+                        seen_names.add(name)
+                        symbols.append(MLFileSymbol(name=name, kind=kind, start_line=lineno, end_line=end_line))
+                else:
+                    m_hsig = _HS_FN_SIG_RE.match(clean)
+                    if m_hsig:
+                        name = m_hsig.group(1)
+                        if name not in seen_names:
+                            seen_names.add(name)
+                            end_line = _find_hs_decl_end_line(raw_lines, idx, name)
+                            symbols.append(MLFileSymbol(name=name, kind="fn", start_line=lineno, end_line=end_line))
+                    else:
+                        m_heq = _HS_FN_EQ_RE.match(clean)
+                        if m_heq and m_heq.group(1) not in ("module", "import", "data", "newtype", "type", "class", "instance", "deriving", "infix", "infixl", "infixr", "default", "where") and "=" in clean:
+                            name = m_heq.group(1)
+                            if name not in seen_names:
+                                seen_names.add(name)
+                                end_line = _find_hs_decl_end_line(raw_lines, idx, name)
+                                symbols.append(MLFileSymbol(name=name, kind="fn", start_line=lineno, end_line=end_line))
+        elif lang == "sql":
+            m_sql = _SQL_CREATE_RE.match(clean)
+            if m_sql:
+                kind = m_sql.group(1).lower()
+                name = m_sql.group(2)
+                end_line = _find_sql_stmt_end_line(clean_lines, idx)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    symbols.append(MLFileSymbol(name=name, kind=kind, start_line=lineno, end_line=end_line))
         else:
             if stripped.startswith("#include"):
                 header_ranges.append((lineno, lineno))
@@ -956,6 +1177,46 @@ def build_multilang_imports(files: dict[str, str], source: str, rel_path: str, l
                 if resolved:
                     rec["resolved_path"] = resolved
                 imports.append(rec)
+        elif lang == "racket":
+            if "require" in s or s.endswith(('.rkt")', '.rkt"]')):
+                for m_rimp in _RACKET_REQUIRE_FILE_RE.finditer(s):
+                    tgt = m_rimp.group(1)
+                    if tgt in ("host.rkt", "__tinker_racket_trace.rkt"):
+                        continue
+                    resolved = (
+                        _resolve_repo_include(files, rel_path, tgt)
+                        or _resolve_repo_include(files, rel_path, f"src/{tgt}")
+                        or _resolve_repo_include(files, rel_path, f"lib/{tgt}")
+                    )
+                    rec = {"line": lineno, "raw": s, "target": tgt}
+                    if resolved:
+                        rec["resolved_path"] = resolved
+                    imports.append(rec)
+        elif lang == "haskell":
+            m_himp = _HS_IMPORT_RE.match(s)
+            if m_himp:
+                mod = m_himp.group(1)
+                if mod in ("Prelude", "Host", "TinkerTrace", "TinkerJson"):
+                    continue
+                hs_path = mod.replace(".", "/") + ".hs"
+                resolved = (
+                    _resolve_repo_include(files, rel_path, hs_path)
+                    or _resolve_repo_include(files, rel_path, f"src/{hs_path}")
+                    or _resolve_repo_include(files, rel_path, f"lib/{hs_path}")
+                )
+                rec = {"line": lineno, "raw": s, "target": mod}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
+        elif lang == "sql":
+            m_inc = re.match(r"^\s*--\s*(?:@include|@depends)\s+(\S+)", s)
+            if m_inc:
+                tgt = m_inc.group(1)
+                resolved = _resolve_repo_include(files, rel_path, tgt)
+                rec = {"line": lineno, "raw": s, "target": tgt}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
 
     exports = [s.name for s in idx.symbols]
     out_lines = [f"# imports: {rel_path}"]
@@ -1096,8 +1357,8 @@ def serve_multilang_code_load(
                 det_lang = _detect_lang_from_path(norm_path, language or None)
                 comment_prefix = (
                     "--"
-                    if det_lang == "lua"
-                    else ("#" if det_lang in ("bash", "perl", "tcl", "awk", "jq") else "//")
+                    if det_lang in ("lua", "haskell", "sql")
+                    else (";" if det_lang == "racket" else ("#" if det_lang in ("bash", "perl", "tcl", "awk", "jq") else "//"))
                 )
                 for s, e in merged:
                     if prev_end is not None and s > prev_end + 1:

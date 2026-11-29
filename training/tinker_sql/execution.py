@@ -23,6 +23,22 @@ import re
 import sqlite3
 from typing import Any
 
+from tinker_multilang.codebase import (
+    ADAPTIVE_MANIFEST_FILE_THRESHOLD,
+    CODE_LIST_OPERATION,
+    CODE_LIST_TOOL_SPEC,
+    CODE_LOAD_OPERATION,
+    CODE_SEARCH_OPERATION,
+    CODE_SEARCH_TOOL_SPEC,
+    MULTILANG_CODE_LOAD_TOOL_DESCRIPTION,
+    is_multifile_task as _is_sql_multifile_task,
+    normalize_codebase_files as _normalize_sql_codebase_files,
+    render_multilang_manifest as _render_sql_manifest,
+    serve_code_list as _serve_sql_code_list,
+    serve_code_search as _serve_sql_code_search,
+    serve_multilang_code_load as _serve_sql_code_load,
+)
+
 TINKER_SQL_EXECUTION_SCHEMA = "readable-sql-execution/1"
 TINKER_SQL_TRACE_FORMATS = ("full", "compact", "actions-only")
 TINKER_SQL_REASONING_CHANNELS = ("thinking", "text")
@@ -903,37 +919,103 @@ def _render_table_catalog(catalog: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _sql_code_tool_declarations(prepared: dict[str, Any]) -> list[dict[str, Any]]:
+    if not _is_sql_multifile_task(prepared):
+        return []
+    tools: list[dict[str, Any]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": CODE_LOAD_OPERATION,
+                "description": MULTILANG_CODE_LOAD_TOOL_DESCRIPTION,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "arguments": {
+                            "type": "array",
+                            "description": "One or more code.load request objects ({path, mode?, symbol?, start_line?, end_line?}).",
+                        }
+                    },
+                    "required": ["arguments"],
+                },
+            },
+        }
+    ]
+    files = prepared["files"]
+    if len(files) > ADAPTIVE_MANIFEST_FILE_THRESHOLD or (prepared.get("task") or {}).get("enableCodeSearch"):
+        tools.append(copy.deepcopy(CODE_LIST_TOOL_SPEC))
+        tools.append(copy.deepcopy(CODE_SEARCH_TOOL_SPEC))
+    return tools
+
+
 def initial_sql_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
     """Build initial public messages (system, optional tool_declare, user) for a SQL task."""
     sql_mode = prepared["sqlMode"]
     world_mode = prepared["worldMode"]
+    multifile = _is_sql_multifile_task(prepared)
     system_prompt = _build_sql_system_prompt(sql_mode, world_mode)
+    if multifile:
+        system_prompt += (
+            '\n- Multi-file SQL repository mode: only the entry SQL file is shown initially. Call code.load with '
+            '{"arguments":[{"path":"..."}]} (whole file), {"arguments":[{"path":"...","mode":"outline"|"imports"}]}, '
+            '{"arguments":[{"path":"...","symbol":"..."}]}, or {"arguments":[{"path":"...","start_line":N,"end_line":M}]} '
+            "(and code.list / code.search when declared) to inspect schema, views, triggers, and query files; batch independent calls."
+        )
 
     user_parts: list[str] = []
-    if sql_mode == "ondemand":
-        user_parts.append("Plan and execute this SQLite query against the on-demand database:")
-    elif world_mode == "stateful":
-        user_parts.append("Execute this SQLite stateful DML/transaction:")
+    if multifile:
+        files = prepared["files"]
+        entry_file = prepared["entryFile"]
+        loaded_files = prepared.get("initialLoadedFiles") or [entry_file]
+        if sql_mode == "ondemand":
+            user_parts.append("Plan and execute this multi-file SQLite repository against the on-demand database:")
+        elif world_mode == "stateful":
+            user_parts.append("Execute this multi-file SQLite stateful DML/transaction repository:")
+        else:
+            user_parts.append("Execute this multi-file SQLite repository:")
+        user_parts.append(_render_sql_manifest(files, entry_file, loaded_files, language="sql"))
+        user_parts.append(f"Loaded entry file ({entry_file}):")
+        user_parts.append("```sql\n" + files[entry_file].strip() + "\n```")
+        for extra_path in loaded_files:
+            if extra_path != entry_file and extra_path in files:
+                user_parts.append(f"Loaded file ({extra_path}):")
+                user_parts.append("```sql\n" + files[extra_path].strip() + "\n```")
+        if sql_mode == "ondemand":
+            user_parts.append(_render_table_catalog(prepared["catalog"]))
+        else:
+            user_parts.append("Initial Table Data:")
+            user_parts.append(_render_inline_tables(prepared["initialSnapshot"]))
+        if prepared.get("params"):
+            user_parts.append("Parameters: " + _json_compact(prepared["params"]))
     else:
-        user_parts.append("Execute this SQLite query:")
+        if sql_mode == "ondemand":
+            user_parts.append("Plan and execute this SQLite query against the on-demand database:")
+        elif world_mode == "stateful":
+            user_parts.append("Execute this SQLite stateful DML/transaction:")
+        else:
+            user_parts.append("Execute this SQLite query:")
 
-    user_parts.append("Schema (DDL):")
-    user_parts.append("```sql\n" + prepared["schema"].strip() + "\n```")
+        user_parts.append("Schema (DDL):")
+        user_parts.append("```sql\n" + prepared["schema"].strip() + "\n```")
 
-    if sql_mode == "ondemand":
-        user_parts.append(_render_table_catalog(prepared["catalog"]))
-    else:
-        user_parts.append("Initial Table Data:")
-        user_parts.append(_render_inline_tables(prepared["initialSnapshot"]))
+        if sql_mode == "ondemand":
+            user_parts.append(_render_table_catalog(prepared["catalog"]))
+        else:
+            user_parts.append("Initial Table Data:")
+            user_parts.append(_render_inline_tables(prepared["initialSnapshot"]))
 
-    user_parts.append("SQL:")
-    user_parts.append("```sql\n" + prepared["query"].strip() + "\n```")
-    if prepared.get("params"):
-        user_parts.append("Parameters: " + _json_compact(prepared["params"]))
+        user_parts.append("SQL:")
+        user_parts.append("```sql\n" + prepared["query"].strip() + "\n```")
+        if prepared.get("params"):
+            user_parts.append("Parameters: " + _json_compact(prepared["params"]))
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    tools: list[dict[str, Any]] = []
     if sql_mode == "ondemand":
-        tools = [_sql_tool_declaration(op) for op in SQL_ONDEMAND_TOOLS]
+        tools.extend(_sql_tool_declaration(op) for op in SQL_ONDEMAND_TOOLS)
+    if multifile:
+        tools.extend(_sql_code_tool_declarations(prepared))
+    if tools:
         messages.append({"role": "tool_declare", "content": _json_compact(tools)})
     messages.append({"role": "user", "content": "\n".join(user_parts)})
     return messages
@@ -1015,6 +1097,19 @@ def normalize_sql_task(input_task: dict[str, Any]) -> dict[str, Any]:
         "Invalid maxTurns",
     )
 
+    multifile = _is_sql_multifile_task(input_task)
+    norm_files: dict[str, str] | None = None
+    norm_entry_file: str | None = None
+    norm_initial_loaded: list[str] | None = None
+    if multifile:
+        entry_file_raw = input_task.get("entryFile")
+        _demand(isinstance(entry_file_raw, str) and len(entry_file_raw) > 0, "entryFile required for multi-file SQL task")
+        norm_files, norm_entry_file, norm_initial_loaded = _normalize_sql_codebase_files(
+            input_task["files"],
+            entry_file_raw,
+            input_task.get("initialLoadedFiles"),
+        )
+
     source_hash = normalized_sql_source_hash(schema, query)
     canonical_task: dict[str, Any] = {
         **copy.deepcopy(input_task),
@@ -1036,8 +1131,14 @@ def normalize_sql_task(input_task: dict[str, Any]) -> dict[str, Any]:
         canonical_task["params"] = params
     if teacher_tool_batches is not None:
         canonical_task["teacherToolBatches"] = copy.deepcopy(teacher_tool_batches)
+    if multifile:
+        assert norm_files is not None and norm_entry_file is not None and norm_initial_loaded is not None
+        canonical_task["files"] = norm_files
+        canonical_task["entryFile"] = norm_entry_file
+        if "initialLoadedFiles" in input_task or norm_initial_loaded != [norm_entry_file]:
+            canonical_task["initialLoadedFiles"] = norm_initial_loaded
 
-    return {
+    out_norm: dict[str, Any] = {
         "id": task_id,
         "family": family,
         "language": "sql",
@@ -1054,6 +1155,11 @@ def normalize_sql_task(input_task: dict[str, Any]) -> dict[str, Any]:
         "sourceHash": source_hash,
         "task": canonical_task,
     }
+    if multifile:
+        out_norm["files"] = norm_files
+        out_norm["entryFile"] = norm_entry_file
+        out_norm["initialLoadedFiles"] = norm_initial_loaded
+    return out_norm
 
 
 def _describe_query_features(query: str) -> list[str]:
@@ -1275,8 +1381,21 @@ def _build_ondemand_teacher_turns(prepared: dict[str, Any]) -> list[dict[str, An
                 args = _resolve_dynamic_arg(call_spec["arguments"], observed_by_table)
                 call_seq += 1
                 call_id = f"call_{call_seq}"
-                status, value, rows_scanned = execute_db_tool(conn, op, args)
-                _demand(status == "fulfilled", f"Teacher db tool {op}({args!r}) failed: {value!r}")
+                if op == CODE_LOAD_OPERATION:
+                    _demand(_is_sql_multifile_task(prepared), "code.load requires multi-file SQL task")
+                    status = "fulfilled"
+                    value = _serve_sql_code_load(prepared["files"], args, language="sql")
+                elif op == CODE_LIST_OPERATION:
+                    _demand(_is_sql_multifile_task(prepared), "code.list requires multi-file SQL task")
+                    status = "fulfilled"
+                    value = _serve_sql_code_list(prepared["files"], args)
+                elif op == CODE_SEARCH_OPERATION:
+                    _demand(_is_sql_multifile_task(prepared), "code.search requires multi-file SQL task")
+                    status = "fulfilled"
+                    value = _serve_sql_code_search(prepared["files"], args)
+                else:
+                    status, value, rows_scanned = execute_db_tool(conn, op, args)
+                _demand(status == "fulfilled", f"Teacher SQL tool {op}({args!r}) failed: {value!r}")
                 resolved_calls.append({
                     "id": call_id,
                     "operation": op,
@@ -1351,7 +1470,7 @@ def prepare_sql_task(input_task: dict[str, Any], *, trace_format: str = "compact
         **exec_res,
         "fixture": {"calls": []},
     }
-    if prepared["sqlMode"] == "ondemand":
+    if prepared["sqlMode"] == "ondemand" or (_is_sql_multifile_task(prepared) and prepared.get("teacherToolBatches")):
         prepared["teacherTurns"] = _build_ondemand_teacher_turns(prepared)
     else:
         prepared["teacherTurns"] = [{"trace": _build_inline_trace(prepared), "calls": None, "observations": []}]
@@ -1750,7 +1869,8 @@ class SqlExecutionSession:
             return self._grade_completion(action)
 
         # Tool calls (single or batched parallel calls)
-        if self._sql_mode != "ondemand" or self._conn is None:
+        multifile = _is_sql_multifile_task(self._prepared)
+        if self._sql_mode != "ondemand" and not multifile:
             return self._reject("undeclared-tool-call", "incorrect-external-request")
 
         batch = action["calls"] if action["type"] == "calls" else [action]
@@ -1760,9 +1880,26 @@ class SqlExecutionSession:
         observations: list[dict[str, Any]] = []
         for item in batch:
             op = item["operation"]
-            if op not in SQL_ONDEMAND_TOOLS:
-                return self._reject("undeclared-tool-call", "incorrect-external-request")
             args = item["arguments"]
+            if multifile and op in (CODE_LOAD_OPERATION, CODE_LIST_OPERATION, CODE_SEARCH_OPERATION):
+                if op == CODE_LOAD_OPERATION:
+                    value = _serve_sql_code_load(self._prepared["files"], args, language="sql")
+                elif op == CODE_LIST_OPERATION:
+                    value = _serve_sql_code_list(self._prepared["files"], args)
+                else:
+                    value = _serve_sql_code_search(self._prepared["files"], args)
+                status = "fulfilled"
+                self._db_tool_calls += 1
+                tool_call_id = item.get("toolCallId") or f"call_{self._db_tool_calls}"
+                observations.append({
+                    "role": "tool",
+                    "name": op,
+                    "tool_call_id": tool_call_id,
+                    "content": _json_compact({"status": status, "value": value}),
+                })
+                continue
+            if self._sql_mode != "ondemand" or self._conn is None or op not in SQL_ONDEMAND_TOOLS:
+                return self._reject("undeclared-tool-call", "incorrect-external-request")
             status, value, rows_scanned = execute_db_tool(self._conn, op, args)
             self._db_tool_calls += 1
             self._tool_counts[op] += 1

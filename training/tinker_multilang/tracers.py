@@ -2930,6 +2930,622 @@ def instrument_zig_source(source: str, *, module_prefix: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
+# Typed Racket / Racket 8.15 Semantic Tracer (`__TINKER_TRACE_FILE`)
+# ---------------------------------------------------------------------------
+
+RACKET_TRACE_MODULE = r"""#lang racket/base
+(require json)
+(provide tinker-enter! tinker-branch! tinker-ev! tinker-loop! tinker-flush!)
+
+(define __ev-count 0)
+(define __max-events 2500)
+(define __last-loop #f)
+(define __last-loop-count 0)
+
+(define (write-raw-ev! obj)
+  (define path (or (getenv "__TINKER_TRACE_FILE") (getenv "TINKER_TRACE_FILE")))
+  (when (and path (> (string-length path) 0) (< __ev-count __max-events))
+    (set! __ev-count (+ __ev-count 1))
+    (with-handlers ([exn:fail? (lambda (_) (void))])
+      (call-with-output-file path
+        (lambda (out)
+          (display (jsexpr->string obj) out)
+          (newline out))
+        #:exists 'append))))
+
+(define (tinker-flush!)
+  (when (> __last-loop-count 0)
+    (define hdr __last-loop)
+    (define cnt __last-loop-count)
+    (set! __last-loop #f)
+    (set! __last-loop-count 0)
+    (write-raw-ev! (hasheq 'ev "loop" 'msg (or hdr "") 'count cnt))))
+
+(define (tinker-ev! kind msg)
+  (tinker-flush!)
+  (write-raw-ev! (hasheq 'ev kind 'msg msg)))
+
+(define (tinker-enter! name)
+  (tinker-ev! "enter" name))
+
+(define (tinker-branch! msg)
+  (tinker-ev! "branch" msg))
+
+(define (tinker-loop! hdr)
+  (if (and (> __last-loop-count 0) (equal? __last-loop hdr))
+      (set! __last-loop-count (+ __last-loop-count 1))
+      (begin
+        (tinker-flush!)
+        (set! __last-loop hdr)
+        (set! __last-loop-count 1))))
+""".strip() + "\n"
+
+
+def _racket_escape(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "")
+        .replace("\t", " ")
+    )
+
+
+def _scan_racket_forms(source: str) -> list[tuple[str, int, int]]:
+    """Tokenize Racket source into open/close parens/brackets and atoms, skipping strings/comments/chars."""
+    tokens: list[tuple[str, int, int]] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        # Line comment `;...`
+        if ch == ";":
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        # Block comment `#| ... |#` (nestable)
+        if ch == "#" and i + 1 < n and source[i + 1] == "|":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "#" and i + 1 < n and source[i + 1] == "|":
+                    depth += 1
+                    i += 2
+                elif source[i] == "|" and i + 1 < n and source[i + 1] == "#":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        # Datum comment `#;` — emit marker so parser knows next form is commented
+        if ch == "#" and i + 1 < n and source[i + 1] == ";":
+            tokens.append(("datum_comment", i, i + 2))
+            i += 2
+            continue
+        # Character literal `#\...`
+        if ch == "#" and i + 1 < n and source[i + 1] == "\\":
+            start = i
+            i += 2
+            if i < n:
+                if source[i].isalpha():
+                    i += 1
+                    while i < n and (source[i].isalnum() or source[i] in "-_"):
+                        i += 1
+                else:
+                    i += 1
+            tokens.append(("atom", start, i))
+            continue
+        # String literal `"..."` or byte string `#"..."` or regex `#px"..."` / `#rx"..."`
+        if ch == '"' or (
+            ch == "#"
+            and (
+                (i + 1 < n and source[i + 1] == '"')
+                or (i + 3 < n and source[i + 1 : i + 3] in ("rx", "px") and source[i + 3] == '"')
+            )
+        ):
+            start = i
+            while i < n and source[i] != '"':
+                i += 1
+            i += 1
+            while i < n:
+                if source[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if source[i] == '"':
+                    i += 1
+                    break
+                i += 1
+            tokens.append(("string", start, i))
+            continue
+        if ch in "([{":
+            tokens.append(("open", i, i + 1))
+            i += 1
+            continue
+        if ch in ")]}":
+            tokens.append(("close", i, i + 1))
+            i += 1
+            continue
+        if ch in "'`,@":
+            start = i
+            if ch == "," and i + 1 < n and source[i + 1] == "@":
+                i += 2
+            else:
+                i += 1
+            tokens.append(("quote", start, i))
+            continue
+        # Atom / symbol / number / #lang / #:kw
+        start = i
+        while i < n and source[i] not in " \t\r\n()[]{}\";":
+            i += 1
+        tokens.append(("atom", start, i))
+    return tokens
+
+
+def _parse_racket_sexps(source: str) -> list[dict[str, Any]]:
+    """Parse Racket tokens into a lightweight list/atom AST with exact character offsets."""
+    tokens = _scan_racket_forms(source)
+    pos = 0
+    ntok = len(tokens)
+
+    def parse_one() -> dict[str, Any] | None:
+        nonlocal pos
+        while pos < ntok and tokens[pos][0] == "datum_comment":
+            pos += 1
+            parse_one()
+        if pos >= ntok:
+            return None
+        kind, s, e = tokens[pos]
+        if kind == "close":
+            return None
+        if kind == "quote":
+            pos += 1
+            inner = parse_one()
+            end = inner["end"] if inner else e
+            return {"kind": "quoted", "start": s, "end": end, "text": source[s:end]}
+        if kind == "open":
+            pos += 1
+            items: list[dict[str, Any]] = []
+            while pos < ntok and tokens[pos][0] != "close":
+                sub = parse_one()
+                if sub is None:
+                    break
+                items.append(sub)
+            end = e
+            if pos < ntok and tokens[pos][0] == "close":
+                end = tokens[pos][2]
+                pos += 1
+            return {"kind": "list", "start": s, "end": end, "items": items}
+        pos += 1
+        return {"kind": kind, "start": s, "end": e, "text": source[s:e]}
+
+    out: list[dict[str, Any]] = []
+    while pos < ntok:
+        node = parse_one()
+        if node is None:
+            pos += 1
+            continue
+        out.append(node)
+    return out
+
+
+def instrument_racket_source(
+    source: str,
+    *,
+    module_prefix: str = "",
+    trace_rel_path: str = "__tinker_racket_trace.rkt",
+) -> str:
+    """Instrument Typed Racket (`#lang typed/racket`) or Racket (`#lang racket`) source.
+
+    Inserts non-intrusive `(tinker-enter! ...)` at function entry and `(tinker-branch! ...)`
+    inside `match`/`cond` clauses while preserving Typed Racket occurrence typing,
+    tail positions, return types, and pure stdout/stderr.
+    """
+    if "tinker-enter!" in source or "__tinker_racket_trace" in source:
+        return source
+
+    lines = source.splitlines(keepends=True)
+    lang_idx = -1
+    is_typed = False
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("#lang "):
+            lang_idx = idx
+            is_typed = "typed/racket" in s
+            break
+    if lang_idx < 0:
+        return source
+
+    header_end = sum(len(lines[i]) for i in range(lang_idx + 1))
+    body_src = source[header_end:]
+    sexps = _parse_racket_sexps(body_src)
+    insertions: list[tuple[int, str]] = []
+    pref = f"{module_prefix}." if module_prefix else ""
+
+    def _head_text(node: dict[str, Any]) -> str:
+        if node.get("kind") == "list" and node["items"]:
+            first = node["items"][0]
+            if first.get("kind") == "atom":
+                return str(first["text"])
+        return ""
+
+    def walk(node: dict[str, Any], cur_fn: str, in_macro: bool) -> None:
+        if node.get("kind") != "list" or not node["items"]:
+            return
+        head = _head_text(node)
+        items = node["items"]
+
+        if head in ("define-syntax", "define-syntax-rule", "syntax-rules", "syntax-case", "quote", "quasiquote"):
+            return
+        if in_macro:
+            return
+
+        # `(define (fn-name args...) body...)` or `(define ((curried a) b) body...)`
+        if head == "define" and len(items) >= 3 and items[1].get("kind") == "list" and items[1]["items"]:
+            sig = items[1]
+            fname_node = sig["items"][0]
+            while fname_node.get("kind") == "list" and fname_node["items"]:
+                fname_node = fname_node["items"][0]
+            fname = str(fname_node.get("text") or "anon")
+            # Find insertion point right after signature (and after any leading `(: ...)` annotations)
+            insert_pos = sig["end"]
+            body_start_idx = 2
+            while body_start_idx < len(items) and _head_text(items[body_start_idx]) in (":", "define", "define-values", "define-type", "struct"):
+                insert_pos = items[body_start_idx]["end"]
+                body_start_idx += 1
+            if body_start_idx < len(items):
+                insertions.append((header_end + insert_pos, f' (tinker-enter! "{_racket_escape(pref + fname)}")'))
+            for child in items[2:]:
+                walk(child, fname, False)
+            return
+
+        # `(cond [test body...] ...)`
+        if head == "cond" and len(items) >= 2:
+            for clause in items[1:]:
+                if clause.get("kind") != "list" or len(clause["items"]) < 2:
+                    continue
+                c_items = clause["items"]
+                if c_items[1].get("kind") == "atom" and c_items[1].get("text") == "=>":
+                    for sub in c_items:
+                        walk(sub, cur_fn, False)
+                    continue
+                test_txt = _compact_ws(body_src[c_items[0]["start"] : c_items[0]["end"]], 48)
+                lbl = f"{pref}{cur_fn}:cond {test_txt}" if cur_fn else f"cond {test_txt}"
+                ins_after = c_items[0]["end"]
+                b_idx = 1
+                while b_idx < len(c_items) and _head_text(c_items[b_idx]) in (":", "define", "define-values"):
+                    ins_after = c_items[b_idx]["end"]
+                    b_idx += 1
+                if b_idx < len(c_items):
+                    insertions.append((header_end + ins_after, f' (tinker-branch! "{_racket_escape(lbl)}")'))
+                for sub in c_items:
+                    walk(sub, cur_fn, False)
+            return
+
+        # `(match expr [pat body...] ...)`
+        if head == "match" and len(items) >= 3:
+            walk(items[1], cur_fn, False)
+            for clause in items[2:]:
+                if clause.get("kind") != "list" or len(clause["items"]) < 2:
+                    continue
+                c_items = clause["items"]
+                # Skip `#:when` guards or `=>` failure continuations for safety
+                if c_items[1].get("kind") == "atom" and c_items[1].get("text") in ("=>", "#:when"):
+                    for sub in c_items:
+                        walk(sub, cur_fn, False)
+                    continue
+                pat_txt = _compact_ws(body_src[c_items[0]["start"] : c_items[0]["end"]], 48)
+                lbl = f"{pref}{cur_fn}:match {pat_txt}" if cur_fn else f"match {pat_txt}"
+                ins_after = c_items[0]["end"]
+                b_idx = 1
+                while b_idx < len(c_items) and _head_text(c_items[b_idx]) in (":", "define", "define-values"):
+                    ins_after = c_items[b_idx]["end"]
+                    b_idx += 1
+                if b_idx < len(c_items):
+                    insertions.append((header_end + ins_after, f' (tinker-branch! "{_racket_escape(lbl)}")'))
+                for sub in c_items[1:]:
+                    walk(sub, cur_fn, False)
+            return
+
+        for child in items:
+            walk(child, cur_fn, False)
+
+    for top in sexps:
+        walk(top, "", False)
+
+    if not insertions:
+        return source
+
+    if is_typed:
+        req_stmt = (
+            f'(require/typed "{trace_rel_path}"\n'
+            "  [tinker-enter! (-> String Void)]\n"
+            "  [tinker-branch! (-> String Void)]\n"
+            "  [tinker-ev! (-> String String Void)]\n"
+            "  [tinker-loop! (-> String Void)]\n"
+            "  [tinker-flush! (-> Void)])\n"
+        )
+    else:
+        req_stmt = f'(require "{trace_rel_path}")\n'
+
+    insertions.append((header_end, req_stmt))
+    return _apply_insertions(source, insertions)
+
+
+# ---------------------------------------------------------------------------
+# Haskell GHC 9.10.1 Semantic Tracer (`__TINKER_TRACE_FILE`)
+# ---------------------------------------------------------------------------
+
+HASKELL_TRACE_MODULE = r"""module TinkerTrace (tEnter, tBranch, tEv, tFlush) where
+
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import System.Environment (lookupEnv)
+import System.IO (appendFile)
+import System.IO.Unsafe (unsafePerformIO)
+
+{-# NOINLINE evCounter #-}
+evCounter :: IORef Int
+evCounter = unsafePerformIO (newIORef 0)
+
+escJson :: String -> String
+escJson = concatMap esc
+  where
+    esc '\\' = "\\\\"
+    esc '"'  = "\\\""
+    esc '\n' = "\\n"
+    esc '\r' = "\\r"
+    esc '\t' = "\\t"
+    esc c    = if fromEnum c < 32 then " " else [c]
+
+writeEv :: String -> String -> IO ()
+writeEv kind msg = do
+  mp <- lookupEnv "__TINKER_TRACE_FILE"
+  case mp of
+    Just path | not (null path) -> do
+      n <- readIORef evCounter
+      if n < 2500
+        then do
+          writeIORef evCounter (n + 1)
+          appendFile path ("{\"ev\":\"" ++ escJson kind ++ "\",\"msg\":\"" ++ escJson msg ++ "\"}\n")
+        else return ()
+    _ -> return ()
+
+{-# NOINLINE tEv #-}
+tEv :: String -> String -> a -> a
+tEv kind msg x = unsafePerformIO (writeEv kind msg >> return x)
+
+{-# NOINLINE tEnter #-}
+tEnter :: String -> a -> a
+tEnter name = tEv "enter" name
+
+{-# NOINLINE tBranch #-}
+tBranch :: String -> a -> a
+tBranch msg = tEv "branch" msg
+
+tFlush :: IO ()
+tFlush = return ()
+""".strip() + "\n"
+
+
+_HS_TOP_SKIP_KW = {
+    "module",
+    "import",
+    "data",
+    "newtype",
+    "type",
+    "class",
+    "instance",
+    "deriving",
+    "infix",
+    "infixl",
+    "infixr",
+    "default",
+    "foreign",
+    "where",
+}
+_HS_BLOCK_SKIP_KW = {"data", "newtype", "type", "class", "instance", "deriving"}
+_HS_IDENT_RE = re.compile(r"^([a-z_][A-Za-z0-9_']*)\b")
+
+
+def _hs_escape(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "")
+        .replace("\t", " ")
+    )
+
+
+def _find_hs_top_eq(line: str) -> int:
+    """Find the index of a top-level `=` (not `==`, `/=`, `<=`, `>=`, `=>`) outside strings/comments/parens."""
+    i = 0
+    n = len(line)
+    depth = 0
+    in_str = False
+    in_chr = False
+    while i < n:
+        ch = line[i]
+        nxt = line[i + 1] if i + 1 < n else ""
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_chr:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "'":
+                in_chr = False
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            break
+        if ch == "{" and nxt == "-":
+            i += 2
+            while i + 1 < n and not (line[i] == "-" and line[i + 1] == "}"):
+                i += 1
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "'" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] in "_'")):
+            in_chr = True
+            i += 1
+            continue
+        if ch in "([{":
+            depth += 1
+            i += 1
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0 and ch == "=":
+            prev = line[i - 1] if i > 0 else " "
+            if nxt in ("=", ">") or prev in ("=", "/", "<", ">", "!", ":"):
+                i += 1
+                continue
+            return i
+        i += 1
+    return -1
+
+
+def instrument_haskell_source(source: str, *, module_prefix: str = "") -> str:
+    """Instrument Haskell source with pure-stdout `TinkerTrace.tEnter` / `TinkerTrace.tBranch`.
+
+    Uses Haskell's lowest-precedence `$` operator after `=` on top-level function equations
+    and guarded equations, preserving `where` blocks, laziness, polymorphism, and exact stdout/stderr.
+    """
+    if "TinkerTrace" in source:
+        return source
+
+    lines = source.splitlines(keepends=True)
+    out_lines: list[str] = []
+    pref = f"{module_prefix}." if module_prefix else ""
+    in_block_comment = False
+    skip_decl_block = False
+    cur_fn = ""
+    inserted_any = False
+
+    # Find where to inject `import qualified TinkerTrace` (right after `module ... where` or pragmas)
+    import_insert_line = 0
+    seen_module_header = False
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        if not s or s.startswith("--"):
+            if not seen_module_header:
+                import_insert_line = idx + 1
+            continue
+        if s.startswith("{-#"):
+            if not seen_module_header:
+                import_insert_line = idx + 1
+            continue
+        if s.startswith("module "):
+            seen_module_header = True
+            # Advance to line containing `where`
+            j = idx
+            while j < len(lines) and not re.search(r"\bwhere\b", lines[j]):
+                j += 1
+            import_insert_line = min(len(lines), j + 1)
+            break
+        break
+
+    for idx, raw_ln in enumerate(lines):
+        ln = raw_ln
+        stripped = ln.strip()
+        if in_block_comment:
+            if "-}" in stripped:
+                in_block_comment = False
+            out_lines.append(ln)
+            continue
+        if stripped.startswith("{-") and not stripped.startswith("{-#") and "-}" not in stripped:
+            in_block_comment = True
+            out_lines.append(ln)
+            continue
+        if not stripped or stripped.startswith("--") or stripped.startswith("{-#"):
+            out_lines.append(ln)
+            continue
+
+        is_col0 = not ln[0].isspace()
+        if is_col0:
+            first_word = stripped.split()[0] if stripped.split() else ""
+            if first_word in _HS_BLOCK_SKIP_KW:
+                skip_decl_block = True
+                cur_fn = ""
+                out_lines.append(ln)
+                continue
+            if first_word in _HS_TOP_SKIP_KW:
+                skip_decl_block = False
+                cur_fn = ""
+                out_lines.append(ln)
+                continue
+            skip_decl_block = False
+
+            m_fn = _HS_IDENT_RE.match(ln)
+            if not m_fn:
+                cur_fn = ""
+                out_lines.append(ln)
+                continue
+            fn_name = m_fn.group(1)
+            # Type signature line `foo :: ...`
+            rest_after_name = ln[m_fn.end() :].lstrip()
+            if rest_after_name.startswith("::"):
+                cur_fn = fn_name
+                out_lines.append(ln)
+                continue
+
+            cur_fn = fn_name
+            eq_idx = _find_hs_top_eq(ln)
+            if eq_idx >= 0:
+                lhs = ln[:eq_idx]
+                rhs = ln[eq_idx + 1 :]
+                # Skip inline `where` on same line (e.g., `f x = y where y = x`) to avoid precedence issues
+                if not re.search(r"\bwhere\b", rhs.split("--")[0]):
+                    lbl = _hs_escape(pref + fn_name)
+                    # Determine whether this is a guard on the same line: `f x | cond = rhs`
+                    if "|" in lhs and not lhs.rstrip().endswith("("):
+                        cond = _compact_ws(lhs.split("|", 1)[1], 48)
+                        blbl = _hs_escape(f"{pref}{fn_name}|{cond}")
+                        ln = f'{lhs}= TinkerTrace.tBranch "{blbl}" ${rhs}'
+                    else:
+                        ln = f'{lhs}= TinkerTrace.tEnter "{lbl}" ${rhs}'
+                    inserted_any = True
+            out_lines.append(ln)
+            continue
+
+        # Indented line: check for top-level guarded equation `  | cond = rhs`
+        if not skip_decl_block and cur_fn and stripped.startswith("|") and not stripped.startswith("||"):
+            # Guard equations for cur_fn are typically indented 2 spaces (avoid local `where` guards or list comps)
+            indent = len(ln) - len(ln.lstrip(" "))
+            if indent <= 4:
+                eq_idx = _find_hs_top_eq(ln)
+                if eq_idx >= 0:
+                    lhs = ln[:eq_idx]
+                    rhs = ln[eq_idx + 1 :]
+                    if "<-" not in lhs and not re.search(r"\bwhere\b", rhs.split("--")[0]):
+                        cond = _compact_ws(lhs.lstrip()[1:], 48)
+                        blbl = _hs_escape(f"{pref}{cur_fn}|{cond}")
+                        ln = f'{lhs}= TinkerTrace.tBranch "{blbl}" ${rhs}'
+                        inserted_any = True
+        out_lines.append(ln)
+
+    if not inserted_any:
+        return source
+
+    out_lines.insert(import_insert_line, "import qualified TinkerTrace\n")
+    return "".join(out_lines)
+
+
+# ---------------------------------------------------------------------------
 # Causal Succinct Trace Renderer
 # ---------------------------------------------------------------------------
 
@@ -2944,6 +3560,11 @@ _FORBIDDEN_TRACE_SUBSTRINGS = (
     "__tinker_lua_",
     "__tinker_jq_",
     "__tinker_zig_",
+    "__tinker_racket_",
+    "tinker-enter!",
+    "tinker-branch!",
+    "tinker-ev!",
+    "__TinkerDriver",
     "__tinker_pv",
     "__TINKER_JQ_TR__",
     "__TINKER_TRACE_FILE",

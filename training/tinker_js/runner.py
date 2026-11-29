@@ -570,7 +570,9 @@ class Bridge:
         if not isinstance(task, dict):
             return False
         inner = task.get("task") if isinstance(task.get("task"), dict) else task
-        return inner.get("language") in ("py", "sql", "java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig")
+        return inner.get("language") in (
+            "py", "sql", "java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig", "racket", "haskell"
+        )
 
     def _worker_for(self, backend: str) -> _JsonlWorker:
         if backend == "py":
@@ -620,7 +622,9 @@ class Bridge:
                         "causalPairs": [*js_res.get("causalPairs", []), *py_res.get("causalPairs", [])],
                     }
                 return self._worker_for("js").request(op, payload)
-            if op == "health" and payload.get("language") in ("py", "sql", "java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig"):
+            if op == "health" and payload.get("language") in (
+                "py", "sql", "java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig", "racket", "haskell"
+            ):
                 return self._worker_for("py").request(op, payload)
             return self._worker_for("js").request(op, payload)
 

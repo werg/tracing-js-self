@@ -21,6 +21,8 @@ EVAL_BUCKETS = (
     "lua",
     "jq",
     "zig",
+    "racket",
+    "haskell",
     "wasm",
     "multifile",
     "sql",
@@ -77,6 +79,10 @@ def task_eval_bucket(row_or_record: dict) -> str:
         return "jq"
     if language == "zig" or task_id.startswith("zig-") or "zig" in features:
         return "zig"
+    if language == "racket" or task_id.startswith(("racket-", "rkt-")) or "racket" in features or "typed-racket" in features:
+        return "racket"
+    if language == "haskell" or task_id.startswith(("haskell-", "hs-")) or "haskell" in features:
+        return "haskell"
     if language == "c" or task_id.startswith("c-") or "c-lang" in features or "lang-c" in features:
         return "c"
     if language == "wasm" or task_id.startswith("wasm-") or "wasm" in features:

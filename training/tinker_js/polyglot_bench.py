@@ -57,7 +57,14 @@ POLYGLOT_BENCH_EXT_TRACKS: tuple[str, ...] = (
     "jq-functional",
     "zig-native",
 )
-ALL_POLYGLOT_BENCH_TRACKS: tuple[str, ...] = POLYGLOT_BENCH_TRACKS + POLYGLOT_BENCH_EXT_TRACKS
+POLYGLOT_BENCH_FP_VERSION = "polyglot-bench-v1-fp"
+POLYGLOT_BENCH_FP_TRACKS: tuple[str, ...] = (
+    "racket-typed-fp",
+    "haskell-typed-fp",
+)
+ALL_POLYGLOT_BENCH_TRACKS: tuple[str, ...] = (
+    POLYGLOT_BENCH_TRACKS + POLYGLOT_BENCH_EXT_TRACKS + POLYGLOT_BENCH_FP_TRACKS
+)
 
 DEFAULT_STAGE12_CORPUS = Path("/home/werg/tracing-js-self/runs/messy-v10-stage12/stage12-polyglot-merged.jsonl")
 DEFAULT_REALEXECBENCH_PATH = Path("/home/werg/tracing-js-self/runs/realexecbench-v1/benchmark.jsonl")
