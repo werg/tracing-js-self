@@ -1,10 +1,10 @@
 """Multi-language virtual codebase indexer, manifest renderer, and on-demand `code.load` server
-for Java, Rust, C, C++, Bash/Shell, Perl, Tcl, and AWK repositories.
+for Java, Rust, C, C++, Bash/Shell, Perl, Tcl, AWK, Lua, and jq repositories.
 
 Mirrors the exact wire protocol of `tinker_py.codebase` (`code.load`, `code.search`, `code.list`,
 including `mode: "file" | "range" | "symbol" | "outline" | "imports"`) while providing
 language-aware declaration symbol indexing for `.java`, `.rs`, `.c`, `.h`, `.cpp`, `.hpp`,
-`.sh`, `.awk`, `.jq`, `.pl`, `.pm`, and `.tcl`.
+`.sh`, `.awk`, `.jq`, `.lua`, `.pl`, `.pm`, and `.tcl`.
 """
 
 from __future__ import annotations
@@ -158,13 +158,81 @@ def _strip_bash_comments_preserve_lines(source: str) -> str:
     return "".join(out)
 
 
+def _strip_lua_comments_preserve_lines(source: str) -> str:
+    """Strip Lua `--` and `--[=[ ... ]=]` comments and string literals while preserving line counts."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+
+    def _match_long_bracket(pos: int) -> int | None:
+        if pos >= n or source[pos] != "[":
+            return None
+        j = pos + 1
+        while j < n and source[j] == "=":
+            j += 1
+        if j < n and source[j] == "[":
+            return j - pos - 1
+        return None
+
+    while i < n:
+        ch = source[i]
+        if ch == "-" and i + 1 < n and source[i + 1] == "-":
+            eq = _match_long_bracket(i + 2)
+            if eq is not None:
+                close_seq = "]" + ("=" * eq) + "]"
+                end_pos = source.find(close_seq, i + 4 + eq)
+                stop = (end_pos + len(close_seq)) if end_pos >= 0 else n
+                for k in range(i, stop):
+                    out.append("\n" if source[k] == "\n" else " ")
+                i = stop
+            else:
+                while i < n and source[i] != "\n":
+                    out.append(" ")
+                    i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" " if source[i + 1] != "\n" else "\n")
+                    out.append(" ")
+                    i += 2
+                    continue
+                if c == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if ch == "[":
+            eq = _match_long_bracket(i)
+            if eq is not None:
+                close_seq = "]" + ("=" * eq) + "]"
+                end_pos = source.find(close_seq, i + 2 + eq)
+                stop = (end_pos + len(close_seq)) if end_pos >= 0 else n
+                out.append('"')
+                for k in range(i + 1, max(i + 1, stop - 1)):
+                    out.append("\n" if source[k] == "\n" else " ")
+                out.append('"')
+                i = stop
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def normalized_multilang_source_digest(source: str, language: str = "") -> str:
-    """Whitespace- and comment-normalized SHA-256 digest of Java/Rust/C/C++/Bash/Perl/Tcl/AWK source."""
-    stripped = (
-        _strip_bash_comments_preserve_lines(source)
-        if language in ("bash", "perl", "tcl", "awk")
-        else _strip_comments_preserve_lines(source)
-    )
+    """Whitespace- and comment-normalized SHA-256 digest of supported multi-language source."""
+    if language == "lua":
+        stripped = _strip_lua_comments_preserve_lines(source)
+    elif language in ("bash", "perl", "tcl", "awk", "jq"):
+        stripped = _strip_bash_comments_preserve_lines(source)
+    else:
+        stripped = _strip_comments_preserve_lines(source)
     collapsed = re.sub(r"\s+", " ", stripped).strip()
     return hashlib.sha256(collapsed.encode("utf-8")).hexdigest()
 
@@ -254,10 +322,79 @@ _TCL_NS_RE = re.compile(r"^\s*namespace\s+eval\s+([A-Za-z_:][A-Za-z0-9_:]*)\b")
 _TCL_PROC_RE = re.compile(r"^\s*proc\s+([A-Za-z_:][A-Za-z0-9_:]*)\b")
 _AWK_FUNC_RE = re.compile(r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _AWK_INCLUDE_RE = re.compile(r"^\s*#\s*@?(?:include|require):?\s+([^\s;#]+)")
+_LUA_FUNC_RE = re.compile(
+    r"^\s*(?:local\s+)?function\s+([A-Za-z_][A-Za-z0-9_.:]*)\s*\("
+)
+_LUA_ASSIGN_FUNC_RE = re.compile(
+    r"^\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*function\s*\("
+)
+_LUA_REQUIRE_RE = re.compile(
+    r"""(?:^|[^A-Za-z0-9_])(?:require|dofile)\s*(?:\(\s*["']([^"']+)["']\s*\)|["']([^"']+)["'])"""
+)
+_LUA_WORD_RE = re.compile(r"\b(?:function|if|for|while|repeat|until|end)\b")
+_JQ_DEF_RE = re.compile(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:")
+_JQ_IMPORT_RE = re.compile(r'^\s*(include|import)\s+"([^"]+)"(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_]*))?\s*;')
+
+
+def _find_lua_end_line(clean_lines: list[str], start_idx: int) -> int:
+    depth = 0
+    seen_open = False
+    for idx in range(start_idx, len(clean_lines)):
+        for m in _LUA_WORD_RE.finditer(clean_lines[idx]):
+            kw = m.group(0)
+            if kw in ("function", "if", "for", "while", "repeat"):
+                depth += 1
+                seen_open = True
+            elif kw in ("end", "until"):
+                depth -= 1
+                if seen_open and depth <= 0:
+                    return idx + 1
+    return min(len(clean_lines), start_idx + 1)
+
+
+def _find_jq_def_end_line(clean_lines: list[str], start_idx: int) -> int:
+    """Find the matching top-level `;` terminating a `def ...: ...;` definition."""
+    paren = 0
+    bracket = 0
+    brace = 0
+    nested_defs = 0
+    seen_colon = False
+    for idx in range(start_idx, len(clean_lines)):
+        line = clean_lines[idx]
+        i = 0
+        n = len(line)
+        while i < n:
+            ch = line[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif not seen_colon and ch == ":" and paren == 0 and bracket == 0 and brace == 0:
+                seen_colon = True
+            elif seen_colon and paren == 0 and bracket == 0 and brace == 0:
+                if line[i : i + 3] == "def" and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")) and (i + 3 >= n or not (line[i + 3].isalnum() or line[i + 3] == "_")):
+                    nested_defs += 1
+                    i += 3
+                    continue
+                if ch == ";":
+                    if nested_defs > 0:
+                        nested_defs -= 1
+                    else:
+                        return idx + 1
+            i += 1
+    return min(len(clean_lines), start_idx + 1)
 
 
 def _detect_lang_from_path(path: str, language: str | None = None) -> str:
-    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk"):
+    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq"):
         return language
     lower = path.lower()
     if lower.endswith(".java"):
@@ -270,7 +407,11 @@ def _detect_lang_from_path(path: str, language: str | None = None) -> str:
         return "awk"
     if lower.endswith((".tcl", ".tm", ".itcl")):
         return "tcl"
-    if lower.endswith((".sh", ".bash", ".jq")):
+    if lower.endswith(".lua"):
+        return "lua"
+    if lower.endswith(".jq"):
+        return "jq"
+    if lower.endswith((".sh", ".bash")):
         return "bash"
     if lower.endswith((".pl", ".pm", ".t")):
         return "perl"
@@ -282,7 +423,12 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
     lang = _detect_lang_from_path(path, language or None)
     src_bytes = len(source.encode("utf-8"))
     raw_lines = source.splitlines()
-    cleaner = _strip_bash_comments_preserve_lines if lang in ("bash", "perl", "tcl", "awk") else _strip_comments_preserve_lines
+    if lang == "lua":
+        cleaner = _strip_lua_comments_preserve_lines
+    elif lang in ("bash", "perl", "tcl", "awk", "jq"):
+        cleaner = _strip_bash_comments_preserve_lines
+    else:
+        cleaner = _strip_comments_preserve_lines
     clean_lines = cleaner(source).splitlines()
     if len(clean_lines) < len(raw_lines):
         clean_lines.extend([""] * (len(raw_lines) - len(clean_lines)))
@@ -465,6 +611,26 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
                     if "END" not in seen_names:
                         seen_names.add("END")
                         symbols.append(MLFileSymbol(name="END", kind="rule", start_line=lineno, end_line=end_line))
+        elif lang == "lua":
+            if _LUA_REQUIRE_RE.search(raw_lines[idx]):
+                header_ranges.append((lineno, lineno))
+            m_lfn = _LUA_FUNC_RE.match(clean) or _LUA_ASSIGN_FUNC_RE.match(clean)
+            if m_lfn:
+                name = m_lfn.group(1)
+                end_line = _find_lua_end_line(clean_lines, idx)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    symbols.append(MLFileSymbol(name=name, kind="function", start_line=lineno, end_line=end_line))
+        elif lang == "jq":
+            if stripped.startswith(("module ", "include ", "import ")):
+                header_ranges.append((lineno, lineno))
+            m_jdef = _JQ_DEF_RE.match(clean)
+            if m_jdef:
+                name = m_jdef.group(1)
+                end_line = _find_jq_def_end_line(clean_lines, idx)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    symbols.append(MLFileSymbol(name=name, kind="def", start_line=lineno, end_line=end_line))
         else:
             if stripped.startswith("#include"):
                 header_ranges.append((lineno, lineno))
@@ -712,6 +878,35 @@ def build_multilang_imports(files: dict[str, str], source: str, rel_path: str, l
                 if resolved:
                     rec["resolved_path"] = resolved
                 imports.append(rec)
+        elif lang == "lua":
+            for m_req in _LUA_REQUIRE_RE.finditer(s):
+                tgt = m_req.group(1) or m_req.group(2) or ""
+                if not tgt:
+                    continue
+                mod_path = tgt if tgt.endswith(".lua") else tgt.replace(".", "/") + ".lua"
+                resolved = (
+                    _resolve_repo_include(files, rel_path, mod_path)
+                    or _resolve_repo_include(files, rel_path, f"lib/{mod_path}")
+                    or _resolve_repo_include(files, rel_path, f"src/{mod_path}")
+                )
+                rec = {"line": lineno, "raw": s, "target": tgt}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
+        elif lang == "jq":
+            m_jimp = _JQ_IMPORT_RE.match(s)
+            if m_jimp:
+                tgt = m_jimp.group(2)
+                jq_path = tgt if tgt.endswith(".jq") else f"{tgt}.jq"
+                resolved = (
+                    _resolve_repo_include(files, rel_path, jq_path)
+                    or _resolve_repo_include(files, rel_path, f"lib/{jq_path}")
+                    or _resolve_repo_include(files, rel_path, f"{tgt}/{tgt}.jq")
+                )
+                rec = {"line": lineno, "raw": s, "target": tgt}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
 
     exports = [s.name for s in idx.symbols]
     out_lines = [f"# imports: {rel_path}"]
@@ -849,7 +1044,12 @@ def serve_multilang_code_load(
                 merged = _merge_ranges(selected)
                 blocks: list[str] = []
                 prev_end: int | None = None
-                comment_prefix = "#" if _detect_lang_from_path(norm_path, language or None) in ("bash", "perl", "tcl", "awk") else "//"
+                det_lang = _detect_lang_from_path(norm_path, language or None)
+                comment_prefix = (
+                    "--"
+                    if det_lang == "lua"
+                    else ("#" if det_lang in ("bash", "perl", "tcl", "awk", "jq") else "//")
+                )
                 for s, e in merged:
                     if prev_end is not None and s > prev_end + 1:
                         blocks.append(f"{comment_prefix} ... (lines {prev_end + 1}-{s - 1} omitted)")

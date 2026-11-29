@@ -2043,6 +2043,584 @@ def instrument_awk_source(source: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Lua 5.4 Built-in Semantic Execution Tracer (`debug.sethook`)
+# ---------------------------------------------------------------------------
+
+LUA_TRACE_MODULE = r"""
+local M = {}
+
+local _fh = nil
+local _enabled = false
+local _in_hook = false
+local _events = 0
+local _max_events = 220
+local _last_src = nil
+local _last_line = nil
+local _loop_key = nil
+local _loop_src = nil
+local _loop_line = nil
+local _loop_count = 0
+local _orig_co_create = coroutine.create
+local _orig_co_wrap = coroutine.wrap
+local _hook_fn = nil
+
+local function _jstr(s)
+  s = tostring(s or "")
+  s = s:gsub("\\", "\\\\")
+       :gsub('"', '\\"')
+       :gsub("\n", "\\n")
+       :gsub("\r", "\\r")
+       :gsub("\t", "\\t")
+       :gsub("[%z\1-\31]", function(c)
+         return string.format("\\u%04x", string.byte(c))
+       end)
+  return '"' .. s .. '"'
+end
+
+local function _emit(ev, msg, extra_count)
+  if not _fh or _events >= _max_events then return end
+  _events = _events + 1
+  if extra_count ~= nil then
+    _fh:write('{"ev":' .. _jstr(ev) .. ',"msg":' .. _jstr(msg) .. ',"count":' .. tostring(extra_count) .. '}\n')
+  else
+    _fh:write('{"ev":' .. _jstr(ev) .. ',"msg":' .. _jstr(msg) .. '}\n')
+  end
+  _fh:flush()
+end
+
+local function _flush_loop()
+  if _loop_count > 0 and _loop_src and _loop_line then
+    _emit("loop", _loop_src .. ":L" .. tostring(_loop_line), _loop_count)
+  end
+  _loop_key = nil
+  _loop_src = nil
+  _loop_line = nil
+  _loop_count = 0
+end
+
+local function _is_internal(src)
+  if not src then return true end
+  if src == "=[C]" or src:sub(1, 2) == "=[" then return true end
+  if src:find("__tinker_lua_", 1, true) then return true end
+  return false
+end
+
+local function _short_src(src)
+  if src:sub(1, 1) == "@" then
+    src = src:sub(2)
+  end
+  if src:sub(1, 2) == "./" then
+    src = src:sub(3)
+  end
+  local last_slash = src:match("^.*()/")
+  if last_slash and src:find("/work_", 1, true) then
+    local _, work_end = src:find("/work_%d+/")
+    if work_end then
+      src = src:sub(work_end + 1)
+    end
+  end
+  return src
+end
+
+local function _fmt_val(v)
+  local t = type(v)
+  if t == "nil" then return "nil" end
+  if t == "boolean" then return v and "true" or "false" end
+  if t == "number" then return tostring(v) end
+  if t == "string" then
+    if #v > 24 then
+      return '"' .. v:sub(1, 21) .. '..."'
+    end
+    return '"' .. v:gsub("\n", "\\n") .. '"'
+  end
+  if t == "table" then
+    return "tbl#" .. tostring(#v)
+  end
+  return t
+end
+
+_hook_fn = function(ev, line)
+  if not _enabled or _in_hook or _events >= _max_events then return end
+  _in_hook = true
+  pcall(function()
+    local info = debug.getinfo(4, "nSl")
+    if not info or _is_internal(info.source) then
+      return
+    end
+    local src = _short_src(info.source)
+    if ev == "call" or ev == "tail call" then
+      _flush_loop()
+      local fname = info.name
+      if not fname or fname == "" then
+        fname = src .. ":L" .. tostring(info.linedefined or 0)
+      end
+      local parts = {}
+      for i = 1, 3 do
+        local lname, lval = debug.getlocal(4, i)
+        if not lname then break end
+        if lname:sub(1, 1) ~= "(" then
+          parts[#parts + 1] = lname .. "=" .. _fmt_val(lval)
+        end
+      end
+      _emit("enter", fname .. "(" .. table.concat(parts, ", ") .. ")")
+      _last_src = src
+      _last_line = info.currentline or info.linedefined
+    elseif ev == "return" then
+      _flush_loop()
+      local fname = info.name
+      if not fname or fname == "" then
+        fname = src .. ":L" .. tostring(info.linedefined or 0)
+      end
+      _emit("ret", fname)
+      _last_src = src
+      _last_line = info.currentline or info.linedefined
+    elseif ev == "line" and line then
+      if _last_src == src and _last_line ~= nil then
+        if line <= _last_line then
+          local k = src .. ":" .. tostring(line)
+          if _loop_key == k then
+            _loop_count = _loop_count + 1
+          else
+            _flush_loop()
+            _loop_key = k
+            _loop_src = src
+            _loop_line = line
+            _loop_count = 1
+          end
+        elseif line > _last_line + 1 then
+          if _loop_key == nil then
+            _emit("branch", src .. ":L" .. tostring(line))
+          end
+        end
+      end
+      _last_src = src
+      _last_line = line
+    end
+  end)
+  _in_hook = false
+end
+
+function M.enable()
+  local path = os.getenv("TINKER_TRACE_FILE")
+  if not path or path == "" then return end
+  if not _fh then
+    _fh = io.open(path, "a")
+    if _fh then
+      _fh:setvbuf("line")
+    end
+  end
+  _enabled = true
+  coroutine.create = function(f)
+    local co = _orig_co_create(f)
+    if _enabled then
+      debug.sethook(co, _hook_fn, "lcr")
+    end
+    return co
+  end
+  coroutine.wrap = function(f)
+    local co = _orig_co_create(f)
+    if _enabled then
+      debug.sethook(co, _hook_fn, "lcr")
+    end
+    return function(...)
+      local res = { coroutine.resume(co, ...) }
+      if not res[1] then
+        error(res[2], 2)
+      end
+      return table.unpack(res, 2)
+    end
+  end
+  debug.sethook(_hook_fn, "lcr")
+end
+
+function M.pause()
+  local prev = _enabled
+  if _enabled then
+    _flush_loop()
+    if _fh then _fh:flush() end
+    _enabled = false
+  end
+  return prev
+end
+
+function M.resume(prev)
+  if prev then
+    _enabled = true
+  end
+end
+
+function M.flush()
+  _flush_loop()
+  if _fh then _fh:flush() end
+end
+
+function M.close()
+  _enabled = false
+  debug.sethook()
+  coroutine.create = _orig_co_create
+  coroutine.wrap = _orig_co_wrap
+  _flush_loop()
+  if _fh then
+    _fh:flush()
+    _fh:close()
+    _fh = nil
+  end
+end
+
+return M
+""".strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# jq 1.8.1 Pipeline-Stage & Function Semantic Tracer
+# ---------------------------------------------------------------------------
+
+JQ_TRACE_SENTINEL = "\x01__TINKER_JQ_TR__"
+
+JQ_TRACE_HEADER = (
+    'def __tinker_pv: '
+    'if type == "array" then "arr[" + (length|tostring) + "]" '
+    'elif type == "object" then "obj{" + (keys|length|tostring) + "}" '
+    'else (tojson | if length > 32 then .[0:29] + "..." else . end) end; '
+    'def __tinker_tr($ev; $msg): '
+    '(("\\u0001__TINKER_JQ_TR__" + ({ev:$ev, msg:$msg} | tojson) + "\\n" | stderr | empty), .);\n'
+)
+
+
+def _jq_escape_dq(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\t", " ")
+    )
+
+
+def _jq_skip_string(src: str, pos: int) -> int:
+    """Skip a jq double-quoted string starting at `pos` (including `\\(...)` interpolations)."""
+    n = len(src)
+    i = pos + 1
+    while i < n:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            if src[i + 1] == "(":
+                i += 2
+                depth = 1
+                while i < n and depth > 0:
+                    c = src[i]
+                    if c == '"':
+                        i = _jq_skip_string(src, i)
+                        continue
+                    if c == "#":
+                        while i < n and src[i] != "\n":
+                            i += 1
+                        continue
+                    if c == "(":
+                        depth += 1
+                    elif c == ")":
+                        depth -= 1
+                    i += 1
+                continue
+            i += 2
+            continue
+        if ch == '"':
+            return i + 1
+        i += 1
+    return n
+
+
+def _jq_scan_past_headers(src: str) -> int:
+    """Return index immediately after leading comments and `module`/`import`/`include` directives."""
+    n = len(src)
+    i = 0
+    while i < n:
+        # Skip whitespace and comments
+        while i < n:
+            if src[i].isspace():
+                i += 1
+            elif src[i] == "#":
+                while i < n and src[i] != "\n":
+                    i += 1
+            else:
+                break
+        if i >= n:
+            break
+        m = re.match(r"(?:module|import|include)\b", src[i:])
+        if not m:
+            break
+        # Advance to the terminating `;` at depth 0
+        j = i + m.end()
+        brace = 0
+        bracket = 0
+        paren = 0
+        while j < n:
+            ch = src[j]
+            if ch == '"':
+                j = _jq_skip_string(src, j)
+                continue
+            if ch == "#":
+                while j < n and src[j] != "\n":
+                    j += 1
+                continue
+            if ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == ";" and brace == 0 and bracket == 0 and paren == 0:
+                j += 1
+                break
+            j += 1
+        i = j
+    return i
+
+
+def _jq_find_path_used_defs(src: str) -> set[str]:
+    """Identify helper def names used inside `del(...)`, `path(...)`, or LHS of update ops."""
+    unsafe: set[str] = set()
+    for m in re.finditer(r"\b(?:del|path|paths|getpath|setpath)\s*\(([^)]*)\)", src):
+        for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", m.group(1)):
+            unsafe.add(ident)
+    for m in re.finditer(r"([^\n;|,]+?)\s*(?:\|=|\+=|-=|\*=|/=|%=|//=|(?<![=!<>])=(?!=))", src):
+        for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", m.group(1)):
+            unsafe.add(ident)
+    return unsafe
+
+
+def instrument_jq_source(source: str, *, is_library: bool = False) -> str:
+    """Instrument jq source with deterministic pipeline-stage and def-entry trace markers.
+
+    Emits sentinel-prefixed JSONL lines to `stderr` via `(... | stderr | empty)` so
+    stdout, real stderr, and exit codes remain 100% identical to untraced `jq`.
+    """
+    header_end = _jq_scan_past_headers(source)
+    header_part = source[:header_end]
+    body_part = source[header_end:]
+    if not body_part.strip():
+        return source
+
+    unsafe_defs = _jq_find_path_used_defs(source)
+
+    # Scan top-level `def name(...): body;` blocks in body_part
+    n = len(body_part)
+    i = 0
+    out_chunks: list[str] = []
+    last_emit = 0
+
+    def _skip_ws_comments(pos: int) -> int:
+        while pos < n:
+            if body_part[pos].isspace():
+                pos += 1
+            elif body_part[pos] == "#":
+                while pos < n and body_part[pos] != "\n":
+                    pos += 1
+            else:
+                break
+        return pos
+
+    # Parse sequence of leading top-level `def ...;` declarations
+    while True:
+        j = _skip_ws_comments(i)
+        m_def = re.match(r"def\s+([A-Za-z_][A-Za-z0-9_]*)\s*", body_part[j:])
+        if not m_def:
+            i = j
+            break
+        def_name = m_def.group(1)
+        k = j + m_def.end()
+        # Optional parameter list (...)
+        if k < n and body_part[k] == "(":
+            pdepth = 1
+            k += 1
+            while k < n and pdepth > 0:
+                if body_part[k] == "(":
+                    pdepth += 1
+                elif body_part[k] == ")":
+                    pdepth -= 1
+                k += 1
+        k = _skip_ws_comments(k)
+        if k >= n or body_part[k] != ":":
+            i = j
+            break
+        colon_pos = k
+        k += 1
+        # Find matching terminating `;` of this def at depth 0
+        paren = 0
+        bracket = 0
+        brace = 0
+        nested_defs = 0
+        end_semi = -1
+        while k < n:
+            ch = body_part[k]
+            if ch == '"':
+                k = _jq_skip_string(body_part, k)
+                continue
+            if ch == "#":
+                while k < n and body_part[k] != "\n":
+                    k += 1
+                continue
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif paren == 0 and bracket == 0 and brace == 0:
+                if (
+                    body_part[k : k + 3] == "def"
+                    and (k == 0 or not (body_part[k - 1].isalnum() or body_part[k - 1] == "_"))
+                    and (k + 3 >= n or not (body_part[k + 3].isalnum() or body_part[k + 3] == "_"))
+                ):
+                    nested_defs += 1
+                    k += 3
+                    continue
+                if ch == ";":
+                    if nested_defs > 0:
+                        nested_defs -= 1
+                    else:
+                        end_semi = k
+                        break
+            k += 1
+        if end_semi < 0:
+            i = j
+            break
+        def_body = body_part[colon_pos + 1 : end_semi]
+        out_chunks.append(body_part[last_emit : colon_pos + 1])
+        if def_name not in unsafe_defs and not def_name.startswith("__tinker_"):
+            esc_name = _jq_escape_dq(def_name)
+            out_chunks.append(
+                f' __tinker_tr("enter"; "{esc_name} " + __tinker_pv) | ({def_body})'
+            )
+        else:
+            out_chunks.append(def_body)
+        out_chunks.append(";")
+        last_emit = end_semi + 1
+        i = end_semi + 1
+
+    trailing = body_part[last_emit:]
+    if is_library or not trailing.strip():
+        out_chunks.append(trailing)
+    else:
+        # Find top-level pipe positions in `trailing` (at depth 0, not `|=`, not `||`, not inside comma-separated args)
+        tn = len(trailing)
+        paren = 0
+        bracket = 0
+        brace = 0
+        try_depth = 0
+        if_depth = 0
+        pipe_positions: list[tuple[int, int]] = []
+        t_line = 1 + source[: header_end + last_emit].count("\n")
+        ti = 0
+        while ti < tn:
+            ch = trailing[ti]
+            if ch == "\n":
+                t_line += 1
+                ti += 1
+                continue
+            if ch == '"':
+                end_s = _jq_skip_string(trailing, ti)
+                t_line += trailing[ti:end_s].count("\n")
+                ti = end_s
+                continue
+            if ch == "#":
+                while ti < tn and trailing[ti] != "\n":
+                    ti += 1
+                continue
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif paren == 0 and bracket == 0 and brace == 0:
+                # Track `if ... end` so we don't split inside `if ... then ... else ... end`
+                if ch.isalpha() or ch == "_":
+                    wj = ti + 1
+                    while wj < tn and (trailing[wj].isalnum() or trailing[wj] == "_"):
+                        wj += 1
+                    word = trailing[ti:wj]
+                    if word == "if":
+                        if_depth += 1
+                    elif word == "end":
+                        if_depth = max(0, if_depth - 1)
+                    elif word == "try":
+                        try_depth += 1
+                    elif word == "catch":
+                        try_depth = max(0, try_depth - 1)
+                    ti = wj
+                    continue
+                if ch == "|" and if_depth == 0 and try_depth == 0:
+                    nxt = trailing[ti + 1] if ti + 1 < tn else ""
+                    prv = trailing[ti - 1] if ti > 0 else ""
+                    if nxt not in ("=", "|") and prv != "|":
+                        pipe_positions.append((ti, t_line))
+            ti += 1
+
+        if pipe_positions:
+            rebuilt: list[str] = []
+            prev = 0
+            for idx_p, (ppos, pline) in enumerate(pipe_positions, 1):
+                rebuilt.append(trailing[prev:ppos])
+                rebuilt.append(f' | __tinker_tr("stage"; "L{pline}#" + "{idx_p} " + __tinker_pv) |')
+                prev = ppos + 1
+            rebuilt.append(trailing[prev:])
+            inst_trailing = "".join(rebuilt)
+        else:
+            inst_trailing = trailing
+
+        out_chunks.append(
+            f'\n(__tinker_tr("stage"; "in " + __tinker_pv) | ({inst_trailing}\n) | __tinker_tr("ret"; __tinker_pv))\n'
+        )
+
+    prefix = header_part + ("\n" if header_part and not header_part.endswith("\n") else "")
+    return prefix + JQ_TRACE_HEADER + "".join(out_chunks)
+
+
+def extract_jq_trace_and_stderr(raw_stderr: str) -> tuple[str, str]:
+    """Split sentinel-prefixed jq trace lines from real stderr bytes cleanly."""
+    if not raw_stderr:
+        return "", ""
+    trace_lines: list[str] = []
+    clean_stderr_parts: list[str] = []
+    pos = 0
+    n = len(raw_stderr)
+    while pos < n:
+        nl = raw_stderr.find("\n", pos)
+        if nl < 0:
+            chunk = raw_stderr[pos:]
+            pos = n
+        else:
+            chunk = raw_stderr[pos : nl + 1]
+            pos = nl + 1
+        if chunk.startswith(JQ_TRACE_SENTINEL):
+            payload = chunk[len(JQ_TRACE_SENTINEL) :].strip()
+            if payload:
+                trace_lines.append(payload)
+        else:
+            clean_stderr_parts.append(chunk)
+    return "\n".join(trace_lines) + ("\n" if trace_lines else ""), "".join(clean_stderr_parts)
+
+
+# ---------------------------------------------------------------------------
 # Causal Succinct Trace Renderer
 # ---------------------------------------------------------------------------
 
@@ -2054,6 +2632,10 @@ _FORBIDDEN_TRACE_SUBSTRINGS = (
     "__tinker_tcl_tr",
     "__tinker_tcl_harness",
     "__tinker_awk_trace",
+    "__tinker_lua_",
+    "__tinker_jq_",
+    "__tinker_pv",
+    "__TINKER_JQ_TR__",
     "__TinkerHarness",
     "__tinker_perl_harness",
     "Devel::TinkerTrace",
@@ -2129,6 +2711,8 @@ def parse_trace_turns(
             formatted = f"io {msg}"
         elif ev == "state":
             formatted = f"state {msg}"
+        elif ev == "stage":
+            formatted = f"stage {msg}"
         elif ev == "panic":
             formatted = f"panic {msg}"
         else:
@@ -2160,13 +2744,18 @@ __all__ = [
     "CPP_TRACE_HEADER",
     "C_TRACE_HEADER",
     "JAVA_TRACE_HELPER_CLASS",
+    "JQ_TRACE_HEADER",
+    "JQ_TRACE_SENTINEL",
+    "LUA_TRACE_MODULE",
     "PERL_TRACE_MODULE",
     "RUST_TRACE_MODULE",
     "TCL_TRACE_MODULE",
+    "extract_jq_trace_and_stderr",
     "instrument_awk_source",
     "instrument_c_source",
     "instrument_cpp_source",
     "instrument_java_source",
+    "instrument_jq_source",
     "instrument_rust_source",
     "parse_bash_raw_trace_to_jsonl",
     "parse_trace_turns",

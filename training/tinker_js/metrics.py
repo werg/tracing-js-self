@@ -18,6 +18,8 @@ EVAL_BUCKETS = (
     "perl",
     "tcl",
     "awk",
+    "lua",
+    "jq",
     "wasm",
     "multifile",
     "sql",
@@ -68,6 +70,10 @@ def task_eval_bucket(row_or_record: dict) -> str:
         return "tcl"
     if language == "awk" or task_id.startswith("awk-") or "awk" in features:
         return "awk"
+    if language == "lua" or task_id.startswith("lua-") or "lua" in features:
+        return "lua"
+    if language == "jq" or task_id.startswith("jq-") or "jq" in features:
+        return "jq"
     if language == "c" or task_id.startswith("c-") or "c-lang" in features or "lang-c" in features:
         return "c"
     if language == "wasm" or task_id.startswith("wasm-") or "wasm" in features:

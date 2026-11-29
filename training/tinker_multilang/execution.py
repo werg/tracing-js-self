@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -61,19 +62,22 @@ from .tracers import (
     CPP_TRACE_HEADER,
     C_TRACE_HEADER,
     JAVA_TRACE_HELPER_CLASS,
+    LUA_TRACE_MODULE,
     PERL_TRACE_MODULE,
     RUST_TRACE_MODULE,
     TCL_TRACE_MODULE,
+    extract_jq_trace_and_stderr,
     instrument_awk_source,
     instrument_c_source,
     instrument_cpp_source,
     instrument_java_source,
+    instrument_jq_source,
     instrument_rust_source,
     parse_bash_raw_trace_to_jsonl,
     parse_trace_turns,
 )
 
-MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk")
+MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq")
 TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
 
 _LANG_LABELS = {
@@ -85,6 +89,8 @@ _LANG_LABELS = {
     "perl": "Perl",
     "tcl": "Tcl",
     "awk": "AWK",
+    "lua": "Lua",
+    "jq": "jq",
 }
 _LANG_FENCES = {
     "java": "java",
@@ -95,6 +101,8 @@ _LANG_FENCES = {
     "perl": "perl",
     "tcl": "tcl",
     "awk": "awk",
+    "lua": "lua",
+    "jq": "jq",
 }
 
 
@@ -190,9 +198,19 @@ _TCL_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bhost::http_(?:get|request)\b"), "http.request"),
 ]
 
+_LUA_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bhost[.:]env_get\s*\("), "env.get"),
+    (re.compile(r"\bhost[.:]fs_read_text\s*\("), "fs.readText"),
+    (re.compile(r"\bhost[.:]fs_write_text\s*\("), "fs.writeText"),
+    (re.compile(r"\bhost[.:]fs_exists\s*\("), "fs.exists"),
+    (re.compile(r"\bhost[.:]kv_get\s*\("), "kv.get"),
+    (re.compile(r"\bhost[.:]kv_set\s*\("), "kv.set"),
+    (re.compile(r"\bhost[.:]http_(?:get|request)\s*\("), "http.request"),
+]
+
 
 def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
-    if language in ("bash", "awk"):
+    if language in ("bash", "awk", "jq"):
         return []
     patterns = (
         _JAVA_HOST_PATTERNS
@@ -206,7 +224,11 @@ def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
                 else (
                     _PERL_HOST_PATTERNS
                     if language == "perl"
-                    else (_TCL_HOST_PATTERNS if language == "tcl" else _C_HOST_PATTERNS)
+                    else (
+                        _TCL_HOST_PATTERNS
+                        if language == "tcl"
+                        else (_LUA_HOST_PATTERNS if language == "lua" else _C_HOST_PATTERNS)
+                    )
                 )
             )
         )
@@ -236,7 +258,7 @@ def _build_multilang_system_prompt(
 ) -> str:
     label = _LANG_LABELS[language]
     if execution_kind == "cli":
-        runner_noun = "script" if language in ("bash", "perl", "tcl", "awk") else "compiled program"
+        runner_noun = "script" if language in ("bash", "perl", "tcl", "awk", "lua", "jq") else "compiled program"
         base = (
             f"Execute the supplied {label} CLI program directly and accurately.\n"
             "- Never invoke undeclared tools or attempt to run the program via an external shell or compiler.\n"
@@ -261,7 +283,11 @@ def _build_multilang_system_prompt(
                         else (
                             'In Tcl, every value is a string; return "value" as the exact Tcl result string. Uncaught errors use {"name":"TclError","message":"..."}.'
                             if language == "tcl"
-                            else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                            else (
+                                'Uncaught Lua error(...) calls use {"name":"LuaError","message":"..."}.'
+                                if language == "lua"
+                                else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                            )
                         )
                     )
                 )
@@ -282,7 +308,7 @@ def _build_multilang_system_prompt(
             "for external calls made by the program; never invent observations. Independent commutative reads in the same epoch may be batched in parallel."
         )
     if world_mode == "stateful":
-        if language in ("bash", "awk"):
+        if language in ("bash", "awk", "jq"):
             extra.append(
                 "- Stateful virtual world mode: use env.get / fs.readText to inspect initial sandbox environment variables "
                 "and workspace files, and fs.writeText / fs.unlink to record every filesystem mutation produced by the script."
@@ -291,7 +317,7 @@ def _build_multilang_system_prompt(
             extra.append(
                 "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
             )
-    if language not in ("bash", "awk") and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
+    if language not in ("bash", "awk", "jq") and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
         if language == "java":
             extra.append(
                 "- Host I/O mappings: Host.envGet(k)->env.get([k]), Host.fsReadText(p)->fs.readText([p]), "
@@ -319,6 +345,13 @@ def _build_multilang_system_prompt(
                 "host::fs_write_text p t->fs.writeText([p,t]), host::fs_exists p->fs.exists([p]), "
                 "host::kv_get k->kv.get([k]), host::kv_set k v->kv.set([k,v]), "
                 'host::http_request m u ?b?->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "lua":
+            extra.append(
+                "- Host I/O mappings: host.env_get(k)->env.get([k]), host.fs_read_text(p)->fs.readText([p]), "
+                "host.fs_write_text(p,t)->fs.writeText([p,t]), host.fs_exists(p)->fs.exists([p]), "
+                "host.kv_get(k)->kv.get([k]), host.kv_set(k,v)->kv.set([k,v]), "
+                'host.http_request(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
         else:
             extra.append(
@@ -393,7 +426,7 @@ def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
         ew = prepared.get("expectedFinalWorld") or (prepared.get("task") or {}).get("expectedFinalWorld") or {}
         if "fs" in iw or "fs" in ew:
             tools.update(("fs.exists", "fs.readText", "fs.writeText"))
-            if language in ("bash", "awk"):
+            if language in ("bash", "awk", "jq"):
                 tools.add("fs.unlink")
         if "kv" in iw or "kv" in ew:
             tools.update(("kv.get", "kv.set"))
@@ -440,7 +473,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
         if execution_kind == "cli":
             parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
             parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
-            if language in ("bash", "awk", "tcl") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+            if language in ("bash", "awk", "tcl", "lua", "jq") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
                 iw = prepared["initialWorld"]
                 if iw.get("env"):
                     parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
@@ -468,7 +501,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
                 "Command argv: " + _json_compact(prepared.get("argv") or []),
                 "Stdin: " + _json_compact(prepared.get("stdin") or ""),
             ]
-            if language in ("bash", "awk", "tcl") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+            if language in ("bash", "awk", "tcl", "lua", "jq") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
                 iw = prepared["initialWorld"]
                 if iw.get("env"):
                     parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
@@ -526,10 +559,10 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
     _demand(isinstance(family, str) and len(family) > 0, "Source family required")
     _demand(is_multilang_language(language), f"Unsupported language: {language!r}")
 
-    default_exec_kind = "cli" if language in ("bash", "awk") else "function"
+    default_exec_kind = "cli" if language in ("bash", "awk", "jq") else "function"
     execution_kind = input_task.get("executionKind", default_exec_kind)
     _demand(execution_kind in ("function", "cli"), "executionKind must be function or cli")
-    if language in ("bash", "awk"):
+    if language in ("bash", "awk", "jq"):
         _demand(execution_kind == "cli", f"{language} tasks require executionKind == 'cli'")
     world_mode = input_task.get("worldMode", "scripted")
     _demand(world_mode in ("scripted", "stateful"), "worldMode must be scripted or stateful")
@@ -4742,6 +4775,883 @@ def _execute_awk_native(
         return first_res
 
 
+# ---------------------------------------------------------------------------
+# Lua 5.4 Native Execution, Host RPC, JSON Codec & debug.sethook Tracer
+# ---------------------------------------------------------------------------
+
+def _resolve_lua_bin() -> str:
+    found = shutil.which("lua")
+    if found:
+        return found
+    for cand in ("/home/werg/.local/bin/lua", str(Path.home() / ".local/bin/lua"), "/usr/local/bin/lua", "/usr/bin/lua5.4", "/usr/bin/lua"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError("Lua executable not found (checked PATH and /home/werg/.local/bin/lua)")
+
+
+def _resolve_jq_bin() -> str:
+    found = shutil.which("jq")
+    if found:
+        return found
+    for cand in ("/usr/bin/jq", "/usr/local/bin/jq", "/home/werg/.local/bin/jq"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError("jq executable not found (checked PATH and /usr/bin/jq)")
+
+
+LUA_JSON_MODULE = r"""
+local M = {}
+
+local ARR_MT = { __tinker_json_type = "array" }
+local OBJ_MT = { __tinker_json_type = "object" }
+
+local function _escape_str(s)
+  return '"' .. s:gsub('[\\"%z\1-\31]', function(c)
+    if c == "\\" then return "\\\\" end
+    if c == '"' then return '\\"' end
+    if c == "\b" then return "\\b" end
+    if c == "\f" then return "\\f" end
+    if c == "\n" then return "\\n" end
+    if c == "\r" then return "\\r" end
+    if c == "\t" then return "\\t" end
+    return string.format("\\u%04x", string.byte(c))
+  end) .. '"'
+end
+
+local function _encode(val, stack)
+  local t = type(val)
+  if val == nil then return "null" end
+  if t == "boolean" then return val and "true" or "false" end
+  if t == "number" then
+    if val ~= val then error("Cannot JSON-encode NaN") end
+    if val == math.huge or val == -math.huge then error("Cannot JSON-encode Infinity") end
+    if math.type(val) == "integer" then
+      return string.format("%d", val)
+    end
+    local s = string.format("%.17g", val)
+    if s == "-0" then return "0" end
+    return s
+  end
+  if t == "string" then
+    return _escape_str(val)
+  end
+  if t == "table" then
+    if stack[val] then
+      error("Cannot JSON-encode cyclic table")
+    end
+    stack[val] = true
+    local count = 0
+    local max_i = 0
+    local all_pos_int = true
+    for k, _ in pairs(val) do
+      count = count + 1
+      if type(k) == "number" and math.type(k) == "integer" and k >= 1 then
+        if k > max_i then max_i = k end
+      else
+        all_pos_int = false
+      end
+    end
+    local res
+    if count == 0 then
+      local mt = getmetatable(val)
+      if type(mt) == "table" and rawget(mt, "__tinker_json_type") == "array" then
+        res = "[]"
+      elseif type(mt) == "table" and rawget(mt, "__tinker_json_type") == "object" then
+        res = "{}"
+      else
+        res = "{}"
+      end
+    elseif all_pos_int and max_i == count then
+      local parts = {}
+      for i = 1, count do
+        parts[i] = _encode(val[i], stack)
+      end
+      res = "[" .. table.concat(parts, ",") .. "]"
+    else
+      local keys = {}
+      for k, _ in pairs(val) do
+        keys[#keys + 1] = k
+      end
+      table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+      local parts = {}
+      for i = 1, #keys do
+        local k = keys[i]
+        parts[i] = _escape_str(tostring(k)) .. ":" .. _encode(val[k], stack)
+      end
+      res = "{" .. table.concat(parts, ",") .. "}"
+    end
+    stack[val] = nil
+    return res
+  end
+  error("Cannot JSON-encode value of type " .. t)
+end
+
+function M.encode(val)
+  return _encode(val, {})
+end
+
+function M.encode_array(tbl, n)
+  local stack = {}
+  local parts = {}
+  for i = 1, n do
+    parts[i] = _encode(tbl[i], stack)
+  end
+  return "[" .. table.concat(parts, ",") .. "]"
+end
+
+local function _utf8_char(cp)
+  if cp <= 0x7F then
+    return string.char(cp)
+  elseif cp <= 0x7FF then
+    return string.char(0xC0 + (cp >> 6), 0x80 + (cp & 0x3F))
+  elseif cp <= 0xFFFF then
+    return string.char(0xE0 + (cp >> 12), 0x80 + ((cp >> 6) & 0x3F), 0x80 + (cp & 0x3F))
+  else
+    return string.char(0xF0 + (cp >> 18), 0x80 + ((cp >> 12) & 0x3F), 0x80 + ((cp >> 6) & 0x3F), 0x80 + (cp & 0x3F))
+  end
+end
+
+function M.decode(str)
+  local pos = 1
+  local len = #str
+
+  local function skip_ws()
+    while pos <= len do
+      local b = str:byte(pos)
+      if b == 32 or b == 9 or b == 10 or b == 13 then
+        pos = pos + 1
+      else
+        break
+      end
+    end
+  end
+
+  local parse_val
+
+  local function parse_str()
+    pos = pos + 1 -- skip opening "
+    local out = {}
+    while pos <= len do
+      local ch = str:sub(pos, pos)
+      if ch == '"' then
+        pos = pos + 1
+        return table.concat(out)
+      elseif ch == "\\" then
+        pos = pos + 1
+        local esc = str:sub(pos, pos)
+        if esc == '"' or esc == "\\" or esc == "/" then
+          out[#out + 1] = esc
+          pos = pos + 1
+        elseif esc == "b" then out[#out + 1] = "\b"; pos = pos + 1
+        elseif esc == "f" then out[#out + 1] = "\f"; pos = pos + 1
+        elseif esc == "n" then out[#out + 1] = "\n"; pos = pos + 1
+        elseif esc == "r" then out[#out + 1] = "\r"; pos = pos + 1
+        elseif esc == "t" then out[#out + 1] = "\t"; pos = pos + 1
+        elseif esc == "u" then
+          local hex = str:sub(pos + 1, pos + 4)
+          local cp = tonumber(hex, 16)
+          if not cp then error("Invalid unicode escape") end
+          pos = pos + 5
+          if cp >= 0xD800 and cp <= 0xDBFF and str:sub(pos, pos + 1) == "\\u" then
+            local lo = tonumber(str:sub(pos + 2, pos + 5), 16)
+            if lo and lo >= 0xDC00 and lo <= 0xDFFF then
+              cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+              pos = pos + 6
+            end
+          end
+          out[#out + 1] = _utf8_char(cp)
+        else
+          error("Invalid escape \\" .. esc)
+        end
+      else
+        out[#out + 1] = ch
+        pos = pos + 1
+      end
+    end
+    error("Unterminated JSON string")
+  end
+
+  local function parse_num()
+    local s, e = str:find("^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
+    if not s then error("Invalid JSON number at " .. pos) end
+    local tok = str:sub(s, e)
+    pos = e + 1
+    if not tok:find("[%.eE]") then
+      local iv = math.tointeger(tok)
+      if iv ~= nil then return iv end
+    end
+    local nv = tonumber(tok)
+    if nv == nil then error("Invalid JSON number: " .. tok) end
+    return nv
+  end
+
+  local function parse_arr()
+    pos = pos + 1 -- skip [
+    local arr = {}
+    local n = 0
+    skip_ws()
+    if str:sub(pos, pos) == "]" then
+      pos = pos + 1
+      setmetatable(arr, ARR_MT)
+      return arr, 0
+    end
+    while true do
+      skip_ws()
+      local v = parse_val()
+      n = n + 1
+      arr[n] = v
+      skip_ws()
+      local ch = str:sub(pos, pos)
+      if ch == "]" then
+        pos = pos + 1
+        return arr, n
+      elseif ch == "," then
+        pos = pos + 1
+      else
+        error("Expected ',' or ']' in JSON array at " .. pos)
+      end
+    end
+  end
+
+  local function parse_obj()
+    pos = pos + 1 -- skip {
+    local obj = {}
+    local count = 0
+    skip_ws()
+    if str:sub(pos, pos) == "}" then
+      pos = pos + 1
+      setmetatable(obj, OBJ_MT)
+      return obj
+    end
+    while true do
+      skip_ws()
+      if str:sub(pos, pos) ~= '"' then error("Expected JSON object key at " .. pos) end
+      local k = parse_str()
+      skip_ws()
+      if str:sub(pos, pos) ~= ":" then error("Expected ':' in JSON object at " .. pos) end
+      pos = pos + 1
+      skip_ws()
+      obj[k] = parse_val()
+      count = count + 1
+      skip_ws()
+      local ch = str:sub(pos, pos)
+      if ch == "}" then
+        pos = pos + 1
+        if count == 0 then setmetatable(obj, OBJ_MT) end
+        return obj
+      elseif ch == "," then
+        pos = pos + 1
+      else
+        error("Expected ',' or '}' in JSON object at " .. pos)
+      end
+    end
+  end
+
+  parse_val = function()
+    skip_ws()
+    local ch = str:sub(pos, pos)
+    if ch == '"' then return parse_str() end
+    if ch == "[" then local a = parse_arr(); return a end
+    if ch == "{" then return parse_obj() end
+    if str:sub(pos, pos + 3) == "true" then pos = pos + 4; return true end
+    if str:sub(pos, pos + 4) == "false" then pos = pos + 5; return false end
+    if str:sub(pos, pos + 3) == "null" then pos = pos + 4; return nil end
+    return parse_num()
+  end
+
+  skip_ws()
+  if str:sub(pos, pos) == "[" then
+    return parse_arr()
+  end
+  return parse_val(), 1
+end
+
+return M
+""".strip() + "\n"
+
+
+LUA_HOST_MODULE = r"""
+local _json = dofile(os.getenv("TINKER_LUA_JSON_FILE"))
+local _req_fh = nil
+local _resp_fh = nil
+
+local function _init()
+  if _req_fh then return end
+  local rfd = os.getenv("TINKER_HOST_REQ_FD")
+  local pfd = os.getenv("TINKER_HOST_RESP_FD")
+  _req_fh = assert(io.open("/proc/self/fd/" .. rfd, "w"))
+  _req_fh:setvbuf("line")
+  _resp_fh = assert(io.open("/proc/self/fd/" .. pfd, "r"))
+end
+
+local function _rpc(op, args_tbl, args_n)
+  local tr = rawget(_G, "__tinker_lua_tr")
+  local prev = false
+  if tr and tr.pause then
+    prev = tr.pause()
+  end
+  local ok, result = pcall(function()
+    _init()
+    local payload = '{"op":' .. _json.encode(op) .. ',"args":' .. _json.encode_array(args_tbl, args_n) .. '}\n'
+    _req_fh:write(payload)
+    _req_fh:flush()
+    local line = _resp_fh:read("*l")
+    if not line then
+      error("Host RPC EOF on " .. tostring(op), 0)
+    end
+    local resp = _json.decode(line)
+    if resp.status == "rejected" then
+      local val = resp.value
+      local msg = (type(val) == "table" and val.message) or tostring(val)
+      error(msg, 0)
+    end
+    return resp.value
+  end)
+  if tr and tr.resume then
+    tr.resume(prev)
+  end
+  if not ok then
+    error(result, 2)
+  end
+  return result
+end
+
+local host = {}
+
+function host.env_get(key)
+  return _rpc("env.get", { tostring(key) }, 1)
+end
+
+function host.fs_read_text(path)
+  return _rpc("fs.readText", { tostring(path) }, 1)
+end
+
+function host.fs_write_text(path, text)
+  return _rpc("fs.writeText", { tostring(path), tostring(text) }, 2)
+end
+
+function host.fs_exists(path)
+  local v = _rpc("fs.exists", { tostring(path) }, 1)
+  return v == true
+end
+
+function host.kv_get(key)
+  return _rpc("kv.get", { tostring(key) }, 1)
+end
+
+function host.kv_set(key, val)
+  return _rpc("kv.set", { tostring(key), val }, 2)
+end
+
+function host.http_request(method, url, body)
+  local req = { method = tostring(method), url = tostring(url) }
+  if body ~= nil then
+    req.body = body
+  end
+  return _rpc("http.request", { req }, 1)
+end
+
+function host.http_get(url)
+  return host.http_request("GET", url)
+end
+
+_G.host = host
+return host
+""".strip() + "\n"
+
+
+LUA_FUNCTION_HARNESS = r"""
+package.path = "./?.lua;./?/init.lua;./lib/?.lua;./src/?.lua;" .. package.path
+local _json = dofile(os.getenv("TINKER_LUA_JSON_FILE"))
+local _host_file = os.getenv("TINKER_LUA_HOST_FILE")
+if _host_file and _host_file ~= "" then
+  dofile(_host_file)
+end
+local _trace_mod_file = os.getenv("TINKER_LUA_TRACE_FILE")
+local _tr = nil
+if _trace_mod_file and _trace_mod_file ~= "" then
+  _tr = dofile(_trace_mod_file)
+  _G.__tinker_lua_tr = _tr
+end
+
+local _afh = assert(io.open(os.getenv("TINKER_LUA_ARGS_FILE"), "r"))
+local _args_raw = _afh:read("*a")
+_afh:close()
+local _args, _args_n = _json.decode(_args_raw)
+
+local _entry_file = os.getenv("TINKER_LUA_ENTRY_FILE")
+local _entry_name = os.getenv("TINKER_LUA_ENTRY_FN")
+local _sandbox_prefix = os.getenv("TINKER_LUA_SANDBOX_DIR") or ""
+
+local function _sanitize_err(err)
+  local s = tostring(err)
+  if _sandbox_prefix ~= "" then
+    local esc = _sandbox_prefix:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+    s = s:gsub(esc .. "/", "")
+  end
+  return s
+end
+
+local _mod_ret = dofile(_entry_file)
+
+local function _resolve_fn(name)
+  if type(_mod_ret) == "table" and type(_mod_ret[name]) == "function" then
+    return _mod_ret[name]
+  end
+  local cur = _G
+  for seg in name:gmatch("[^%.]+") do
+    if type(cur) ~= "table" then return nil end
+    cur = cur[seg]
+  end
+  if type(cur) == "function" then return cur end
+  return nil
+end
+
+local _fn = _resolve_fn(_entry_name)
+if not _fn then
+  error("Entry function not found: " .. tostring(_entry_name))
+end
+
+if _tr then
+  _tr.enable()
+end
+
+local _ok, _res = xpcall(function()
+  return _fn(table.unpack(_args, 1, _args_n))
+end, _sanitize_err)
+
+if _tr then
+  _tr.close()
+end
+
+local _out_json
+if _ok then
+  _out_json = '{"kind":"return","arguments":' .. _json.encode_array(_args, _args_n) .. ',"value":' .. _json.encode(_res) .. '}'
+else
+  _out_json = '{"kind":"throw","arguments":' .. _json.encode_array(_args, _args_n) .. ',"value":{"name":"LuaError","message":' .. _json.encode(_res) .. '}}'
+end
+
+local _rfh = assert(io.open(os.getenv("TINKER_LUA_RESULT_FILE"), "w"))
+_rfh:write(_out_json)
+_rfh:close()
+""".strip() + "\n"
+
+
+LUA_CLI_HARNESS = r"""
+package.path = "./?.lua;./?/init.lua;./lib/?.lua;./src/?.lua;" .. package.path
+local _host_file = os.getenv("TINKER_LUA_HOST_FILE")
+if _host_file and _host_file ~= "" then
+  dofile(_host_file)
+end
+local _trace_mod_file = os.getenv("TINKER_LUA_TRACE_FILE")
+local _tr = nil
+if _trace_mod_file and _trace_mod_file ~= "" then
+  _tr = dofile(_trace_mod_file)
+  _G.__tinker_lua_tr = _tr
+end
+
+local _entry_file = os.getenv("TINKER_LUA_ENTRY_FILE")
+local _new_arg = { [0] = _entry_file }
+for i = 1, #arg do
+  _new_arg[i] = arg[i]
+end
+_G.arg = _new_arg
+
+local _orig_exit = os.exit
+if _tr then
+  os.exit = function(code, close)
+    _tr.close()
+    return _orig_exit(code, close)
+  end
+  _tr.enable()
+end
+
+local _guard <close> = setmetatable({}, {
+  __close = function()
+    if _tr then
+      _tr.close()
+    end
+  end
+})
+
+dofile(_entry_file)
+""".strip() + "\n"
+
+
+def _execute_lua_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    lua_bin = _resolve_lua_bin()
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    execution_kind = prepared["executionKind"]
+    world_mode = prepared["worldMode"]
+    sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
+    uses_rpc = _uses_host_rpc(sources, "lua")
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+    init_world = prepared.get("initialWorld") or {}
+    init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in (init_world.get("fs") or {}).items()}
+    init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
+
+    with tempfile.TemporaryDirectory(prefix="tinker-lua-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        json_file = meta_dir / "__tinker_lua_json.lua"
+        json_file.write_text(LUA_JSON_MODULE, encoding="utf-8")
+        host_file = meta_dir / "__tinker_lua_host.lua"
+        if uses_rpc:
+            host_file.write_text(LUA_HOST_MODULE, encoding="utf-8")
+        trace_mod_file = meta_dir / "__tinker_lua_trace.lua"
+        if instrument:
+            trace_mod_file.write_text(LUA_TRACE_MODULE, encoding="utf-8")
+
+        fn_harness = meta_dir / "__tinker_lua_harness.lua"
+        cli_harness = meta_dir / "__tinker_lua_cli_harness.lua"
+        if execution_kind == "function":
+            fn_harness.write_text(LUA_FUNCTION_HARNESS, encoding="utf-8")
+        elif instrument or uses_rpc:
+            cli_harness.write_text(LUA_CLI_HARNESS, encoding="utf-8")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+            if multifile:
+                for rel, content in prepared["files"].items():
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text(content, encoding="utf-8")
+                entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
+            else:
+                entry_rel = "solution.lua"
+                (sandbox_dir / entry_rel).write_text(prepared["source"], encoding="utf-8")
+
+            if execution_kind == "cli" and world_mode == "scripted" and init_fs:
+                for rel, content in init_fs.items():
+                    fp = sandbox_dir / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(content, encoding="utf-8")
+
+            trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+
+            extra_env: dict[str, str] = {
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "LUA_PATH": "./?.lua;./?/init.lua;./lib/?.lua;./src/?.lua;;",
+            }
+            if execution_kind == "cli" and world_mode == "scripted" and init_env:
+                extra_env.update(init_env)
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+
+            res_file: Path | None = None
+            if execution_kind == "function":
+                args_file = meta_dir / f"args_{run_idx}.json"
+                res_file = meta_dir / f"res_{run_idx}.json"
+                if res_file.exists():
+                    res_file.unlink()
+                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                extra_env["TINKER_LUA_JSON_FILE"] = str(json_file)
+                if uses_rpc:
+                    extra_env["TINKER_LUA_HOST_FILE"] = str(host_file)
+                if instrument:
+                    extra_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
+                extra_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
+                extra_env["TINKER_LUA_ENTRY_FN"] = str(prepared["entry"])
+                extra_env["TINKER_LUA_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_LUA_RESULT_FILE"] = str(res_file)
+                extra_env["TINKER_LUA_SANDBOX_DIR"] = str(sandbox_dir)
+                cmd = [lua_bin, str(fn_harness)]
+            else:
+                if instrument or uses_rpc:
+                    extra_env["TINKER_LUA_JSON_FILE"] = str(json_file)
+                    if uses_rpc:
+                        extra_env["TINKER_LUA_HOST_FILE"] = str(host_file)
+                    if instrument:
+                        extra_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
+                    extra_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
+                    cmd = [lua_bin, str(cli_harness), *argv]
+                else:
+                    cmd = [lua_bin, entry_rel, *argv]
+
+            broker = _HostRpcBroker(
+                world_mode=world_mode,
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+
+            if uses_rpc:
+                proc = _run_binary_with_rpc(
+                    cmd,
+                    cwd=sandbox_dir,
+                    stdin_text=stdin_text,
+                    timeout_s=timeout_s,
+                    extra_env=extra_env,
+                    broker=broker,
+                )
+            else:
+                env = {**os.environ, **extra_env}
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"Lua execution timed out after {timeout_s:g}s")
+
+            if execution_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                assert res_file is not None
+                if proc.returncode != 0 or not res_file.exists():
+                    raise RuntimeError(
+                        f"Lua execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                    )
+                payload = json.loads(res_file.read_text(encoding="utf-8"))
+                out_kind = payload.get("kind")
+                _demand(out_kind in ("return", "throw"), f"Invalid Lua harness outcome kind: {out_kind!r}")
+                out_args = decode_readable(payload.get("arguments")) if "arguments" in payload else copy.deepcopy(prepared["args"])
+                out_val = decode_readable(payload.get("value"))
+                outcome = {
+                    "kind": out_kind,
+                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                }
+
+            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Lua outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Lua effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Lua world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# jq 1.8.1 Native Standalone Execution & Pipeline-Stage Semantic Tracer
+# ---------------------------------------------------------------------------
+
+_JQ_TWO_ARG_OPTS = frozenset({"--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile"})
+_JQ_ONE_ARG_OPTS = frozenset({"-L", "--library-path", "--indent"})
+
+
+def _split_jq_argv(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split jq CLI argv into leading flags (before `-f`) and trailing args (files / `--args`)."""
+    leading: list[str] = []
+    trailing: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok in ("--", "--args", "--jsonargs"):
+            trailing.extend(argv[i:])
+            break
+        if tok in _JQ_TWO_ARG_OPTS:
+            leading.extend(argv[i : min(n, i + 3)])
+            i += 3
+        elif tok in _JQ_ONE_ARG_OPTS:
+            leading.extend(argv[i : min(n, i + 2)])
+            i += 2
+        elif tok.startswith("-") and tok != "-":
+            leading.append(tok)
+            i += 1
+        else:
+            trailing.extend(argv[i:])
+            break
+    return leading, trailing
+
+
+def _execute_jq_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    jq_bin = _resolve_jq_bin()
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    world_mode = prepared["worldMode"]
+    init_world = prepared.get("initialWorld") or {}
+    init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in (init_world.get("fs") or {}).items()}
+    init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+    leading_opts, trailing_args = _split_jq_argv(argv)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-jq-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            tmp_dir = root_dir / f"tmp_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+
+            script_rel_paths: set[str] = set()
+            lib_dirs: list[Path] = []
+            if multifile:
+                entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
+                seen_dirs: set[Path] = set()
+                for rel, content in sorted(prepared["files"].items()):
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    script_rel_paths.add(norm_rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    is_lib = norm_rel != entry_rel
+                    src_text = (
+                        instrument_jq_source(content, is_library=is_lib)
+                        if (instrument and norm_rel.endswith(".jq"))
+                        else content
+                    )
+                    sp.write_text(src_text, encoding="utf-8")
+                    if norm_rel.endswith(".jq") and sp.parent not in seen_dirs:
+                        seen_dirs.add(sp.parent)
+                        lib_dirs.append(sp.parent)
+                if sandbox_dir not in seen_dirs:
+                    lib_dirs.insert(0, sandbox_dir)
+                entry_path = sandbox_dir / entry_rel
+            else:
+                src_text = instrument_jq_source(prepared["source"], is_library=False) if instrument else prepared["source"]
+                entry_path = meta_dir / f"main_{run_idx}.jq"
+                entry_path.write_text(src_text, encoding="utf-8")
+
+            for rel, content in init_fs.items():
+                fp = sandbox_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+
+            cmd: list[str] = [jq_bin, *leading_opts]
+            for ld in lib_dirs:
+                cmd.extend(["-L", str(ld)])
+            cmd.extend(["-f", str(entry_path)])
+            if trailing_args:
+                cmd.extend(trailing_args)
+
+            env: dict[str, str] = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "HOME": str(sandbox_dir),
+                "TMPDIR": str(tmp_dir),
+            }
+            env.update(init_env)
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(sandbox_dir),
+                    input=stdin_text,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"jq execution timed out after {timeout_s:g}s")
+
+            if instrument:
+                raw_trace, clean_stderr = extract_jq_trace_and_stderr(proc.stderr)
+            else:
+                raw_trace, clean_stderr = "", proc.stderr
+
+            final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
+            outcome: dict[str, Any] = {
+                "kind": "cli",
+                "exitCode": int(proc.returncode),
+                "stdout": proc.stdout,
+                "stderr": clean_stderr,
+            }
+
+            effects: list[dict[str, Any]] = []
+            recorded_calls: list[dict[str, Any]] = []
+            final_world: dict[str, Any] | None = None
+            if world_mode == "stateful":
+                call_seq = 0
+
+                def _rec_jq_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
+                    nonlocal call_seq
+                    cid = call_seq
+                    call_seq += 1
+                    ag = describe_graph(c_args)
+                    effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+                    effects.append({
+                        "kind": "settlement",
+                        "call": cid,
+                        "operation": op,
+                        "status": "fulfilled",
+                        "result": describe_graph([c_val], allow_exceptions=True),
+                    })
+                    recorded_calls.append({
+                        "operation": op,
+                        "arguments": copy.deepcopy(c_args),
+                        "argumentGraph": ag,
+                        "status": "fulfilled",
+                        "result": copy.deepcopy(c_val),
+                    })
+
+                num_reads = 0
+                for ek in sorted(init_env.keys()):
+                    _rec_jq_world_call("env.get", [ek], init_env[ek])
+                    num_reads += 1
+                for fp_rel in sorted(init_fs.keys()):
+                    _rec_jq_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
+                    num_reads += 1
+                final_world = {"fs": final_fs}
+                if instrument and num_reads > 0 and raw_trace:
+                    raw_trace = ('{"ev":"turn_split"}\n' * num_reads) + raw_trace
+
+            cur = {
+                "outcome": outcome,
+                "effects": effects,
+                "recordedCalls": recorded_calls,
+                "finalWorld": final_world,
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic jq outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic jq effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic jq world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
     lang = prepared["language"]
     if lang == "java":
@@ -4760,6 +5670,10 @@ def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2
         return _execute_tcl_native(prepared, instrument=instrument, runs=runs)
     if lang == "awk":
         return _execute_awk_native(prepared, instrument=instrument, runs=runs)
+    if lang == "lua":
+        return _execute_lua_native(prepared, instrument=instrument, runs=runs)
+    if lang == "jq":
+        return _execute_jq_native(prepared, instrument=instrument, runs=runs)
     raise ValueError(f"Unsupported language: {lang!r}")
 
 
@@ -5560,7 +6474,15 @@ def export_multilang_example(
                 else (
                     "native-awk-semantic-compact"
                     if lang == "awk"
-                    else f"native-{lang}-semantic-block-compact"
+                    else (
+                        "native-lua-sethook-compact"
+                        if lang == "lua"
+                        else (
+                            "native-jq-pipeline-compact"
+                            if lang == "jq"
+                            else f"native-{lang}-semantic-block-compact"
+                        )
+                    )
                 )
             )
         ),
