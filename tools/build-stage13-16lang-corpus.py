@@ -459,11 +459,11 @@ def build_or_audit_stage13_16lang(
 
     for r in records:
         if r["base_split"] in ("val", "validation"):
-            r["final_split"] = "val"
+            r["final_split"] = "validation"
             r["val_slice"] = "core_260"
             val_comps.add(r["component"])
         elif r["component"] in polyglot_val_comps:
-            r["final_split"] = "val"
+            r["final_split"] = "validation"
             r["val_slice"] = "polyglot_v1"
             polyglot_val_ids.add(r["id"])
             val_comps.add(r["component"])
