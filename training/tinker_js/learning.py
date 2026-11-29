@@ -687,12 +687,16 @@ DIFFICULTY_SAMPLING_DEFAULTS: dict[str, Any] = {
     "easy_ll_threshold": -0.05,
     "easy_token_threshold": 900,
     "tool_turn_boost": 1.8,
+    "polyglot_boost": 1.0,
+    "handover_boost": 1.0,
+    "cli_stateful_boost": 1.0,
 }
 
 
 def difficulty_weight(row: dict, config: dict, state: dict) -> float:
     ds = {**DIFFICULTY_SAMPLING_DEFAULTS, **(config.get("difficulty_sampling") or {})}
     meta = task_metadata(row)
+    task = row.get("task") if isinstance(row.get("task"), dict) else {}
     features = set(meta.get("features", []))
     ext_calls = meta.get("externalCalls", 0)
     weight = 1.0
@@ -704,6 +708,14 @@ def difficulty_weight(row: dict, config: dict, state: dict) -> float:
         weight *= float(ds["tier5_boost"])
     if "longer-execution" in features:
         weight *= float(ds["long_boost"])
+    lang = str(task.get("language") or row.get("language") or meta.get("language") or "").lower()
+    if lang and lang not in ("js", "javascript", "ts", "typescript", "py", "python"):
+        weight *= float(ds["polyglot_boost"])
+    if bool(task.get("enableHandover")) or "handover" in features or "context-handover" in features:
+        weight *= float(ds["handover_boost"])
+    if (task.get("executionKind") == "cli" or task.get("worldMode") == "stateful"
+            or "cli" in features or "stateful-world" in features):
+        weight *= float(ds["cli_stateful_boost"])
     stats_table = state.setdefault("task_difficulty", {})
     stats = stats_table.get(row["id"])
     if isinstance(stats, dict) and stats.get("visits", 0) > 0:

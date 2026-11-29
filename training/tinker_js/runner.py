@@ -449,7 +449,8 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
         raise ValueError(f"difficulty_sampling has unsupported fields: {sorted(unknown_ds)}")
     ds = {**DEFAULTS["difficulty_sampling"], **ds}
     for name in ("effectful_boost", "unit_test_boost", "tier5_boost", "long_boost",
-                 "hard_weight", "easy_weight", "tool_turn_boost", "easy_token_threshold"):
+                 "hard_weight", "easy_weight", "tool_turn_boost", "easy_token_threshold",
+                 "polyglot_boost", "handover_boost", "cli_stateful_boost"):
         value = ds[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"difficulty_sampling.{name} must be finite and positive")
