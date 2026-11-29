@@ -241,22 +241,21 @@ def _export_with_live_handover(
                 raise RuntimeError(f"Unexpected early done at phase1 code.load: {r1}")
             msgs.extend(copy.deepcopy(r1["messages"]))
 
-        # Partition recorded calls into prefix reads, http calls, suffix writes
+        # Preserve exact chronological strace+HTTP order across the handover boundary
         rec_calls = prepared["fixture"]["calls"]
         prefix_reads: list[dict[str, Any]] = []
-        http_calls: list[dict[str, Any]] = []
-        suffix_writes: list[dict[str, Any]] = []
-        seen_non_read = False
-        for c in rec_calls:
-            op = c["operation"]
-            if op in ("env.get", "fs.readText", "fs.exists") and not seen_non_read:
-                prefix_reads.append(c)
-            elif op == "http.request":
-                seen_non_read = True
-                http_calls.append(c)
-            else:
-                seen_non_read = True
-                suffix_writes.append(c)
+        idx_split = 0
+        while idx_split < len(rec_calls) and rec_calls[idx_split]["operation"] in (
+            "env.get",
+            "fs.readText",
+            "fs.readdir",
+            "fs.exists",
+        ):
+            prefix_reads.append(rec_calls[idx_split])
+            idx_split += 1
+        rest_calls = rec_calls[idx_split:]
+        pre_calls = rest_calls[:1]
+        post_calls = rest_calls[1:]
 
         # Turn 2: parallel initial env.get + fs.readText reads
         if prefix_reads:
@@ -274,26 +273,30 @@ def _export_with_live_handover(
                 raise RuntimeError(f"Unexpected early done at prefix reads: {r2}")
             msgs.extend(copy.deepcopy(r2["messages"]))
 
-        # Turn 3: first HTTP call before handover (if any)
-        pre_http = http_calls[:1]
-        post_http = http_calls[1:]
-        for hc in pre_http:
+        # Turn 3: first chronological post-read side effect before handover (if any)
+        def _describe_call(c: dict[str, Any]) -> str:
+            op = c["operation"]
+            if op == "http.request" and c["arguments"] and isinstance(c["arguments"][0], dict):
+                return f"native HTTP request {c['arguments'][0].get('method','GET')} {c['arguments'][0].get('url','')}"
+            return f"sandbox world call {op}({c['arguments'][0] if c['arguments'] else ''})"
+
+        for pc in pre_calls:
             th = _tc_msg(
-                [(next_cid("http"), hc["operation"], {"arguments": encode_readable(hc["arguments"])})],
-                f"Execute initial native HTTP request {hc['arguments'][0].get('method','GET')} {hc['arguments'][0].get('url','')}.",
+                [(next_cid("io"), pc["operation"], {"arguments": encode_readable(pc["arguments"])})],
+                f"Execute initial {_describe_call(pc)}.",
             )
             msgs.append(th)
             rh = session.step(_step_from_msg(th), 30)
             if rh.get("done"):
-                raise RuntimeError(f"Unexpected early done at pre-handover http: {rh}")
+                raise RuntimeError(f"Unexpected early done at pre-handover call: {rh}")
             msgs.extend(copy.deepcopy(rh["messages"]))
 
         # Turn 4: context.handover compacting Phase 1 and preloading Phase 2 modules
         ho_state_lines = [
             f"Entry: {prepared['entry']} in {entry_file}; argv={json_compact(prepared.get('argv') or [])}.",
-            f"Completed initial reads={len(prefix_reads)}, pre-handover HTTP calls={len(pre_http)}.",
+            f"Completed initial reads={len(prefix_reads)}, pre-handover side effects={len(pre_calls)}.",
             handover_summary or f"Phase 1 modules ({', '.join(phase1_files)}) analyzed; continue with Phase 2 modules ({', '.join(phase2_files)}).",
-            "Next: complete remaining HTTP calls, apply sandbox filesystem writes/deletes, and emit exact final CLI completion.",
+            "Next: complete remaining chronological HTTP and sandbox filesystem operations, and emit exact final completion.",
         ]
         ho_payload = {
             "state": "\n".join(ho_state_lines),
@@ -311,32 +314,19 @@ def _export_with_live_handover(
         msgs.extend(copy.deepcopy(rho["messages"]))
         msgs.append(copy.deepcopy(rho["compactedMessages"][-1]))
 
-        # Turn 5+: remaining HTTP calls
+        # Turn 5+: remaining chronological calls in exact strace+HTTP order
         tok = 50
-        for hc in post_http:
+        for rc in post_calls:
             tok += 10
             th2 = _tc_msg(
-                [(next_cid("http"), hc["operation"], {"arguments": encode_readable(hc["arguments"])})],
-                f"Execute follow-up native HTTP request {hc['arguments'][0].get('method','GET')} {hc['arguments'][0].get('url','')}.",
+                [(next_cid("io"), rc["operation"], {"arguments": encode_readable(rc["arguments"])})],
+                f"Execute follow-up {_describe_call(rc)}.",
             )
             msgs.append(th2)
             rh2 = session.step(_step_from_msg(th2), tok)
             if rh2.get("done"):
-                raise RuntimeError(f"Unexpected early done at post-handover http: {rh2}")
+                raise RuntimeError(f"Unexpected early done at post-handover call: {rh2}")
             msgs.extend(copy.deepcopy(rh2["messages"]))
-
-        # Turn N-1: sandbox filesystem mutations (fs.writeText / fs.unlink)
-        for wc in suffix_writes:
-            tok += 10
-            tw = _tc_msg(
-                [(next_cid("fs"), wc["operation"], {"arguments": encode_readable(wc["arguments"])})],
-                f"Apply verified sandbox filesystem mutation {wc['operation']}({wc['arguments'][0]}).",
-            )
-            msgs.append(tw)
-            rw = session.step(_step_from_msg(tw), tok)
-            if rw.get("done"):
-                raise RuntimeError(f"Unexpected early done at fs mutation: {rw}")
-            msgs.extend(copy.deepcopy(rw["messages"]))
 
         # Turn N: final completion
         tok += 10

@@ -98,6 +98,7 @@ OPERATION_ALIASES: dict[str, str] = {
     "fs_exists": "fs.exists",
     "fs_listdir": "fs.readdir",
     "fs.listdir": "fs.readdir",
+    "fs.listDir": "fs.readdir",
     "fs_stat": "fs.stat",
     "fs_read_bytes": "fs.readBytes",
     "fs_write_bytes": "fs.writeBytes",

@@ -1119,6 +1119,10 @@ def parse_bash_raw_trace_to_jsonl(raw_tsv: str) -> str:
     for line in raw_tsv.splitlines():
         if not line.strip():
             continue
+        if line.strip() == '{"ev":"turn_split"}':
+            _flush_cmd()
+            events.append({"ev": "turn_split"})
+            continue
         parts = line.split("\t", 3)
         if len(parts) != 4:
             continue

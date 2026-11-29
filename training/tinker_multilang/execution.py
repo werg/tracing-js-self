@@ -19,6 +19,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
@@ -383,11 +384,11 @@ def _build_multilang_system_prompt(
                 "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
             )
     if real_io and not uses_host_rpc and any(
-        op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "fs.unlink", "http.request")
+        op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "fs.unlink", "fs.readdir", "http.request")
     ):
         extra.append(
-            "- Real stdlib I/O mappings: native environment reads -> env.get([key]), native sandbox file reads/checks/writes/deletes -> "
-            'fs.readText([path]) / fs.exists([path]) / fs.writeText([path,text]) / fs.unlink([path]), and native HTTP calls -> '
+            "- Real stdlib I/O mappings: native environment reads -> env.get([key]), native sandbox file reads/checks/listings/writes/deletes -> "
+            'fs.readText([path]) / fs.exists([path]) / fs.readdir([dir]) / fs.writeText([path,text]) / fs.unlink([path]), and native HTTP calls -> '
             'http.request([{"method":m,"url":u,"headers"?:h,"body"?:b}]).'
         )
     elif language not in ("bash", "awk", "jq") and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
@@ -558,6 +559,8 @@ def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
             tools.update(("fs.exists", "fs.readText", "fs.writeText"))
             if language in ("bash", "awk", "jq") or real_io:
                 tools.add("fs.unlink")
+            if real_io:
+                tools.add("fs.readdir")
         if "kv" in iw or "kv" in ew:
             tools.update(("kv.get", "kv.set"))
         if "env" in iw:
@@ -1319,6 +1322,7 @@ class _RecordingHttpProxy:
         body_text: str,
     ) -> tuple[int, dict[str, str], str]:
         with self._lock:
+            ts = time.time()
             self._emit_turn_split()
             norm_path = self.normalize_text(raw_path)
             norm_body = self.normalize_text(body_text)
@@ -1355,6 +1359,7 @@ class _RecordingHttpProxy:
                 "argumentGraph": describe_graph(arg_list),
                 "status": "fulfilled",
                 "result": resp_obj,
+                "_ts": ts,
             })
             return status, resp_headers, resp_body
 
@@ -1376,8 +1381,393 @@ def _normalize_nested_strings(value: Any, fn: Any) -> Any:
     return value
 
 
+_STRACE_TRACE_EXPR = (
+    "openat,openat2,creat,unlinkat,unlink,renameat,renameat2,rename,"
+    "mkdirat,mkdir,getdents64,execve,chdir,fchdir"
+)
+_STRACE_LINE_RE = re.compile(r"^(?:\[pid\s+(\d+)\]|(\d+))\s+(\d+\.\d+)\s+(.*)$")
+_STRACE_UNFINISHED_RE = re.compile(r"^([a-zA-Z0-9_]+)\((.*)\s+<unfinished\s+\.\.\.>$")
+_STRACE_RESUMED_RE = re.compile(r"^<\.\.\.\s+([a-zA-Z0-9_]+)\s+resumed>(.*)$")
+_STRACE_COMPLETE_RE = re.compile(r"^([a-zA-Z0-9_]+)\((.*)\)\s+=\s+([^\s]+)(?:\s+.*)?$")
+_STRACE_HARNESS_BASENAME_RE = re.compile(r"^(?:trace_\d+\.(?:jsonl|tsv)|args_\d+\.json|res(?:ult)?_\d+\.json|__tinker_.*)$")
+_STRACE_WRITE_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND")
+_STRACE_READ_OPS = frozenset({"env.get", "fs.readText", "fs.readdir", "fs.exists"})
+
+
+def _unescape_strace_string(raw: str) -> str:
+    """Decode a double-quoted C-escaped strace string literal (without outer quotes)."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt == "n":
+            out.append("\n")
+            i += 2
+        elif nxt == "r":
+            out.append("\r")
+            i += 2
+        elif nxt == "t":
+            out.append("\t")
+            i += 2
+        elif nxt == "\\":
+            out.append("\\")
+            i += 2
+        elif nxt == '"':
+            out.append('"')
+            i += 2
+        elif nxt == "x" and i + 3 < n:
+            try:
+                out.append(chr(int(raw[i + 2 : i + 4], 16)))
+                i += 4
+                continue
+            except ValueError:
+                out.append(nxt)
+                i += 2
+        elif nxt in "01234567":
+            j = i + 1
+            while j < min(n, i + 4) and raw[j] in "01234567":
+                j += 1
+            try:
+                out.append(chr(int(raw[i + 1 : j], 8)))
+                i = j
+                continue
+            except ValueError:
+                out.append(nxt)
+                i += 2
+        else:
+            out.append(nxt)
+            i += 2
+    return "".join(out)
+
+
+def _split_strace_args(arg_str: str) -> list[str]:
+    """Split top-level comma-separated strace syscall arguments respecting quotes/brackets."""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    in_quote = False
+    escaped = False
+    for ch in arg_str:
+        if in_quote:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quote = False
+            continue
+        if ch == '"':
+            in_quote = True
+            buf.append(ch)
+        elif ch in "([{":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _extract_strace_quoted(arg: str) -> str | None:
+    s = arg.strip()
+    if not s.startswith('"'):
+        return None
+    # Handle optional trailing `...` on truncated strings
+    if s.endswith('"...'):
+        s = s[:-3]
+    if len(s) >= 2 and s.endswith('"'):
+        return _unescape_strace_string(s[1:-1])
+    return None
+
+
+def _parse_strace_log(
+    log_path: Path,
+    *,
+    sandbox_dir: Path,
+    ignore_rel_paths: set[str],
+    allow_root_readdir: bool = False,
+) -> tuple[list[tuple[float, str, str]], list[dict[str, Any]]]:
+    """Parse a `strace -f -qq -ttt -T` log into chronological sandbox FS events & child execs.
+
+    Returns ``(fs_events, child_execs)`` where each FS event is ``(ts, kind, sandbox_rel_path)``
+    with ``kind`` in ``{"read", "write", "unlink", "readdir"}``.
+    """
+    if not log_path.is_file():
+        return [], []
+
+    sandbox_root = os.path.realpath(str(sandbox_dir))
+    sandbox_prefix = sandbox_root.rstrip("/") + "/"
+    pid_cwd: dict[int, str] = {}
+    pid_dir_fds: dict[tuple[int, int], str] = {}
+    emitted_dir_fds: set[tuple[int, int]] = set()
+    pending: dict[tuple[int, str], tuple[float, str]] = {}
+
+    fs_events: list[tuple[float, str, str]] = []
+    child_execs: list[dict[str, Any]] = []
+    seen_root_exec = False
+
+    def _resolve_abs(pid: int, dirfd_token: str | None, raw_path: str) -> str | None:
+        if not raw_path or "\x00" in raw_path:
+            return None
+        if raw_path.startswith("/"):
+            return os.path.normpath(raw_path)
+        base = pid_cwd.get(pid, sandbox_root)
+        if dirfd_token and dirfd_token != "AT_FDCWD":
+            # strace may render dirfd as `3</path/to/dir>` or `3`
+            fd_num_str = dirfd_token.split("<", 1)[0].strip()
+            if fd_num_str.isdigit():
+                mapped = pid_dir_fds.get((pid, int(fd_num_str)))
+                if mapped:
+                    base = mapped
+                elif "<" in dirfd_token and dirfd_token.endswith(">"):
+                    base = dirfd_token.split("<", 1)[1][:-1]
+        return os.path.normpath(os.path.join(base, raw_path))
+
+    def _to_sandbox_rel(abs_path: str | None, *, allow_root: bool = False) -> str | None:
+        if not abs_path:
+            return None
+        if abs_path == sandbox_root:
+            return "." if allow_root else None
+        if not abs_path.startswith(sandbox_prefix):
+            return None
+        rel = abs_path[len(sandbox_prefix) :]
+        if not rel or rel == ".":
+            return "." if allow_root else None
+        if rel in ignore_rel_paths:
+            return None
+        base_name = rel.rsplit("/", 1)[-1]
+        if _STRACE_HARNESS_BASENAME_RE.match(base_name):
+            return None
+        return rel
+
+    def _process_syscall(pid: int, ts: float, name: str, arg_str: str, ret_token: str) -> None:
+        nonlocal seen_root_exec
+        try:
+            ret_val = int(ret_token, 0)
+        except ValueError:
+            return
+        if ret_val < 0:
+            return
+
+        args = _split_strace_args(arg_str)
+        if name == "chdir" and len(args) >= 1:
+            p = _extract_strace_quoted(args[0])
+            resolved = _resolve_abs(pid, "AT_FDCWD", p or "")
+            if resolved:
+                pid_cwd[pid] = resolved
+            return
+        if name == "fchdir" and len(args) >= 1:
+            fd_tok = args[0].split("<", 1)[0].strip()
+            if fd_tok.isdigit() and (pid, int(fd_tok)) in pid_dir_fds:
+                pid_cwd[pid] = pid_dir_fds[(pid, int(fd_tok))]
+            return
+        if name == "execve":
+            if not seen_root_exec:
+                seen_root_exec = True
+                return
+            exe = _extract_strace_quoted(args[0]) if args else None
+            if exe:
+                child_execs.append({"ts": ts, "pid": pid, "exe": exe})
+            return
+        if name in ("openat", "openat2", "creat"):
+            if name == "creat":
+                if len(args) < 1:
+                    return
+                dirfd = "AT_FDCWD"
+                raw_path = _extract_strace_quoted(args[0])
+                flags_str = "O_WRONLY|O_CREAT|O_TRUNC"
+            elif name == "openat2":
+                if len(args) < 3:
+                    return
+                dirfd = args[0]
+                raw_path = _extract_strace_quoted(args[1])
+                flags_str = args[2]
+            else:
+                if len(args) < 3:
+                    return
+                dirfd = args[0]
+                raw_path = _extract_strace_quoted(args[1])
+                flags_str = args[2]
+            if not raw_path:
+                return
+            abs_p = _resolve_abs(pid, dirfd, raw_path)
+            if "O_DIRECTORY" in flags_str or "O_PATH" in flags_str:
+                if abs_p:
+                    pid_dir_fds[(pid, ret_val)] = abs_p
+                    emitted_dir_fds.discard((pid, ret_val))
+                return
+            # Non-directory open overwrites any prior dir fd tracking on this slot
+            pid_dir_fds.pop((pid, ret_val), None)
+            emitted_dir_fds.discard((pid, ret_val))
+            rel = _to_sandbox_rel(abs_p, allow_root=False)
+            if rel is None:
+                return
+            is_write = any(fl in flags_str for fl in _STRACE_WRITE_FLAGS)
+            if is_write:
+                fs_events.append((ts, "write", rel))
+            else:
+                fs_events.append((ts, "read", rel))
+            return
+        if name == "getdents64" and ret_val > 0 and len(args) >= 1:
+            fd_tok = args[0].split("<", 1)[0].strip()
+            if not fd_tok.isdigit():
+                return
+            key = (pid, int(fd_tok))
+            if key in emitted_dir_fds:
+                return
+            abs_dir = pid_dir_fds.get(key)
+            rel_dir = _to_sandbox_rel(abs_dir, allow_root=allow_root_readdir)
+            if rel_dir is not None:
+                emitted_dir_fds.add(key)
+                fs_events.append((ts, "readdir", rel_dir))
+            return
+        if name == "unlink" and len(args) >= 1:
+            raw_path = _extract_strace_quoted(args[0])
+            rel = _to_sandbox_rel(_resolve_abs(pid, "AT_FDCWD", raw_path or ""), allow_root=False)
+            if rel is not None:
+                fs_events.append((ts, "unlink", rel))
+            return
+        if name == "unlinkat" and len(args) >= 3:
+            if "AT_REMOVEDIR" in args[2]:
+                return
+            raw_path = _extract_strace_quoted(args[1])
+            rel = _to_sandbox_rel(_resolve_abs(pid, args[0], raw_path or ""), allow_root=False)
+            if rel is not None:
+                fs_events.append((ts, "unlink", rel))
+            return
+        if name == "rename" and len(args) >= 2:
+            old_p = _extract_strace_quoted(args[0])
+            new_p = _extract_strace_quoted(args[1])
+            old_rel = _to_sandbox_rel(_resolve_abs(pid, "AT_FDCWD", old_p or ""), allow_root=False)
+            new_rel = _to_sandbox_rel(_resolve_abs(pid, "AT_FDCWD", new_p or ""), allow_root=False)
+            if new_rel is not None:
+                fs_events.append((ts, "write", new_rel))
+            if old_rel is not None and old_rel != new_rel:
+                fs_events.append((ts, "unlink", old_rel))
+            return
+        if name in ("renameat", "renameat2") and len(args) >= 4:
+            old_p = _extract_strace_quoted(args[1])
+            new_p = _extract_strace_quoted(args[3])
+            old_rel = _to_sandbox_rel(_resolve_abs(pid, args[0], old_p or ""), allow_root=False)
+            new_rel = _to_sandbox_rel(_resolve_abs(pid, args[2], new_p or ""), allow_root=False)
+            if new_rel is not None:
+                fs_events.append((ts, "write", new_rel))
+            if old_rel is not None and old_rel != new_rel:
+                fs_events.append((ts, "unlink", old_rel))
+            return
+
+    with log_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\r\n")
+            m = _STRACE_LINE_RE.match(line)
+            if not m:
+                continue
+            pid = int(m.group(1) or m.group(2))
+            ts = float(m.group(3))
+            body = m.group(4).strip()
+            if not body or body.startswith(("---", "+++")):
+                continue
+            mu = _STRACE_UNFINISHED_RE.match(body)
+            if mu:
+                pending[(pid, mu.group(1))] = (ts, mu.group(2))
+                continue
+            mr = _STRACE_RESUMED_RE.match(body)
+            if mr:
+                sc_name = mr.group(1)
+                prev = pending.pop((pid, sc_name), None)
+                if prev is None:
+                    continue
+                orig_ts, prefix = prev
+                reconstructed = f"{sc_name}({prefix}{mr.group(2)}"
+                mc = _STRACE_COMPLETE_RE.match(reconstructed)
+                if mc:
+                    _process_syscall(pid, orig_ts, mc.group(1), mc.group(2), mc.group(3))
+                continue
+            mc = _STRACE_COMPLETE_RE.match(body)
+            if mc:
+                _process_syscall(pid, ts, mc.group(1), mc.group(2), mc.group(3))
+
+    return fs_events, child_execs
+
+
+def _partition_trace_with_chronological_calls(
+    raw_trace: str,
+    recorded_calls: list[dict[str, Any]],
+) -> str:
+    """Align raw instrumented trace segments (split at HTTP proxy boundaries) to exact
+    chronological `recorded_calls` so `parse_trace_turns` has 1-to-1 causal alignment
+    with zero post-read trace leakage."""
+    if not recorded_calls:
+        return raw_trace
+    # Split raw_trace into segments delimited by proxy-emitted turn_split markers
+    raw_segs: list[list[str]] = [[]]
+    for line in raw_trace.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s == '{"ev":"turn_split"}':
+            raw_segs.append([])
+        else:
+            raw_segs[-1].append(line)
+
+    # Partition recorded_calls into gaps separated by http.request calls
+    gaps: list[list[dict[str, Any]]] = [[]]
+    http_count = 0
+    for c in recorded_calls:
+        if canonicalize_operation_name(c["operation"]) == "http.request":
+            http_count += 1
+            gaps.append([])
+        else:
+            gaps[-1].append(c)
+
+    # Align segment count to http_count + 1
+    while len(raw_segs) < http_count + 1:
+        raw_segs.append([])
+    if len(raw_segs) > http_count + 1:
+        # Merge any overflow segments into the last segment cleanly
+        merged_tail: list[str] = []
+        for extra_seg in raw_segs[http_count:]:
+            merged_tail.extend(extra_seg)
+        raw_segs = [*raw_segs[:http_count], merged_tail]
+
+    out_lines: list[str] = []
+    for k in range(http_count + 1):
+        gap = gaps[k]
+        seg = raw_segs[k]
+        last_read_idx = -1
+        for idx, c in enumerate(gap):
+            if canonicalize_operation_name(c["operation"]) in _STRACE_READ_OPS:
+                last_read_idx = idx
+        pre_splits = last_read_idx + 1
+        post_splits = len(gap) - pre_splits
+        for _ in range(pre_splits):
+            out_lines.append('{"ev":"turn_split"}')
+        out_lines.extend(seg)
+        for _ in range(post_splits):
+            out_lines.append('{"ev":"turn_split"}')
+        if k < http_count:
+            out_lines.append('{"ev":"turn_split"}')
+
+    return ("\n".join(out_lines) + "\n") if out_lines else ""
+
+
 class _RealIoRunContext:
-    """Context manager for real stdlib FS + OS env + loopback HTTP side-effect capture."""
+    """Context manager for real stdlib FS (via chronological `strace -f`) + OS env + loopback HTTP capture."""
 
     def __init__(
         self,
@@ -1388,14 +1778,25 @@ class _RealIoRunContext:
         extra_env: dict[str, str],
         trace_file: Path | None,
         instrument: bool,
+        ignore_rel_paths: set[str] | None = None,
     ) -> None:
         self._prepared = prepared
         self._world_mode: str = prepared["worldMode"]
         self._instrument = instrument
+        self._ignore_rel_paths: set[str] = set(ignore_rel_paths or ())
         self.sandbox_dir = root_dir / f"work_{run_idx}"
         self.tmp_dir = root_dir / f"tmp_{run_idx}"
         self.sandbox_dir.mkdir(parents=True, exist_ok=True)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        self.strace_bin: str | None = (
+            None if os.environ.get("TINKER_DISABLE_STRACE") == "1" else shutil.which("strace")
+        )
+        self.strace_log: Path = root_dir / f"strace_{run_idx}.log"
+        if self.strace_log.exists():
+            self.strace_log.unlink()
+        self.strace_used: bool = False
+        self.child_execs: list[dict[str, Any]] = []
 
         init_world = prepared.get("initialWorld") or {}
         self._init_env: dict[str, str] = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
@@ -1442,6 +1843,30 @@ class _RealIoRunContext:
                     )
         self.run_env.update(extra_env)
 
+    def add_ignore_paths(self, paths: set[str] | list[str]) -> None:
+        self._ignore_rel_paths.update(paths)
+
+    def wrap_cmd(self, cmd: list[str]) -> list[str]:
+        """Wrap native command with `strace -f` when available and stateful world capture is active."""
+        if self.strace_bin and self._world_mode == "stateful":
+            self.strace_used = True
+            return [
+                self.strace_bin,
+                "-f",
+                "-qq",
+                "-ttt",
+                "-T",
+                "-s",
+                "512",
+                "-e",
+                f"trace={_STRACE_TRACE_EXPR}",
+                "-o",
+                str(self.strace_log),
+                "--",
+                *cmd,
+            ]
+        return list(cmd)
+
     def __enter__(self) -> "_RealIoRunContext":
         return self
 
@@ -1457,6 +1882,22 @@ class _RealIoRunContext:
             return value
         return _normalize_nested_strings(value, self.proxy.normalize_text)
 
+    def _referenced_env_keys(self) -> list[str]:
+        if not self._init_env:
+            return []
+        corpus_parts: list[str] = []
+        if is_multifile_task(self._prepared):
+            corpus_parts.extend(str(v) for v in (self._prepared.get("files") or {}).values())
+        else:
+            corpus_parts.append(str(self._prepared.get("source") or ""))
+        if self._prepared.get("argv"):
+            corpus_parts.extend(str(a) for a in self._prepared["argv"])
+        if self._prepared.get("stdin"):
+            corpus_parts.append(str(self._prepared["stdin"]))
+        corpus = "\n".join(corpus_parts)
+        referenced = [ek for ek in sorted(self._init_env.keys()) if ek in corpus]
+        return referenced if referenced else sorted(self._init_env.keys())
+
     def finalize(
         self,
         *,
@@ -1467,7 +1908,7 @@ class _RealIoRunContext:
         if self.proxy is not None and self.proxy.error is not None:
             raise RuntimeError(f"Recording HTTP proxy error: {self.proxy.error}") from self.proxy.error
 
-        final_fs_raw = _snapshot_sandbox_fs(self.sandbox_dir, set())
+        final_fs_raw = _snapshot_sandbox_fs(self.sandbox_dir, self._ignore_rel_paths)
         final_fs = {k: self.normalize_text(v) for k, v in final_fs_raw.items()}
 
         effects: list[dict[str, Any]] = []
@@ -1495,45 +1936,151 @@ class _RealIoRunContext:
                 "result": copy.deepcopy(c_val),
             })
 
-        num_reads = 0
-        if self._world_mode == "stateful":
-            for ek in sorted(self._init_env.keys()):
-                _append_call("env.get", [ek], "fulfilled", self._init_env[ek])
-                num_reads += 1
-            for fp_rel in sorted(self._init_fs.keys()):
-                _append_call("fs.readText", [fp_rel], "fulfilled", self._init_fs[fp_rel])
-                num_reads += 1
-
-        if self.proxy is not None:
-            for hc in self.proxy.recorded_calls:
-                _append_call(hc["operation"], hc["arguments"], hc["status"], hc["result"])
-
-        if extra_recorded_calls:
-            for ec in extra_recorded_calls:
-                _append_call(ec["operation"], ec["arguments"], ec["status"], ec["result"])
-
-        num_writes = 0
         final_world: dict[str, Any] | None = None
-        if self._world_mode == "stateful":
+        if self._world_mode == "stateful" and self.strace_used and self.strace_log.is_file():
+            declared = self._prepared.get("declaredTools") or []
+            allow_root_readdir = isinstance(declared, list) and "fs.readdir" in declared
+            strace_fs_events, child_execs = _parse_strace_log(
+                self.strace_log,
+                sandbox_dir=self.sandbox_dir,
+                ignore_rel_paths=self._ignore_rel_paths,
+                allow_root_readdir=allow_root_readdir,
+            )
+            self.child_execs = child_execs
+
+            # Build strictly chronological timeline merging env.get + strace FS + HTTP proxy calls
+            timeline: list[tuple[float, int, str, Any]] = []
+            seq = 0
+            for ek in self._referenced_env_keys():
+                timeline.append((-1.0, seq, "env", ek))
+                seq += 1
+            for ts, kind, rel in strace_fs_events:
+                timeline.append((ts, seq, f"fs_{kind}", rel))
+                seq += 1
+            if self.proxy is not None:
+                for hc in self.proxy.recorded_calls:
+                    timeline.append((float(hc.get("_ts", 0.0)), seq, "http", hc))
+                    seq += 1
+            if extra_recorded_calls:
+                for ec in extra_recorded_calls:
+                    timeline.append((float(ec.get("_ts", float("inf"))), seq, "extra", ec))
+                    seq += 1
+
+            timeline.sort(key=lambda item: (item[0], item[1]))
+
+            # Simulate StatefulVirtualWorld in exact chronological order for 100% soundness
+            sim_world = StatefulVirtualWorld({"fs": dict(self._init_fs), "env": dict(self._init_env)})
+            sim_fs: dict[str, str] = dict(self._init_fs)
+            write_version: dict[str, int] = {}
+            last_read_version: dict[str, int] = {}
+            emitted_readdirs: set[tuple[str, int]] = set()
+            fs_epoch = 0
+
+            for _ts, _seq, ev_kind, payload in timeline:
+                if ev_kind == "env":
+                    ek = str(payload)
+                    _append_call("env.get", [ek], "fulfilled", self._init_env[ek])
+                elif ev_kind == "http":
+                    hc = payload
+                    _append_call(hc["operation"], hc["arguments"], hc["status"], hc["result"])
+                elif ev_kind == "extra":
+                    ec = payload
+                    _append_call(ec["operation"], ec["arguments"], ec["status"], ec["result"])
+                elif ev_kind == "fs_read":
+                    rel = str(payload)
+                    if rel in sim_fs and last_read_version.get(rel) != write_version.get(rel, 0):
+                        _append_call("fs.readText", [rel], "fulfilled", sim_fs[rel])
+                        last_read_version[rel] = write_version.get(rel, 0)
+                elif ev_kind == "fs_readdir":
+                    dir_rel = str(payload)
+                    if (dir_rel, fs_epoch) not in emitted_readdirs:
+                        st, val = sim_world.execute("fs.readdir", [dir_rel])
+                        if st == "fulfilled":
+                            _append_call("fs.readdir", [dir_rel], "fulfilled", val)
+                            emitted_readdirs.add((dir_rel, fs_epoch))
+                elif ev_kind == "fs_write":
+                    rel = str(payload)
+                    if rel in final_fs:
+                        if final_fs[rel] != sim_fs.get(rel):
+                            _append_call("fs.writeText", [rel, final_fs[rel]], "fulfilled", None)
+                            sim_world.execute("fs.writeText", [rel, final_fs[rel]])
+                            sim_fs[rel] = final_fs[rel]
+                            write_version[rel] = write_version.get(rel, 0) + 1
+                            fs_epoch += 1
+                        elif rel in sim_fs and last_read_version.get(rel) != write_version.get(rel, 0):
+                            # Opened O_RDWR without modifying content -> effective read
+                            _append_call("fs.readText", [rel], "fulfilled", sim_fs[rel])
+                            last_read_version[rel] = write_version.get(rel, 0)
+                elif ev_kind == "fs_unlink":
+                    rel = str(payload)
+                    if rel in sim_fs:
+                        _append_call("fs.unlink", [rel], "fulfilled", None)
+                        sim_world.execute("fs.unlink", [rel])
+                        del sim_fs[rel]
+                        write_version.pop(rel, None)
+                        last_read_version.pop(rel, None)
+                        fs_epoch += 1
+
+            # Ground-truth soundness cross-check: ensure sim_fs == final_fs exactly
             for fp_rel in sorted(final_fs.keys()):
-                if final_fs[fp_rel] != self._init_fs.get(fp_rel):
+                if final_fs[fp_rel] != sim_fs.get(fp_rel):
                     _append_call("fs.writeText", [fp_rel, final_fs[fp_rel]], "fulfilled", None)
-                    num_writes += 1
-            for fp_rel in sorted(self._init_fs.keys()):
+                    sim_world.execute("fs.writeText", [fp_rel, final_fs[fp_rel]])
+                    sim_fs[fp_rel] = final_fs[fp_rel]
+            for fp_rel in sorted(list(sim_fs.keys())):
                 if fp_rel not in final_fs:
                     _append_call("fs.unlink", [fp_rel], "fulfilled", None)
-                    num_writes += 1
+                    sim_world.execute("fs.unlink", [fp_rel])
+                    del sim_fs[fp_rel]
+
             final_world = {"fs": dict(final_fs)}
             if self._init_env:
                 final_world["env"] = dict(self._init_env)
-
-        adjusted_trace = raw_trace
-        if self._instrument and (num_reads > 0 or num_writes > 0):
             adjusted_trace = (
-                ('{"ev":"turn_split"}\n' * num_reads)
-                + raw_trace
-                + ('{"ev":"turn_split"}\n' * num_writes)
+                _partition_trace_with_chronological_calls(raw_trace, recorded_calls)
+                if self._instrument
+                else raw_trace
             )
+        else:
+            # Clean fallback when strace is unavailable or worldMode == "scripted"
+            num_reads = 0
+            if self._world_mode == "stateful":
+                for ek in self._referenced_env_keys():
+                    _append_call("env.get", [ek], "fulfilled", self._init_env[ek])
+                    num_reads += 1
+                for fp_rel in sorted(self._init_fs.keys()):
+                    _append_call("fs.readText", [fp_rel], "fulfilled", self._init_fs[fp_rel])
+                    num_reads += 1
+
+            if self.proxy is not None:
+                for hc in self.proxy.recorded_calls:
+                    _append_call(hc["operation"], hc["arguments"], hc["status"], hc["result"])
+
+            if extra_recorded_calls:
+                for ec in extra_recorded_calls:
+                    _append_call(ec["operation"], ec["arguments"], ec["status"], ec["result"])
+
+            num_writes = 0
+            if self._world_mode == "stateful":
+                for fp_rel in sorted(final_fs.keys()):
+                    if final_fs[fp_rel] != self._init_fs.get(fp_rel):
+                        _append_call("fs.writeText", [fp_rel, final_fs[fp_rel]], "fulfilled", None)
+                        num_writes += 1
+                for fp_rel in sorted(self._init_fs.keys()):
+                    if fp_rel not in final_fs:
+                        _append_call("fs.unlink", [fp_rel], "fulfilled", None)
+                        num_writes += 1
+                final_world = {"fs": dict(final_fs)}
+                if self._init_env:
+                    final_world["env"] = dict(self._init_env)
+
+            adjusted_trace = raw_trace
+            if self._instrument and (num_reads > 0 or num_writes > 0):
+                adjusted_trace = (
+                    ('{"ev":"turn_split"}\n' * num_reads)
+                    + raw_trace
+                    + ('{"ev":"turn_split"}\n' * num_writes)
+                )
 
         return {
             "outcome": outcome,
@@ -1551,6 +2098,7 @@ def _run_binary_clean_env(
     stdin_text: str,
     timeout_s: float,
     env: dict[str, str],
+    pass_fds: tuple[int, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -1560,6 +2108,7 @@ def _run_binary_clean_env(
             capture_output=True,
             text=True,
             env=env,
+            pass_fds=pass_fds,
             timeout=timeout_s,
             check=False,
         )
@@ -1581,7 +2130,7 @@ def _execute_compiled_runs(
     needs_args_file: bool = True,
     signal_as_throw: bool = False,
 ) -> dict[str, Any]:
-    """Run compiled/interpreted native command `runs` times with either real-IO sandbox+proxy or Host RPC."""
+    """Run compiled/interpreted native command `runs` times with either real-IO strace+proxy or Host RPC."""
     exec_kind = prepared["executionKind"]
     real_io = _is_real_io_task(prepared)
     stdin_text = prepared.get("stdin", "") if exec_kind == "cli" else ""
@@ -1612,6 +2161,7 @@ def _execute_compiled_runs(
                 trace_file=trace_file,
                 instrument=instrument,
             ) as io_ctx:
+                run_cmd = io_ctx.wrap_cmd(cmd)
                 extra_calls: list[dict[str, Any]] | None = None
                 if needs_host:
                     broker = _HostRpcBroker(
@@ -1621,7 +2171,7 @@ def _execute_compiled_runs(
                         trace_file=trace_file,
                     )
                     proc = _run_binary_with_rpc(
-                        cmd,
+                        run_cmd,
                         cwd=io_ctx.sandbox_dir,
                         stdin_text=stdin_text,
                         timeout_s=timeout_s,
@@ -1631,7 +2181,7 @@ def _execute_compiled_runs(
                     extra_calls = broker.recorded_calls
                 else:
                     proc = _run_binary_clean_env(
-                        cmd,
+                        run_cmd,
                         cwd=io_ctx.sandbox_dir,
                         stdin_text=stdin_text,
                         timeout_s=timeout_s,
@@ -4219,6 +4769,7 @@ def _execute_bash_native(
     timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
     multifile = is_multifile_task(prepared)
     world_mode = prepared["worldMode"]
+    real_io = _is_real_io_task(prepared)
     init_world = prepared.get("initialWorld") or {}
     init_fs_raw = init_world.get("fs") or {}
     init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
@@ -4236,143 +4787,199 @@ def _execute_bash_native(
 
         first_res: dict[str, Any] | None = None
         for run_idx in range(runs):
-            sandbox_dir = root_dir / f"work_{run_idx}"
-            tmp_dir = root_dir / f"tmp_{run_idx}"
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-
-            script_rel_paths: set[str] = set()
-            if multifile:
-                for rel, content in prepared["files"].items():
-                    norm_rel = _safe_sandbox_rel_path(rel)
-                    script_rel_paths.add(norm_rel)
-                    sp = sandbox_dir / norm_rel
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    sp.write_text(content, encoding="utf-8")
-                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
-            else:
-                entry_script = meta_dir / "script.sh"
-                entry_script.write_text(prepared["source"], encoding="utf-8")
-
-            # Materialize initialWorld.fs into isolated sandbox
-            for rel, content in init_fs.items():
-                fp = sandbox_dir / rel
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(content, encoding="utf-8")
-
-            env: dict[str, str] = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "LC_ALL": "C",
-                "LANG": "C",
-                "TZ": "UTC",
-                "HOME": str(sandbox_dir),
-                "TMPDIR": str(tmp_dir),
-            }
-            env.update(init_env)
-
             trace_file = (meta_dir / f"trace_{run_idx}.tsv") if instrument else None
             if trace_file is not None and trace_file.exists():
                 trace_file.unlink()
 
-            trace_fd: int | None = None
-            pass_fds: tuple[int, ...] = ()
-            if instrument and trace_file is not None:
-                trace_fd = os.open(str(trace_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                pass_fds = (trace_fd,)
-                env["TINKER_TRACE_FD"] = str(trace_fd)
-                env["BASH_ENV"] = str(trace_env_path)
+            if real_io:
+                with _RealIoRunContext(
+                    prepared,
+                    root_dir=root_dir,
+                    run_idx=run_idx,
+                    extra_env={},
+                    trace_file=trace_file,
+                    instrument=instrument,
+                ) as io_ctx:
+                    script_rel_paths: set[str] = set()
+                    if multifile:
+                        for rel, content in prepared["files"].items():
+                            norm_rel = _safe_sandbox_rel_path(rel)
+                            script_rel_paths.add(norm_rel)
+                            sp = io_ctx.sandbox_dir / norm_rel
+                            sp.parent.mkdir(parents=True, exist_ok=True)
+                            sp.write_text(content, encoding="utf-8")
+                        entry_script = io_ctx.sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+                    else:
+                        entry_script = meta_dir / "script.sh"
+                        entry_script.write_text(prepared["source"], encoding="utf-8")
+                    io_ctx.add_ignore_paths(script_rel_paths)
 
-            try:
-                proc = subprocess.run(
-                    ["bash", str(entry_script), *argv],
-                    cwd=str(sandbox_dir),
-                    input=stdin_text,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    pass_fds=pass_fds,
-                    timeout=timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(f"Bash execution timed out after {timeout_s:g}s")
-            finally:
-                if trace_fd is not None:
-                    os.close(trace_fd)
+                    trace_fd: int | None = None
+                    pass_fds: tuple[int, ...] = ()
+                    run_env = dict(io_ctx.run_env)
+                    if instrument and trace_file is not None:
+                        trace_fd = os.open(str(trace_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                        pass_fds = (trace_fd,)
+                        run_env["TINKER_TRACE_FD"] = str(trace_fd)
+                        run_env["BASH_ENV"] = str(trace_env_path)
 
-            final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
-            outcome: dict[str, Any] = {
-                "kind": "cli",
-                "exitCode": int(proc.returncode),
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-            }
+                    run_cmd = io_ctx.wrap_cmd(["bash", str(entry_script), *argv])
+                    try:
+                        proc = _run_binary_clean_env(
+                            run_cmd,
+                            cwd=io_ctx.sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            env=run_env,
+                            pass_fds=pass_fds,
+                        )
+                    finally:
+                        if trace_fd is not None:
+                            os.close(trace_fd)
 
-            raw_tsv = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
-            trace_jsonl = parse_bash_raw_trace_to_jsonl(raw_tsv) if instrument else ""
+                    outcome: dict[str, Any] = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": io_ctx.normalize_text(proc.stdout),
+                        "stderr": io_ctx.normalize_text(proc.stderr),
+                    }
+                    raw_tsv = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                    trace_jsonl = parse_bash_raw_trace_to_jsonl(raw_tsv) if instrument else ""
+                    cur = io_ctx.finalize(outcome=outcome, raw_trace=trace_jsonl)
+            else:
+                sandbox_dir = root_dir / f"work_{run_idx}"
+                tmp_dir = root_dir / f"tmp_{run_idx}"
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+                tmp_dir.mkdir(parents=True, exist_ok=True)
 
-            effects: list[dict[str, Any]] = []
-            recorded_calls: list[dict[str, Any]] = []
-            final_world: dict[str, Any] | None = None
+                script_rel_paths = set()
+                if multifile:
+                    for rel, content in prepared["files"].items():
+                        norm_rel = _safe_sandbox_rel_path(rel)
+                        script_rel_paths.add(norm_rel)
+                        sp = sandbox_dir / norm_rel
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        sp.write_text(content, encoding="utf-8")
+                    entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+                else:
+                    entry_script = meta_dir / "script.sh"
+                    entry_script.write_text(prepared["source"], encoding="utf-8")
 
-            if world_mode == "stateful":
-                call_seq = 0
+                # Materialize initialWorld.fs into isolated sandbox
+                for rel, content in init_fs.items():
+                    fp = sandbox_dir / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(content, encoding="utf-8")
 
-                def _rec_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
-                    nonlocal call_seq
-                    cid = call_seq
-                    call_seq += 1
-                    ag = describe_graph(c_args)
-                    effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
-                    effects.append({
-                        "kind": "settlement",
-                        "call": cid,
-                        "operation": op,
-                        "status": "fulfilled",
-                        "result": describe_graph([c_val], allow_exceptions=True),
-                    })
-                    recorded_calls.append({
-                        "operation": op,
-                        "arguments": copy.deepcopy(c_args),
-                        "argumentGraph": ag,
-                        "status": "fulfilled",
-                        "result": copy.deepcopy(c_val),
-                    })
+                env: dict[str, str] = {
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "TZ": "UTC",
+                    "HOME": str(sandbox_dir),
+                    "TMPDIR": str(tmp_dir),
+                }
+                env.update(init_env)
 
-                num_reads = 0
-                for ek in sorted(init_env.keys()):
-                    _rec_world_call("env.get", [ek], init_env[ek])
-                    num_reads += 1
-                for fp_rel in sorted(init_fs.keys()):
-                    _rec_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
-                    num_reads += 1
+                trace_fd = None
+                pass_fds = ()
+                if instrument and trace_file is not None:
+                    trace_fd = os.open(str(trace_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    pass_fds = (trace_fd,)
+                    env["TINKER_TRACE_FD"] = str(trace_fd)
+                    env["BASH_ENV"] = str(trace_env_path)
 
-                for fp_rel in sorted(final_fs.keys()):
-                    if final_fs[fp_rel] != init_fs.get(fp_rel):
-                        _rec_world_call("fs.writeText", [fp_rel, final_fs[fp_rel]], None)
-                for fp_rel in sorted(init_fs.keys()):
-                    if fp_rel not in final_fs:
-                        _rec_world_call("fs.unlink", [fp_rel], None)
+                try:
+                    proc = subprocess.run(
+                        ["bash", str(entry_script), *argv],
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        pass_fds=pass_fds,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"Bash execution timed out after {timeout_s:g}s")
+                finally:
+                    if trace_fd is not None:
+                        os.close(trace_fd)
 
-                final_world = {"fs": dict(final_fs)}
-                if init_env:
-                    final_world["env"] = dict(init_env)
+                final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
+                outcome = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
 
-                # Strictly causal turn partitioning: keep pre-read bucket(s) empty so
-                # identical-prompt pairs never leak post-read trace lines before tool observations!
-                if instrument and num_reads > 0:
-                    prefix_splits = '{"ev":"turn_split"}\n' * num_reads
-                    num_writes = len(recorded_calls) - num_reads
-                    suffix_splits = '{"ev":"turn_split"}\n' * num_writes
-                    trace_jsonl = prefix_splits + trace_jsonl + suffix_splits
+                raw_tsv = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                trace_jsonl = parse_bash_raw_trace_to_jsonl(raw_tsv) if instrument else ""
 
-            cur = {
-                "outcome": outcome,
-                "effects": effects,
-                "recordedCalls": recorded_calls,
-                "finalWorld": final_world,
-                "rawTrace": trace_jsonl,
-            }
+                effects: list[dict[str, Any]] = []
+                recorded_calls: list[dict[str, Any]] = []
+                final_world: dict[str, Any] | None = None
+
+                if world_mode == "stateful":
+                    call_seq = 0
+
+                    def _rec_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
+                        nonlocal call_seq
+                        cid = call_seq
+                        call_seq += 1
+                        ag = describe_graph(c_args)
+                        effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+                        effects.append({
+                            "kind": "settlement",
+                            "call": cid,
+                            "operation": op,
+                            "status": "fulfilled",
+                            "result": describe_graph([c_val], allow_exceptions=True),
+                        })
+                        recorded_calls.append({
+                            "operation": op,
+                            "arguments": copy.deepcopy(c_args),
+                            "argumentGraph": ag,
+                            "status": "fulfilled",
+                            "result": copy.deepcopy(c_val),
+                        })
+
+                    num_reads = 0
+                    for ek in sorted(init_env.keys()):
+                        _rec_world_call("env.get", [ek], init_env[ek])
+                        num_reads += 1
+                    for fp_rel in sorted(init_fs.keys()):
+                        _rec_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
+                        num_reads += 1
+
+                    for fp_rel in sorted(final_fs.keys()):
+                        if final_fs[fp_rel] != init_fs.get(fp_rel):
+                            _rec_world_call("fs.writeText", [fp_rel, final_fs[fp_rel]], None)
+                    for fp_rel in sorted(init_fs.keys()):
+                        if fp_rel not in final_fs:
+                            _rec_world_call("fs.unlink", [fp_rel], None)
+
+                    final_world = {"fs": dict(final_fs)}
+                    if init_env:
+                        final_world["env"] = dict(init_env)
+
+                    # Strictly causal turn partitioning: keep pre-read bucket(s) empty so
+                    # identical-prompt pairs never leak post-read trace lines before tool observations!
+                    if instrument and num_reads > 0:
+                        prefix_splits = '{"ev":"turn_split"}\n' * num_reads
+                        num_writes = len(recorded_calls) - num_reads
+                        suffix_splits = '{"ev":"turn_split"}\n' * num_writes
+                        trace_jsonl = prefix_splits + trace_jsonl + suffix_splits
+
+                cur = {
+                    "outcome": outcome,
+                    "effects": effects,
+                    "recordedCalls": recorded_calls,
+                    "finalWorld": final_world,
+                    "rawTrace": trace_jsonl,
+                }
             if first_res is None:
                 first_res = cur
             else:
@@ -4553,6 +5160,7 @@ def _execute_perl_native(
     multifile = is_multifile_task(prepared)
     execution_kind = prepared["executionKind"]
     world_mode = prepared["worldMode"]
+    real_io = _is_real_io_task(prepared)
     sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
     uses_rpc = _uses_host_rpc(sources, "perl")
     argv = list(prepared.get("argv") or [])
@@ -4578,33 +5186,9 @@ def _execute_perl_native(
 
         first_res: dict[str, Any] | None = None
         for run_idx in range(runs):
-            sandbox_dir = root_dir / f"work_{run_idx}"
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-
-            if multifile:
-                for rel, content in prepared["files"].items():
-                    norm_rel = _safe_sandbox_rel_path(rel)
-                    sp = sandbox_dir / norm_rel
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    sp.write_text(content, encoding="utf-8")
-                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
-            else:
-                entry_script = sandbox_dir / "solution.pl"
-                entry_script.write_text(prepared["source"], encoding="utf-8")
-
             trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
             if trace_file is not None and trace_file.exists():
                 trace_file.unlink()
-
-            inc_flags = [f"-I{sandbox_dir}"]
-            if (sandbox_dir / "lib").is_dir():
-                inc_flags.append(f"-I{sandbox_dir / 'lib'}")
-            if uses_rpc or instrument:
-                inc_flags.append(f"-I{meta_dir}")
-
-            cmd = ["perl", *inc_flags]
-            if instrument:
-                cmd.append("-d:TinkerTrace")
 
             extra_env: dict[str, str] = {
                 "LC_ALL": "C",
@@ -4616,87 +5200,214 @@ def _execute_perl_native(
             if trace_file is not None:
                 extra_env["TINKER_TRACE_FILE"] = str(trace_file)
 
-            res_file: Path | None = None
-            if execution_kind == "function":
-                args_file = meta_dir / f"args_{run_idx}.json"
-                res_file = meta_dir / f"res_{run_idx}.json"
-                if res_file.exists():
-                    res_file.unlink()
-                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
-                extra_env["TINKER_PERL_ENTRY_FILE"] = str(entry_script)
-                extra_env["TINKER_PERL_ENTRY_SUB"] = str(prepared["entry"])
-                extra_env["TINKER_PERL_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_PERL_RESULT_FILE"] = str(res_file)
-                cmd.append(str(harness_path))
-            else:
-                if uses_rpc:
-                    cmd.append("-MHost")
-                cmd.append(str(entry_script))
-                cmd.extend(argv)
-
-            broker = _HostRpcBroker(
-                world_mode=world_mode,
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-
-            if uses_rpc:
-                proc = _run_binary_with_rpc(
-                    cmd,
-                    cwd=sandbox_dir,
-                    stdin_text=stdin_text,
-                    timeout_s=timeout_s,
+            if real_io:
+                with _RealIoRunContext(
+                    prepared,
+                    root_dir=root_dir,
+                    run_idx=run_idx,
                     extra_env=extra_env,
-                    broker=broker,
+                    trace_file=trace_file,
+                    instrument=instrument,
+                ) as io_ctx:
+                    sandbox_dir = io_ctx.sandbox_dir
+                    script_rel_paths: set[str] = set()
+                    if multifile:
+                        for rel, content in prepared["files"].items():
+                            norm_rel = _safe_sandbox_rel_path(rel)
+                            script_rel_paths.add(norm_rel)
+                            sp = sandbox_dir / norm_rel
+                            sp.parent.mkdir(parents=True, exist_ok=True)
+                            sp.write_text(content, encoding="utf-8")
+                        entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+                    else:
+                        entry_script = meta_dir / "solution.pl"
+                        entry_script.write_text(prepared["source"], encoding="utf-8")
+                    io_ctx.add_ignore_paths(script_rel_paths)
+
+                    inc_flags = [f"-I{sandbox_dir}"]
+                    if (sandbox_dir / "lib").is_dir():
+                        inc_flags.append(f"-I{sandbox_dir / 'lib'}")
+                    if uses_rpc or instrument:
+                        inc_flags.append(f"-I{meta_dir}")
+                    cmd = ["perl", *inc_flags]
+                    if instrument:
+                        cmd.append("-d:TinkerTrace")
+                    run_env = dict(io_ctx.run_env)
+                    res_file: Path | None = None
+                    if execution_kind == "function":
+                        args_file = meta_dir / f"args_{run_idx}.json"
+                        res_file = meta_dir / f"res_{run_idx}.json"
+                        if res_file.exists():
+                            res_file.unlink()
+                        args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                        run_env["TINKER_PERL_ENTRY_FILE"] = str(entry_script)
+                        run_env["TINKER_PERL_ENTRY_SUB"] = str(prepared["entry"])
+                        run_env["TINKER_PERL_ARGS_FILE"] = str(args_file)
+                        run_env["TINKER_PERL_RESULT_FILE"] = str(res_file)
+                        cmd.append(str(harness_path))
+                    else:
+                        if uses_rpc:
+                            cmd.append("-MHost")
+                        cmd.append(str(entry_script))
+                        cmd.extend(argv)
+
+                    run_cmd = io_ctx.wrap_cmd(cmd)
+                    extra_calls: list[dict[str, Any]] | None = None
+                    if uses_rpc:
+                        broker = _HostRpcBroker(
+                            world_mode="scripted",
+                            initial_world=None,
+                            fixture_calls=prepared["fixture"]["calls"],
+                            trace_file=trace_file,
+                        )
+                        proc = _run_binary_with_rpc(
+                            run_cmd,
+                            cwd=sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            extra_env=run_env,
+                            broker=broker,
+                        )
+                        extra_calls = broker.recorded_calls
+                    else:
+                        proc = _run_binary_clean_env(
+                            run_cmd,
+                            cwd=sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            env=run_env,
+                        )
+
+                    if execution_kind == "cli":
+                        outcome: dict[str, Any] = {
+                            "kind": "cli",
+                            "exitCode": int(proc.returncode),
+                            "stdout": io_ctx.normalize_text(proc.stdout),
+                            "stderr": io_ctx.normalize_text(proc.stderr),
+                        }
+                    else:
+                        assert res_file is not None
+                        if proc.returncode != 0 or not res_file.exists():
+                            raise RuntimeError(
+                                f"Perl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                            )
+                        payload = json.loads(res_file.read_text(encoding="utf-8"))
+                        out_kind = payload.get("kind")
+                        _demand(out_kind in ("return", "throw"), f"Invalid Perl harness outcome kind: {out_kind!r}")
+                        out_args = io_ctx.normalize_value(decode_readable(payload.get("arguments", [])))
+                        out_val = io_ctx.normalize_value(decode_readable(payload.get("value")))
+                        outcome = {
+                            "kind": out_kind,
+                            "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                        }
+                    raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                    cur = io_ctx.finalize(outcome=outcome, raw_trace=raw_trace, extra_recorded_calls=extra_calls)
+            else:
+                sandbox_dir = root_dir / f"work_{run_idx}"
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+                if multifile:
+                    for rel, content in prepared["files"].items():
+                        norm_rel = _safe_sandbox_rel_path(rel)
+                        sp = sandbox_dir / norm_rel
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        sp.write_text(content, encoding="utf-8")
+                    entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+                else:
+                    entry_script = sandbox_dir / "solution.pl"
+                    entry_script.write_text(prepared["source"], encoding="utf-8")
+
+                inc_flags = [f"-I{sandbox_dir}"]
+                if (sandbox_dir / "lib").is_dir():
+                    inc_flags.append(f"-I{sandbox_dir / 'lib'}")
+                if uses_rpc or instrument:
+                    inc_flags.append(f"-I{meta_dir}")
+
+                cmd = ["perl", *inc_flags]
+                if instrument:
+                    cmd.append("-d:TinkerTrace")
+
+                res_file = None
+                if execution_kind == "function":
+                    args_file = meta_dir / f"args_{run_idx}.json"
+                    res_file = meta_dir / f"res_{run_idx}.json"
+                    if res_file.exists():
+                        res_file.unlink()
+                    args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                    extra_env["TINKER_PERL_ENTRY_FILE"] = str(entry_script)
+                    extra_env["TINKER_PERL_ENTRY_SUB"] = str(prepared["entry"])
+                    extra_env["TINKER_PERL_ARGS_FILE"] = str(args_file)
+                    extra_env["TINKER_PERL_RESULT_FILE"] = str(res_file)
+                    cmd.append(str(harness_path))
+                else:
+                    if uses_rpc:
+                        cmd.append("-MHost")
+                    cmd.append(str(entry_script))
+                    cmd.extend(argv)
+
+                broker = _HostRpcBroker(
+                    world_mode=world_mode,
+                    initial_world=prepared.get("initialWorld"),
+                    fixture_calls=prepared["fixture"]["calls"],
+                    trace_file=trace_file,
                 )
-            else:
-                env = {**os.environ, **extra_env}
-                try:
-                    proc = subprocess.run(
+
+                if uses_rpc:
+                    proc = _run_binary_with_rpc(
                         cmd,
-                        cwd=str(sandbox_dir),
-                        input=stdin_text,
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=timeout_s,
-                        check=False,
+                        cwd=sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        extra_env=extra_env,
+                        broker=broker,
                     )
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"Perl execution timed out after {timeout_s:g}s")
+                else:
+                    env = {**os.environ, **extra_env}
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=str(sandbox_dir),
+                            input=stdin_text,
+                            capture_output=True,
+                            text=True,
+                            env=env,
+                            timeout=timeout_s,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(f"Perl execution timed out after {timeout_s:g}s")
 
-            if execution_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                assert res_file is not None
-                if proc.returncode != 0 or not res_file.exists():
-                    raise RuntimeError(
-                        f"Perl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
-                    )
-                payload = json.loads(res_file.read_text(encoding="utf-8"))
-                out_kind = payload.get("kind")
-                _demand(out_kind in ("return", "throw"), f"Invalid Perl harness outcome kind: {out_kind!r}")
-                out_args = decode_readable(payload.get("arguments", []))
-                out_val = decode_readable(payload.get("value"))
-                outcome = {
-                    "kind": out_kind,
-                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
-                }
+                if execution_kind == "cli":
+                    outcome = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                    }
+                else:
+                    assert res_file is not None
+                    if proc.returncode != 0 or not res_file.exists():
+                        raise RuntimeError(
+                            f"Perl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                        )
+                    payload = json.loads(res_file.read_text(encoding="utf-8"))
+                    out_kind = payload.get("kind")
+                    _demand(out_kind in ("return", "throw"), f"Invalid Perl harness outcome kind: {out_kind!r}")
+                    out_args = decode_readable(payload.get("arguments", []))
+                    out_val = decode_readable(payload.get("value"))
+                    outcome = {
+                        "kind": out_kind,
+                        "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                    }
 
-            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
+                raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                cur = {
+                    "outcome": outcome,
+                    "effects": broker.effects,
+                    "recordedCalls": broker.recorded_calls,
+                    "finalWorld": broker.snapshot(),
+                    "rawTrace": raw_trace,
+                }
             if first_res is None:
                 first_res = cur
             else:
@@ -5024,6 +5735,7 @@ def _execute_tcl_native(
     multifile = is_multifile_task(prepared)
     execution_kind = prepared["executionKind"]
     world_mode = prepared["worldMode"]
+    real_io = _is_real_io_task(prepared)
     sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
     uses_rpc = _uses_host_rpc(sources, "tcl")
     argv = list(prepared.get("argv") or [])
@@ -5054,26 +5766,6 @@ def _execute_tcl_native(
 
         first_res: dict[str, Any] | None = None
         for run_idx in range(runs):
-            sandbox_dir = root_dir / f"work_{run_idx}"
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-
-            if multifile:
-                for rel, content in prepared["files"].items():
-                    norm_rel = _safe_sandbox_rel_path(rel)
-                    sp = sandbox_dir / norm_rel
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    sp.write_text(content, encoding="utf-8")
-                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
-            else:
-                entry_script = sandbox_dir / "solution.tcl"
-                entry_script.write_text(prepared["source"], encoding="utf-8")
-
-            if execution_kind == "cli" and world_mode == "scripted" and init_fs:
-                for rel, content in init_fs.items():
-                    fp = sandbox_dir / rel
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_text(content, encoding="utf-8")
-
             trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
             if trace_file is not None and trace_file.exists():
                 trace_file.unlink()
@@ -5083,103 +5775,230 @@ def _execute_tcl_native(
                 "LANG": "C",
                 "TZ": "UTC",
             }
-            if execution_kind == "cli" and world_mode == "scripted" and init_env:
-                extra_env.update(init_env)
             if trace_file is not None:
                 extra_env["TINKER_TRACE_FILE"] = str(trace_file)
 
-            res_file: Path | None = None
-            if execution_kind == "function":
-                args_file = meta_dir / f"args_{run_idx}.json"
-                res_file = meta_dir / f"res_{run_idx}.json"
-                if res_file.exists():
-                    res_file.unlink()
-                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
-                extra_env["TINKER_TCL_JSON_FILE"] = str(json_file)
-                if uses_rpc:
-                    extra_env["TINKER_TCL_HOST_FILE"] = str(host_file)
-                if instrument:
-                    extra_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
-                extra_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
-                extra_env["TINKER_TCL_ENTRY_PROC"] = str(prepared["entry"])
-                extra_env["TINKER_TCL_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_TCL_RESULT_FILE"] = str(res_file)
-                cmd = ["tclsh", str(fn_harness)]
+            if real_io:
+                with _RealIoRunContext(
+                    prepared,
+                    root_dir=root_dir,
+                    run_idx=run_idx,
+                    extra_env=extra_env,
+                    trace_file=trace_file,
+                    instrument=instrument,
+                ) as io_ctx:
+                    sandbox_dir = io_ctx.sandbox_dir
+                    script_rel_paths: set[str] = set()
+                    if multifile:
+                        for rel, content in prepared["files"].items():
+                            norm_rel = _safe_sandbox_rel_path(rel)
+                            script_rel_paths.add(norm_rel)
+                            sp = sandbox_dir / norm_rel
+                            sp.parent.mkdir(parents=True, exist_ok=True)
+                            sp.write_text(content, encoding="utf-8")
+                        entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+                    else:
+                        entry_script = meta_dir / "solution.tcl"
+                        entry_script.write_text(prepared["source"], encoding="utf-8")
+                    io_ctx.add_ignore_paths(script_rel_paths)
+
+                    run_env = dict(io_ctx.run_env)
+                    res_file: Path | None = None
+                    if execution_kind == "function":
+                        args_file = meta_dir / f"args_{run_idx}.json"
+                        res_file = meta_dir / f"res_{run_idx}.json"
+                        if res_file.exists():
+                            res_file.unlink()
+                        args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                        run_env["TINKER_TCL_JSON_FILE"] = str(json_file)
+                        if uses_rpc:
+                            run_env["TINKER_TCL_HOST_FILE"] = str(host_file)
+                        if instrument:
+                            run_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
+                        run_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
+                        run_env["TINKER_TCL_ENTRY_PROC"] = str(prepared["entry"])
+                        run_env["TINKER_TCL_ARGS_FILE"] = str(args_file)
+                        run_env["TINKER_TCL_RESULT_FILE"] = str(res_file)
+                        cmd = ["tclsh", str(fn_harness)]
+                    else:
+                        if instrument or uses_rpc:
+                            run_env["TINKER_TCL_JSON_FILE"] = str(json_file)
+                            if uses_rpc:
+                                run_env["TINKER_TCL_HOST_FILE"] = str(host_file)
+                            if instrument:
+                                run_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
+                            run_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
+                            cmd = ["tclsh", str(cli_harness), *argv]
+                        else:
+                            cmd = ["tclsh", str(entry_script), *argv]
+
+                    run_cmd = io_ctx.wrap_cmd(cmd)
+                    extra_calls: list[dict[str, Any]] | None = None
+                    if uses_rpc:
+                        broker = _HostRpcBroker(
+                            world_mode="scripted",
+                            initial_world=None,
+                            fixture_calls=prepared["fixture"]["calls"],
+                            trace_file=trace_file,
+                        )
+                        proc = _run_binary_with_rpc(
+                            run_cmd,
+                            cwd=sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            extra_env=run_env,
+                            broker=broker,
+                        )
+                        extra_calls = broker.recorded_calls
+                    else:
+                        proc = _run_binary_clean_env(
+                            run_cmd,
+                            cwd=sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            env=run_env,
+                        )
+
+                    if execution_kind == "cli":
+                        outcome: dict[str, Any] = {
+                            "kind": "cli",
+                            "exitCode": int(proc.returncode),
+                            "stdout": io_ctx.normalize_text(proc.stdout),
+                            "stderr": io_ctx.normalize_text(proc.stderr),
+                        }
+                    else:
+                        assert res_file is not None
+                        if proc.returncode != 0 or not res_file.exists():
+                            raise RuntimeError(
+                                f"Tcl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                            )
+                        payload = json.loads(res_file.read_text(encoding="utf-8"))
+                        out_kind = payload.get("kind")
+                        _demand(out_kind in ("return", "throw"), f"Invalid Tcl harness outcome kind: {out_kind!r}")
+                        out_args = copy.deepcopy(prepared["args"])
+                        out_val = io_ctx.normalize_value(decode_readable(payload.get("value")))
+                        outcome = {
+                            "kind": out_kind,
+                            "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                        }
+                    raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                    cur = io_ctx.finalize(outcome=outcome, raw_trace=raw_trace, extra_recorded_calls=extra_calls)
             else:
-                if instrument or uses_rpc:
+                sandbox_dir = root_dir / f"work_{run_idx}"
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+                if multifile:
+                    for rel, content in prepared["files"].items():
+                        norm_rel = _safe_sandbox_rel_path(rel)
+                        sp = sandbox_dir / norm_rel
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        sp.write_text(content, encoding="utf-8")
+                    entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+                else:
+                    entry_script = sandbox_dir / "solution.tcl"
+                    entry_script.write_text(prepared["source"], encoding="utf-8")
+
+                if execution_kind == "cli" and world_mode == "scripted" and init_fs:
+                    for rel, content in init_fs.items():
+                        fp = sandbox_dir / rel
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_text(content, encoding="utf-8")
+
+                if execution_kind == "cli" and world_mode == "scripted" and init_env:
+                    extra_env.update(init_env)
+
+                res_file = None
+                if execution_kind == "function":
+                    args_file = meta_dir / f"args_{run_idx}.json"
+                    res_file = meta_dir / f"res_{run_idx}.json"
+                    if res_file.exists():
+                        res_file.unlink()
+                    args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
                     extra_env["TINKER_TCL_JSON_FILE"] = str(json_file)
                     if uses_rpc:
                         extra_env["TINKER_TCL_HOST_FILE"] = str(host_file)
                     if instrument:
                         extra_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
                     extra_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
-                    cmd = ["tclsh", str(cli_harness), *argv]
+                    extra_env["TINKER_TCL_ENTRY_PROC"] = str(prepared["entry"])
+                    extra_env["TINKER_TCL_ARGS_FILE"] = str(args_file)
+                    extra_env["TINKER_TCL_RESULT_FILE"] = str(res_file)
+                    cmd = ["tclsh", str(fn_harness)]
                 else:
-                    cmd = ["tclsh", str(entry_script), *argv]
+                    if instrument or uses_rpc:
+                        extra_env["TINKER_TCL_JSON_FILE"] = str(json_file)
+                        if uses_rpc:
+                            extra_env["TINKER_TCL_HOST_FILE"] = str(host_file)
+                        if instrument:
+                            extra_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
+                        extra_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
+                        cmd = ["tclsh", str(cli_harness), *argv]
+                    else:
+                        cmd = ["tclsh", str(entry_script), *argv]
 
-            broker = _HostRpcBroker(
-                world_mode=world_mode,
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-
-            if uses_rpc:
-                proc = _run_binary_with_rpc(
-                    cmd,
-                    cwd=sandbox_dir,
-                    stdin_text=stdin_text,
-                    timeout_s=timeout_s,
-                    extra_env=extra_env,
-                    broker=broker,
+                broker = _HostRpcBroker(
+                    world_mode=world_mode,
+                    initial_world=prepared.get("initialWorld"),
+                    fixture_calls=prepared["fixture"]["calls"],
+                    trace_file=trace_file,
                 )
-            else:
-                env = {**os.environ, **extra_env}
-                try:
-                    proc = subprocess.run(
+
+                if uses_rpc:
+                    proc = _run_binary_with_rpc(
                         cmd,
-                        cwd=str(sandbox_dir),
-                        input=stdin_text,
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=timeout_s,
-                        check=False,
+                        cwd=sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        extra_env=extra_env,
+                        broker=broker,
                     )
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"Tcl execution timed out after {timeout_s:g}s")
+                else:
+                    env = {**os.environ, **extra_env}
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=str(sandbox_dir),
+                            input=stdin_text,
+                            capture_output=True,
+                            text=True,
+                            env=env,
+                            timeout=timeout_s,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(f"Tcl execution timed out after {timeout_s:g}s")
 
-            if execution_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                assert res_file is not None
-                if proc.returncode != 0 or not res_file.exists():
-                    raise RuntimeError(
-                        f"Tcl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
-                    )
-                payload = json.loads(res_file.read_text(encoding="utf-8"))
-                out_kind = payload.get("kind")
-                _demand(out_kind in ("return", "throw"), f"Invalid Tcl harness outcome kind: {out_kind!r}")
-                out_args = copy.deepcopy(prepared["args"])
-                out_val = decode_readable(payload.get("value"))
-                outcome = {
-                    "kind": out_kind,
-                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
-                }
+                if execution_kind == "cli":
+                    outcome = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                    }
+                else:
+                    assert res_file is not None
+                    if proc.returncode != 0 or not res_file.exists():
+                        raise RuntimeError(
+                            f"Tcl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                        )
+                    payload = json.loads(res_file.read_text(encoding="utf-8"))
+                    out_kind = payload.get("kind")
+                    _demand(out_kind in ("return", "throw"), f"Invalid Tcl harness outcome kind: {out_kind!r}")
+                    out_args = copy.deepcopy(prepared["args"])
+                    out_val = decode_readable(payload.get("value"))
+                    outcome = {
+                        "kind": out_kind,
+                        "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                    }
 
-            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
+                raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                cur = {
+                    "outcome": outcome,
+                    "effects": broker.effects,
+                    "recordedCalls": broker.recorded_calls,
+                    "finalWorld": broker.snapshot(),
+                    "rawTrace": raw_trace,
+                }
             if first_res is None:
                 first_res = cur
             else:
@@ -5267,6 +6086,7 @@ def _execute_awk_native(
     timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
     multifile = is_multifile_task(prepared)
     world_mode = prepared["worldMode"]
+    real_io = _is_real_io_task(prepared)
     init_world = prepared.get("initialWorld") or {}
     init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in (init_world.get("fs") or {}).items()}
     init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
@@ -5286,135 +6106,192 @@ def _execute_awk_native(
 
         first_res: dict[str, Any] | None = None
         for run_idx in range(runs):
-            sandbox_dir = root_dir / f"work_{run_idx}"
-            tmp_dir = root_dir / f"tmp_{run_idx}"
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
-
-            script_rel_paths: set[str] = set()
-            prog_paths: list[Path] = []
-            if multifile:
-                awk_order = _resolve_awk_source_order(prepared["files"], prepared["entryFile"])
-                for rel, content in prepared["files"].items():
-                    norm_rel = _safe_sandbox_rel_path(rel)
-                    script_rel_paths.add(norm_rel)
-                    sp = sandbox_dir / norm_rel
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    src_text = instrument_awk_source(content) if (instrument and rel in awk_order) else content
-                    sp.write_text(src_text, encoding="utf-8")
-                for rel in awk_order:
-                    prog_paths.append(sandbox_dir / _safe_sandbox_rel_path(rel))
-            else:
-                src_text = instrument_awk_source(prepared["source"]) if instrument else prepared["source"]
-                main_awk = meta_dir / f"main_{run_idx}.awk"
-                main_awk.write_text(src_text, encoding="utf-8")
-                prog_paths.append(main_awk)
-
-            for rel, content in init_fs.items():
-                fp = sandbox_dir / rel
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(content, encoding="utf-8")
-
             trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
             if trace_file is not None and trace_file.exists():
                 trace_file.unlink()
 
-            cmd: list[str] = ["awk", *leading_opts]
-            if instrument and trace_file is not None:
-                cmd.extend(["-v", f"__tinker_tr_file={trace_file}", "-f", str(trace_lib_path)])
-            for pp in prog_paths:
-                cmd.extend(["-f", str(pp)])
-            if instrument:
-                cmd.extend(["-f", str(trace_end_path)])
-            if trailing_args:
-                cmd.extend(trailing_args)
+            if real_io:
+                with _RealIoRunContext(
+                    prepared,
+                    root_dir=root_dir,
+                    run_idx=run_idx,
+                    extra_env={},
+                    trace_file=trace_file,
+                    instrument=instrument,
+                ) as io_ctx:
+                    sandbox_dir = io_ctx.sandbox_dir
+                    script_rel_paths: set[str] = set()
+                    prog_paths: list[Path] = []
+                    if multifile:
+                        awk_order = _resolve_awk_source_order(prepared["files"], prepared["entryFile"])
+                        for rel, content in prepared["files"].items():
+                            norm_rel = _safe_sandbox_rel_path(rel)
+                            script_rel_paths.add(norm_rel)
+                            sp = sandbox_dir / norm_rel
+                            sp.parent.mkdir(parents=True, exist_ok=True)
+                            src_text = instrument_awk_source(content) if (instrument and rel in awk_order) else content
+                            sp.write_text(src_text, encoding="utf-8")
+                        for rel in awk_order:
+                            prog_paths.append(sandbox_dir / _safe_sandbox_rel_path(rel))
+                    else:
+                        src_text = instrument_awk_source(prepared["source"]) if instrument else prepared["source"]
+                        main_awk = meta_dir / f"main_{run_idx}.awk"
+                        main_awk.write_text(src_text, encoding="utf-8")
+                        prog_paths.append(main_awk)
+                    io_ctx.add_ignore_paths(script_rel_paths)
 
-            env: dict[str, str] = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "LC_ALL": "C",
-                "LANG": "C",
-                "TZ": "UTC",
-                "HOME": str(sandbox_dir),
-                "TMPDIR": str(tmp_dir),
-            }
-            env.update(init_env)
+                    cmd: list[str] = ["awk", *leading_opts]
+                    if instrument and trace_file is not None:
+                        cmd.extend(["-v", f"__tinker_tr_file={trace_file}", "-f", str(trace_lib_path)])
+                    for pp in prog_paths:
+                        cmd.extend(["-f", str(pp)])
+                    if instrument:
+                        cmd.extend(["-f", str(trace_end_path)])
+                    if trailing_args:
+                        cmd.extend(trailing_args)
 
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(sandbox_dir),
-                    input=stdin_text,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(f"AWK execution timed out after {timeout_s:g}s")
+                    run_cmd = io_ctx.wrap_cmd(cmd)
+                    proc = _run_binary_clean_env(
+                        run_cmd,
+                        cwd=sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        env=io_ctx.run_env,
+                    )
+                    outcome: dict[str, Any] = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": io_ctx.normalize_text(proc.stdout),
+                        "stderr": io_ctx.normalize_text(proc.stderr),
+                    }
+                    raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                    cur = io_ctx.finalize(outcome=outcome, raw_trace=raw_trace)
+            else:
+                sandbox_dir = root_dir / f"work_{run_idx}"
+                tmp_dir = root_dir / f"tmp_{run_idx}"
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+                tmp_dir.mkdir(parents=True, exist_ok=True)
 
-            final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
-            outcome: dict[str, Any] = {
-                "kind": "cli",
-                "exitCode": int(proc.returncode),
-                "stdout": proc.stdout,
-                "stderr": proc.stderr,
-            }
+                script_rel_paths = set()
+                prog_paths = []
+                if multifile:
+                    awk_order = _resolve_awk_source_order(prepared["files"], prepared["entryFile"])
+                    for rel, content in prepared["files"].items():
+                        norm_rel = _safe_sandbox_rel_path(rel)
+                        script_rel_paths.add(norm_rel)
+                        sp = sandbox_dir / norm_rel
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        src_text = instrument_awk_source(content) if (instrument and rel in awk_order) else content
+                        sp.write_text(src_text, encoding="utf-8")
+                    for rel in awk_order:
+                        prog_paths.append(sandbox_dir / _safe_sandbox_rel_path(rel))
+                else:
+                    src_text = instrument_awk_source(prepared["source"]) if instrument else prepared["source"]
+                    main_awk = meta_dir / f"main_{run_idx}.awk"
+                    main_awk.write_text(src_text, encoding="utf-8")
+                    prog_paths.append(main_awk)
 
-            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
-            effects: list[dict[str, Any]] = []
-            recorded_calls: list[dict[str, Any]] = []
-            final_world: dict[str, Any] | None = None
+                for rel, content in init_fs.items():
+                    fp = sandbox_dir / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(content, encoding="utf-8")
 
-            if world_mode == "stateful":
-                call_seq = 0
+                cmd = ["awk", *leading_opts]
+                if instrument and trace_file is not None:
+                    cmd.extend(["-v", f"__tinker_tr_file={trace_file}", "-f", str(trace_lib_path)])
+                for pp in prog_paths:
+                    cmd.extend(["-f", str(pp)])
+                if instrument:
+                    cmd.extend(["-f", str(trace_end_path)])
+                if trailing_args:
+                    cmd.extend(trailing_args)
 
-                def _rec_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
-                    nonlocal call_seq
-                    cid = call_seq
-                    call_seq += 1
-                    ag = describe_graph(c_args)
-                    effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
-                    effects.append({
-                        "kind": "settlement",
-                        "call": cid,
-                        "operation": op,
-                        "status": "fulfilled",
-                        "result": describe_graph([c_val], allow_exceptions=True),
-                    })
-                    recorded_calls.append({
-                        "operation": op,
-                        "arguments": copy.deepcopy(c_args),
-                        "argumentGraph": ag,
-                        "status": "fulfilled",
-                        "result": copy.deepcopy(c_val),
-                    })
+                env: dict[str, str] = {
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "TZ": "UTC",
+                    "HOME": str(sandbox_dir),
+                    "TMPDIR": str(tmp_dir),
+                }
+                env.update(init_env)
 
-                num_reads = 0
-                for ek in sorted(init_env.keys()):
-                    _rec_world_call("env.get", [ek], init_env[ek])
-                    num_reads += 1
-                for fp_rel in sorted(init_fs.keys()):
-                    _rec_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
-                    num_reads += 1
-                for fp_rel in sorted(final_fs.keys()):
-                    if init_fs.get(fp_rel) != final_fs[fp_rel]:
-                        _rec_world_call("fs.writeText", [fp_rel, final_fs[fp_rel]], None)
-                for fp_rel in sorted(init_fs.keys()):
-                    if fp_rel not in final_fs:
-                        _rec_world_call("fs.unlink", [fp_rel], True)
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"AWK execution timed out after {timeout_s:g}s")
 
-                final_world = {"fs": final_fs}
-                if instrument and num_reads > 0 and raw_trace:
-                    raw_trace = ('{"ev":"turn_split"}\n' * num_reads) + raw_trace
+                final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
+                outcome = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
 
-            cur = {
-                "outcome": outcome,
-                "effects": effects,
-                "recordedCalls": recorded_calls,
-                "finalWorld": final_world,
-                "rawTrace": raw_trace,
-            }
+                raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                effects: list[dict[str, Any]] = []
+                recorded_calls: list[dict[str, Any]] = []
+                final_world: dict[str, Any] | None = None
+
+                if world_mode == "stateful":
+                    call_seq = 0
+
+                    def _rec_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
+                        nonlocal call_seq
+                        cid = call_seq
+                        call_seq += 1
+                        ag = describe_graph(c_args)
+                        effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+                        effects.append({
+                            "kind": "settlement",
+                            "call": cid,
+                            "operation": op,
+                            "status": "fulfilled",
+                            "result": describe_graph([c_val], allow_exceptions=True),
+                        })
+                        recorded_calls.append({
+                            "operation": op,
+                            "arguments": copy.deepcopy(c_args),
+                            "argumentGraph": ag,
+                            "status": "fulfilled",
+                            "result": copy.deepcopy(c_val),
+                        })
+
+                    num_reads = 0
+                    for ek in sorted(init_env.keys()):
+                        _rec_world_call("env.get", [ek], init_env[ek])
+                        num_reads += 1
+                    for fp_rel in sorted(init_fs.keys()):
+                        _rec_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
+                        num_reads += 1
+                    for fp_rel in sorted(final_fs.keys()):
+                        if init_fs.get(fp_rel) != final_fs[fp_rel]:
+                            _rec_world_call("fs.writeText", [fp_rel, final_fs[fp_rel]], None)
+                    for fp_rel in sorted(init_fs.keys()):
+                        if fp_rel not in final_fs:
+                            _rec_world_call("fs.unlink", [fp_rel], True)
+
+                    final_world = {"fs": final_fs}
+                    if instrument and num_reads > 0 and raw_trace:
+                        raw_trace = ('{"ev":"turn_split"}\n' * num_reads) + raw_trace
+
+                cur = {
+                    "outcome": outcome,
+                    "effects": effects,
+                    "recordedCalls": recorded_calls,
+                    "finalWorld": final_world,
+                    "rawTrace": raw_trace,
+                }
             if first_res is None:
                 first_res = cur
             else:
@@ -5939,6 +6816,7 @@ def _execute_lua_native(
     multifile = is_multifile_task(prepared)
     execution_kind = prepared["executionKind"]
     world_mode = prepared["worldMode"]
+    real_io = _is_real_io_task(prepared)
     sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
     uses_rpc = _uses_host_rpc(sources, "lua")
     argv = list(prepared.get("argv") or [])
@@ -5969,26 +6847,6 @@ def _execute_lua_native(
 
         first_res: dict[str, Any] | None = None
         for run_idx in range(runs):
-            sandbox_dir = root_dir / f"work_{run_idx}"
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-
-            if multifile:
-                for rel, content in prepared["files"].items():
-                    norm_rel = _safe_sandbox_rel_path(rel)
-                    sp = sandbox_dir / norm_rel
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    sp.write_text(content, encoding="utf-8")
-                entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
-            else:
-                entry_rel = "solution.lua"
-                (sandbox_dir / entry_rel).write_text(prepared["source"], encoding="utf-8")
-
-            if execution_kind == "cli" and world_mode == "scripted" and init_fs:
-                for rel, content in init_fs.items():
-                    fp = sandbox_dir / rel
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_text(content, encoding="utf-8")
-
             trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
             if trace_file is not None and trace_file.exists():
                 trace_file.unlink()
@@ -5999,104 +6857,234 @@ def _execute_lua_native(
                 "TZ": "UTC",
                 "LUA_PATH": "./?.lua;./?/init.lua;./lib/?.lua;./src/?.lua;;",
             }
-            if execution_kind == "cli" and world_mode == "scripted" and init_env:
-                extra_env.update(init_env)
             if trace_file is not None:
                 extra_env["TINKER_TRACE_FILE"] = str(trace_file)
 
-            res_file: Path | None = None
-            if execution_kind == "function":
-                args_file = meta_dir / f"args_{run_idx}.json"
-                res_file = meta_dir / f"res_{run_idx}.json"
-                if res_file.exists():
-                    res_file.unlink()
-                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
-                extra_env["TINKER_LUA_JSON_FILE"] = str(json_file)
-                if uses_rpc:
-                    extra_env["TINKER_LUA_HOST_FILE"] = str(host_file)
-                if instrument:
-                    extra_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
-                extra_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
-                extra_env["TINKER_LUA_ENTRY_FN"] = str(prepared["entry"])
-                extra_env["TINKER_LUA_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_LUA_RESULT_FILE"] = str(res_file)
-                extra_env["TINKER_LUA_SANDBOX_DIR"] = str(sandbox_dir)
-                cmd = [lua_bin, str(fn_harness)]
+            if real_io:
+                with _RealIoRunContext(
+                    prepared,
+                    root_dir=root_dir,
+                    run_idx=run_idx,
+                    extra_env=extra_env,
+                    trace_file=trace_file,
+                    instrument=instrument,
+                ) as io_ctx:
+                    sandbox_dir = io_ctx.sandbox_dir
+                    script_rel_paths: set[str] = set()
+                    if multifile:
+                        for rel, content in prepared["files"].items():
+                            norm_rel = _safe_sandbox_rel_path(rel)
+                            script_rel_paths.add(norm_rel)
+                            sp = sandbox_dir / norm_rel
+                            sp.parent.mkdir(parents=True, exist_ok=True)
+                            sp.write_text(content, encoding="utf-8")
+                        entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
+                    else:
+                        entry_rel = str(meta_dir / "solution.lua")
+                        (meta_dir / "solution.lua").write_text(prepared["source"], encoding="utf-8")
+                    io_ctx.add_ignore_paths(script_rel_paths)
+
+                    run_env = dict(io_ctx.run_env)
+                    res_file: Path | None = None
+                    if execution_kind == "function":
+                        args_file = meta_dir / f"args_{run_idx}.json"
+                        res_file = meta_dir / f"res_{run_idx}.json"
+                        if res_file.exists():
+                            res_file.unlink()
+                        args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                        run_env["TINKER_LUA_JSON_FILE"] = str(json_file)
+                        if uses_rpc:
+                            run_env["TINKER_LUA_HOST_FILE"] = str(host_file)
+                        if instrument:
+                            run_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
+                        run_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
+                        run_env["TINKER_LUA_ENTRY_FN"] = str(prepared["entry"])
+                        run_env["TINKER_LUA_ARGS_FILE"] = str(args_file)
+                        run_env["TINKER_LUA_RESULT_FILE"] = str(res_file)
+                        run_env["TINKER_LUA_SANDBOX_DIR"] = str(sandbox_dir)
+                        cmd = [lua_bin, str(fn_harness)]
+                    else:
+                        if instrument or uses_rpc:
+                            run_env["TINKER_LUA_JSON_FILE"] = str(json_file)
+                            if uses_rpc:
+                                run_env["TINKER_LUA_HOST_FILE"] = str(host_file)
+                            if instrument:
+                                run_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
+                            run_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
+                            cmd = [lua_bin, str(cli_harness), *argv]
+                        else:
+                            cmd = [lua_bin, entry_rel, *argv]
+
+                    run_cmd = io_ctx.wrap_cmd(cmd)
+                    extra_calls: list[dict[str, Any]] | None = None
+                    if uses_rpc:
+                        broker = _HostRpcBroker(
+                            world_mode="scripted",
+                            initial_world=None,
+                            fixture_calls=prepared["fixture"]["calls"],
+                            trace_file=trace_file,
+                        )
+                        proc = _run_binary_with_rpc(
+                            run_cmd,
+                            cwd=sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            extra_env=run_env,
+                            broker=broker,
+                        )
+                        extra_calls = broker.recorded_calls
+                    else:
+                        proc = _run_binary_clean_env(
+                            run_cmd,
+                            cwd=sandbox_dir,
+                            stdin_text=stdin_text,
+                            timeout_s=timeout_s,
+                            env=run_env,
+                        )
+
+                    if execution_kind == "cli":
+                        outcome: dict[str, Any] = {
+                            "kind": "cli",
+                            "exitCode": int(proc.returncode),
+                            "stdout": io_ctx.normalize_text(proc.stdout),
+                            "stderr": io_ctx.normalize_text(proc.stderr),
+                        }
+                    else:
+                        assert res_file is not None
+                        if proc.returncode != 0 or not res_file.exists():
+                            raise RuntimeError(
+                                f"Lua execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                            )
+                        payload = json.loads(res_file.read_text(encoding="utf-8"))
+                        out_kind = payload.get("kind")
+                        _demand(out_kind in ("return", "throw"), f"Invalid Lua harness outcome kind: {out_kind!r}")
+                        out_args = io_ctx.normalize_value(
+                            decode_readable(payload.get("arguments")) if "arguments" in payload else copy.deepcopy(prepared["args"])
+                        )
+                        out_val = io_ctx.normalize_value(decode_readable(payload.get("value")))
+                        outcome = {
+                            "kind": out_kind,
+                            "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                        }
+                    raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                    cur = io_ctx.finalize(outcome=outcome, raw_trace=raw_trace, extra_recorded_calls=extra_calls)
             else:
-                if instrument or uses_rpc:
+                sandbox_dir = root_dir / f"work_{run_idx}"
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+                if multifile:
+                    for rel, content in prepared["files"].items():
+                        norm_rel = _safe_sandbox_rel_path(rel)
+                        sp = sandbox_dir / norm_rel
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        sp.write_text(content, encoding="utf-8")
+                    entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
+                else:
+                    entry_rel = "solution.lua"
+                    (sandbox_dir / entry_rel).write_text(prepared["source"], encoding="utf-8")
+
+                if execution_kind == "cli" and world_mode == "scripted" and init_fs:
+                    for rel, content in init_fs.items():
+                        fp = sandbox_dir / rel
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_text(content, encoding="utf-8")
+
+                if execution_kind == "cli" and world_mode == "scripted" and init_env:
+                    extra_env.update(init_env)
+
+                res_file = None
+                if execution_kind == "function":
+                    args_file = meta_dir / f"args_{run_idx}.json"
+                    res_file = meta_dir / f"res_{run_idx}.json"
+                    if res_file.exists():
+                        res_file.unlink()
+                    args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
                     extra_env["TINKER_LUA_JSON_FILE"] = str(json_file)
                     if uses_rpc:
                         extra_env["TINKER_LUA_HOST_FILE"] = str(host_file)
                     if instrument:
                         extra_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
                     extra_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
-                    cmd = [lua_bin, str(cli_harness), *argv]
+                    extra_env["TINKER_LUA_ENTRY_FN"] = str(prepared["entry"])
+                    extra_env["TINKER_LUA_ARGS_FILE"] = str(args_file)
+                    extra_env["TINKER_LUA_RESULT_FILE"] = str(res_file)
+                    extra_env["TINKER_LUA_SANDBOX_DIR"] = str(sandbox_dir)
+                    cmd = [lua_bin, str(fn_harness)]
                 else:
-                    cmd = [lua_bin, entry_rel, *argv]
+                    if instrument or uses_rpc:
+                        extra_env["TINKER_LUA_JSON_FILE"] = str(json_file)
+                        if uses_rpc:
+                            extra_env["TINKER_LUA_HOST_FILE"] = str(host_file)
+                        if instrument:
+                            extra_env["TINKER_LUA_TRACE_FILE"] = str(trace_mod_file)
+                        extra_env["TINKER_LUA_ENTRY_FILE"] = entry_rel
+                        cmd = [lua_bin, str(cli_harness), *argv]
+                    else:
+                        cmd = [lua_bin, entry_rel, *argv]
 
-            broker = _HostRpcBroker(
-                world_mode=world_mode,
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-
-            if uses_rpc:
-                proc = _run_binary_with_rpc(
-                    cmd,
-                    cwd=sandbox_dir,
-                    stdin_text=stdin_text,
-                    timeout_s=timeout_s,
-                    extra_env=extra_env,
-                    broker=broker,
+                broker = _HostRpcBroker(
+                    world_mode=world_mode,
+                    initial_world=prepared.get("initialWorld"),
+                    fixture_calls=prepared["fixture"]["calls"],
+                    trace_file=trace_file,
                 )
-            else:
-                env = {**os.environ, **extra_env}
-                try:
-                    proc = subprocess.run(
+
+                if uses_rpc:
+                    proc = _run_binary_with_rpc(
                         cmd,
-                        cwd=str(sandbox_dir),
-                        input=stdin_text,
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=timeout_s,
-                        check=False,
+                        cwd=sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        extra_env=extra_env,
+                        broker=broker,
                     )
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"Lua execution timed out after {timeout_s:g}s")
+                else:
+                    env = {**os.environ, **extra_env}
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            cwd=str(sandbox_dir),
+                            input=stdin_text,
+                            capture_output=True,
+                            text=True,
+                            env=env,
+                            timeout=timeout_s,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError(f"Lua execution timed out after {timeout_s:g}s")
 
-            if execution_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                assert res_file is not None
-                if proc.returncode != 0 or not res_file.exists():
-                    raise RuntimeError(
-                        f"Lua execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
-                    )
-                payload = json.loads(res_file.read_text(encoding="utf-8"))
-                out_kind = payload.get("kind")
-                _demand(out_kind in ("return", "throw"), f"Invalid Lua harness outcome kind: {out_kind!r}")
-                out_args = decode_readable(payload.get("arguments")) if "arguments" in payload else copy.deepcopy(prepared["args"])
-                out_val = decode_readable(payload.get("value"))
-                outcome = {
-                    "kind": out_kind,
-                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
-                }
+                if execution_kind == "cli":
+                    outcome = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": proc.stdout,
+                        "stderr": proc.stderr,
+                    }
+                else:
+                    assert res_file is not None
+                    if proc.returncode != 0 or not res_file.exists():
+                        raise RuntimeError(
+                            f"Lua execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                        )
+                    payload = json.loads(res_file.read_text(encoding="utf-8"))
+                    out_kind = payload.get("kind")
+                    _demand(out_kind in ("return", "throw"), f"Invalid Lua harness outcome kind: {out_kind!r}")
+                    out_args = decode_readable(payload.get("arguments")) if "arguments" in payload else copy.deepcopy(prepared["args"])
+                    out_val = decode_readable(payload.get("value"))
+                    outcome = {
+                        "kind": out_kind,
+                        "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                    }
 
-            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
+                raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+                cur = {
+                    "outcome": outcome,
+                    "effects": broker.effects,
+                    "recordedCalls": broker.recorded_calls,
+                    "finalWorld": broker.snapshot(),
+                    "rawTrace": raw_trace,
+                }
             if first_res is None:
                 first_res = cur
             else:
@@ -6151,6 +7139,7 @@ def _execute_jq_native(
     timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
     multifile = is_multifile_task(prepared)
     world_mode = prepared["worldMode"]
+    real_io = _is_real_io_task(prepared)
     init_world = prepared.get("initialWorld") or {}
     init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in (init_world.get("fs") or {}).items()}
     init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
@@ -6165,133 +7154,200 @@ def _execute_jq_native(
 
         first_res: dict[str, Any] | None = None
         for run_idx in range(runs):
-            sandbox_dir = root_dir / f"work_{run_idx}"
-            tmp_dir = root_dir / f"tmp_{run_idx}"
-            sandbox_dir.mkdir(parents=True, exist_ok=True)
-            tmp_dir.mkdir(parents=True, exist_ok=True)
+            if real_io:
+                with _RealIoRunContext(
+                    prepared,
+                    root_dir=root_dir,
+                    run_idx=run_idx,
+                    extra_env={},
+                    trace_file=None,
+                    instrument=instrument,
+                ) as io_ctx:
+                    sandbox_dir = io_ctx.sandbox_dir
+                    script_rel_paths: set[str] = set()
+                    lib_dirs: list[Path] = []
+                    if multifile:
+                        entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
+                        seen_dirs: set[Path] = set()
+                        for rel, content in sorted(prepared["files"].items()):
+                            norm_rel = _safe_sandbox_rel_path(rel)
+                            script_rel_paths.add(norm_rel)
+                            sp = sandbox_dir / norm_rel
+                            sp.parent.mkdir(parents=True, exist_ok=True)
+                            is_lib = norm_rel != entry_rel
+                            src_text = (
+                                instrument_jq_source(content, is_library=is_lib)
+                                if (instrument and norm_rel.endswith(".jq"))
+                                else content
+                            )
+                            sp.write_text(src_text, encoding="utf-8")
+                            if norm_rel.endswith(".jq") and sp.parent not in seen_dirs:
+                                seen_dirs.add(sp.parent)
+                                lib_dirs.append(sp.parent)
+                        if sandbox_dir not in seen_dirs:
+                            lib_dirs.insert(0, sandbox_dir)
+                        entry_path = sandbox_dir / entry_rel
+                    else:
+                        src_text = instrument_jq_source(prepared["source"], is_library=False) if instrument else prepared["source"]
+                        entry_path = meta_dir / f"main_{run_idx}.jq"
+                        entry_path.write_text(src_text, encoding="utf-8")
+                    io_ctx.add_ignore_paths(script_rel_paths)
 
-            script_rel_paths: set[str] = set()
-            lib_dirs: list[Path] = []
-            if multifile:
-                entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
-                seen_dirs: set[Path] = set()
-                for rel, content in sorted(prepared["files"].items()):
-                    norm_rel = _safe_sandbox_rel_path(rel)
-                    script_rel_paths.add(norm_rel)
-                    sp = sandbox_dir / norm_rel
-                    sp.parent.mkdir(parents=True, exist_ok=True)
-                    is_lib = norm_rel != entry_rel
-                    src_text = (
-                        instrument_jq_source(content, is_library=is_lib)
-                        if (instrument and norm_rel.endswith(".jq"))
-                        else content
+                    cmd: list[str] = [jq_bin, *leading_opts]
+                    for ld in lib_dirs:
+                        cmd.extend(["-L", str(ld)])
+                    cmd.extend(["-f", str(entry_path)])
+                    if trailing_args:
+                        cmd.extend(trailing_args)
+
+                    run_cmd = io_ctx.wrap_cmd(cmd)
+                    proc = _run_binary_clean_env(
+                        run_cmd,
+                        cwd=sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        env=io_ctx.run_env,
                     )
-                    sp.write_text(src_text, encoding="utf-8")
-                    if norm_rel.endswith(".jq") and sp.parent not in seen_dirs:
-                        seen_dirs.add(sp.parent)
-                        lib_dirs.append(sp.parent)
-                if sandbox_dir not in seen_dirs:
-                    lib_dirs.insert(0, sandbox_dir)
-                entry_path = sandbox_dir / entry_rel
+                    if instrument:
+                        raw_trace, clean_stderr = extract_jq_trace_and_stderr(proc.stderr)
+                    else:
+                        raw_trace, clean_stderr = "", proc.stderr
+
+                    outcome: dict[str, Any] = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": io_ctx.normalize_text(proc.stdout),
+                        "stderr": io_ctx.normalize_text(clean_stderr),
+                    }
+                    cur = io_ctx.finalize(outcome=outcome, raw_trace=raw_trace)
             else:
-                src_text = instrument_jq_source(prepared["source"], is_library=False) if instrument else prepared["source"]
-                entry_path = meta_dir / f"main_{run_idx}.jq"
-                entry_path.write_text(src_text, encoding="utf-8")
+                sandbox_dir = root_dir / f"work_{run_idx}"
+                tmp_dir = root_dir / f"tmp_{run_idx}"
+                sandbox_dir.mkdir(parents=True, exist_ok=True)
+                tmp_dir.mkdir(parents=True, exist_ok=True)
 
-            for rel, content in init_fs.items():
-                fp = sandbox_dir / rel
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(content, encoding="utf-8")
+                script_rel_paths = set()
+                lib_dirs = []
+                if multifile:
+                    entry_rel = _safe_sandbox_rel_path(prepared["entryFile"])
+                    seen_dirs = set()
+                    for rel, content in sorted(prepared["files"].items()):
+                        norm_rel = _safe_sandbox_rel_path(rel)
+                        script_rel_paths.add(norm_rel)
+                        sp = sandbox_dir / norm_rel
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        is_lib = norm_rel != entry_rel
+                        src_text = (
+                            instrument_jq_source(content, is_library=is_lib)
+                            if (instrument and norm_rel.endswith(".jq"))
+                            else content
+                        )
+                        sp.write_text(src_text, encoding="utf-8")
+                        if norm_rel.endswith(".jq") and sp.parent not in seen_dirs:
+                            seen_dirs.add(sp.parent)
+                            lib_dirs.append(sp.parent)
+                    if sandbox_dir not in seen_dirs:
+                        lib_dirs.insert(0, sandbox_dir)
+                    entry_path = sandbox_dir / entry_rel
+                else:
+                    src_text = instrument_jq_source(prepared["source"], is_library=False) if instrument else prepared["source"]
+                    entry_path = meta_dir / f"main_{run_idx}.jq"
+                    entry_path.write_text(src_text, encoding="utf-8")
 
-            cmd: list[str] = [jq_bin, *leading_opts]
-            for ld in lib_dirs:
-                cmd.extend(["-L", str(ld)])
-            cmd.extend(["-f", str(entry_path)])
-            if trailing_args:
-                cmd.extend(trailing_args)
+                for rel, content in init_fs.items():
+                    fp = sandbox_dir / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(content, encoding="utf-8")
 
-            env: dict[str, str] = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "LC_ALL": "C",
-                "LANG": "C",
-                "TZ": "UTC",
-                "HOME": str(sandbox_dir),
-                "TMPDIR": str(tmp_dir),
-            }
-            env.update(init_env)
+                cmd = [jq_bin, *leading_opts]
+                for ld in lib_dirs:
+                    cmd.extend(["-L", str(ld)])
+                cmd.extend(["-f", str(entry_path)])
+                if trailing_args:
+                    cmd.extend(trailing_args)
 
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(sandbox_dir),
-                    input=stdin_text,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=timeout_s,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(f"jq execution timed out after {timeout_s:g}s")
+                env: dict[str, str] = {
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "LC_ALL": "C",
+                    "LANG": "C",
+                    "TZ": "UTC",
+                    "HOME": str(sandbox_dir),
+                    "TMPDIR": str(tmp_dir),
+                }
+                env.update(init_env)
 
-            if instrument:
-                raw_trace, clean_stderr = extract_jq_trace_and_stderr(proc.stderr)
-            else:
-                raw_trace, clean_stderr = "", proc.stderr
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"jq execution timed out after {timeout_s:g}s")
 
-            final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
-            outcome: dict[str, Any] = {
-                "kind": "cli",
-                "exitCode": int(proc.returncode),
-                "stdout": proc.stdout,
-                "stderr": clean_stderr,
-            }
+                if instrument:
+                    raw_trace, clean_stderr = extract_jq_trace_and_stderr(proc.stderr)
+                else:
+                    raw_trace, clean_stderr = "", proc.stderr
 
-            effects: list[dict[str, Any]] = []
-            recorded_calls: list[dict[str, Any]] = []
-            final_world: dict[str, Any] | None = None
-            if world_mode == "stateful":
-                call_seq = 0
+                final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
+                outcome = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": clean_stderr,
+                }
 
-                def _rec_jq_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
-                    nonlocal call_seq
-                    cid = call_seq
-                    call_seq += 1
-                    ag = describe_graph(c_args)
-                    effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
-                    effects.append({
-                        "kind": "settlement",
-                        "call": cid,
-                        "operation": op,
-                        "status": "fulfilled",
-                        "result": describe_graph([c_val], allow_exceptions=True),
-                    })
-                    recorded_calls.append({
-                        "operation": op,
-                        "arguments": copy.deepcopy(c_args),
-                        "argumentGraph": ag,
-                        "status": "fulfilled",
-                        "result": copy.deepcopy(c_val),
-                    })
+                effects: list[dict[str, Any]] = []
+                recorded_calls: list[dict[str, Any]] = []
+                final_world: dict[str, Any] | None = None
+                if world_mode == "stateful":
+                    call_seq = 0
 
-                num_reads = 0
-                for ek in sorted(init_env.keys()):
-                    _rec_jq_world_call("env.get", [ek], init_env[ek])
-                    num_reads += 1
-                for fp_rel in sorted(init_fs.keys()):
-                    _rec_jq_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
-                    num_reads += 1
-                final_world = {"fs": final_fs}
-                if instrument and num_reads > 0 and raw_trace:
-                    raw_trace = ('{"ev":"turn_split"}\n' * num_reads) + raw_trace
+                    def _rec_jq_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
+                        nonlocal call_seq
+                        cid = call_seq
+                        call_seq += 1
+                        ag = describe_graph(c_args)
+                        effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+                        effects.append({
+                            "kind": "settlement",
+                            "call": cid,
+                            "operation": op,
+                            "status": "fulfilled",
+                            "result": describe_graph([c_val], allow_exceptions=True),
+                        })
+                        recorded_calls.append({
+                            "operation": op,
+                            "arguments": copy.deepcopy(c_args),
+                            "argumentGraph": ag,
+                            "status": "fulfilled",
+                            "result": copy.deepcopy(c_val),
+                        })
 
-            cur = {
-                "outcome": outcome,
-                "effects": effects,
-                "recordedCalls": recorded_calls,
-                "finalWorld": final_world,
-                "rawTrace": raw_trace,
-            }
+                    num_reads = 0
+                    for ek in sorted(init_env.keys()):
+                        _rec_jq_world_call("env.get", [ek], init_env[ek])
+                        num_reads += 1
+                    for fp_rel in sorted(init_fs.keys()):
+                        _rec_jq_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
+                        num_reads += 1
+                    final_world = {"fs": final_fs}
+                    if instrument and num_reads > 0 and raw_trace:
+                        raw_trace = ('{"ev":"turn_split"}\n' * num_reads) + raw_trace
+
+                cur = {
+                    "outcome": outcome,
+                    "effects": effects,
+                    "recordedCalls": recorded_calls,
+                    "finalWorld": final_world,
+                    "rawTrace": raw_trace,
+                }
             if first_res is None:
                 first_res = cur
             else:
