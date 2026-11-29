@@ -1,0 +1,170 @@
+{
+  "schema": "spec-exec-bench-v2-audit/v1",
+  "passed": true,
+  "family_spec_invariance": {
+    "passed": true,
+    "rows_audited": 208,
+    "unique_families": 74,
+    "unique_source_hashes": 75,
+    "family_spec_mismatches": [],
+    "source_hash_spec_mismatches": [],
+    "leakage_failures": [],
+    "leakage_failure_count": 0,
+    "naturalness_failures": [],
+    "naturalness_failure_count": 0,
+    "code_tool_violations": []
+  },
+  "union_invariance_with_train": {
+    "passed": true,
+    "rows_audited": 536,
+    "unique_families": 166,
+    "unique_source_hashes": 171,
+    "family_spec_mismatches": [],
+    "source_hash_spec_mismatches": [],
+    "leakage_failures": [],
+    "leakage_failure_count": 0,
+    "naturalness_failures": [],
+    "naturalness_failure_count": 0,
+    "code_tool_violations": []
+  },
+  "scripted_tool_hygiene": {
+    "passed": true,
+    "rows_audited": 208,
+    "ut_wrapper_count": 0,
+    "ut_violations": [],
+    "unused_scripted_tool_decl_count": 0,
+    "unused_scripted_tool_decls": [],
+    "dangling_scripted_fs_exists_count": 0,
+    "dangling_scripted_fs_exists": [],
+    "code_tool_violation_count": 0,
+    "code_tool_violations": []
+  },
+  "cross_corpus_disjointness": {
+    "passed": true,
+    "all_18_langs_disjoint_vs_stage14_wave17_wave18_wave18b": true,
+    "polyglot_15_langs_disjoint_vs_all_including_stage13": true,
+    "by_corpus": {
+      "wave18b_train": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "wave17a_train": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "wave17b_train": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "wave18_sft": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "wave18_rl": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "stage14a_sft": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "stage14b_rl": {
+        "all_18_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "stage13_oss_only": {
+        "all_18_langs": {
+          "family_overlap": 25,
+          "source_hash_overlap": 25,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      },
+      "stage13_sft": {
+        "all_18_langs": {
+          "family_overlap": 3,
+          "source_hash_overlap": 3,
+          "oss_repo_overlap": 0
+        },
+        "polyglot_15_langs": {
+          "family_overlap": 0,
+          "source_hash_overlap": 0,
+          "oss_repo_overlap": 0
+        }
+      }
+    }
+  },
+  "preflight_65k": {
+    "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    "max_context_tokens": 65536,
+    "input_rows": 208,
+    "passed_rows": 208,
+    "dropped_rows": 0,
+    "pass_rate": 1.0,
+    "max_total_tokens": 7264,
+    "mean_total_tokens": 4031.5,
+    "max_prompt_tokens": 3947,
+    "mean_prompt_tokens": 1957.1,
+    "dropped_samples": []
+  }
+}

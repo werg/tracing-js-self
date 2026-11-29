@@ -1,0 +1,46 @@
+{
+  "schema": "wave18b-spec-to-exec-v2-audit/v1",
+  "passed": true,
+  "family_spec_invariance": {
+    "passed": true,
+    "rows_audited": 328,
+    "unique_families": 92,
+    "unique_source_hashes": 96,
+    "family_spec_mismatches": [],
+    "source_hash_spec_mismatches": [],
+    "leakage_failures": [],
+    "leakage_failure_count": 0,
+    "naturalness_failures": [],
+    "naturalness_failure_count": 0,
+    "code_tool_violations": []
+  },
+  "scripted_tool_hygiene": {
+    "passed": true,
+    "rows_audited": 328,
+    "ut_wrapper_count": 0,
+    "ut_violations": [],
+    "unused_scripted_tool_decl_count": 0,
+    "unused_scripted_tool_decls": [],
+    "dangling_scripted_fs_exists_count": 0,
+    "dangling_scripted_fs_exists": [],
+    "code_tool_violation_count": 0,
+    "code_tool_violations": []
+  },
+  "replay_stats": {
+    "ok": 536
+  },
+  "replay_failures": [],
+  "preflight_65k": {
+    "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    "max_context_tokens": 65536,
+    "input_rows": 328,
+    "passed_rows": 328,
+    "dropped_rows": 0,
+    "pass_rate": 1.0,
+    "max_total_tokens": 7250,
+    "mean_total_tokens": 3969.4,
+    "max_prompt_tokens": 2668,
+    "mean_prompt_tokens": 1991.2,
+    "dropped_samples": []
+  }
+}

@@ -1628,10 +1628,16 @@ def _validate_sql_action_object(action: Any) -> dict[str, Any]:
                 norm = {**item, "type": "call"}
                 validated_calls.append(_validate_sql_action_object(norm))
         return {"type": "calls", "calls": validated_calls}
-    if action_type == "complete":
+    if action_type == "complete" or (action_type is None and action.get("kind") in ("return", "throw")):
         keys = set(action.keys())
+        allowed_sets = (
+            {"type", "kind", "value"},
+            {"type", "kind", "value", "arguments"},
+            {"kind", "value"},
+            {"kind", "value", "arguments"},
+        )
         _demand(
-            keys in ({"type", "kind", "value"}, {"type", "kind", "value", "arguments"})
+            keys in allowed_sets
             and action.get("kind") in ("return", "throw"),
             "Invalid SQL completion action",
         )
@@ -1655,7 +1661,9 @@ def parse_sql_action(input_val: Any) -> dict[str, Any]:
     for match in fenced:
         try:
             parsed = json.loads(match.group(1).strip())
-            if isinstance(parsed, dict) and isinstance(parsed.get("type"), str):
+            if isinstance(parsed, dict) and (
+                isinstance(parsed.get("type"), str) or parsed.get("kind") in ("return", "throw")
+            ):
                 action_fences.append((match, parsed))
         except Exception:
             pass
@@ -1677,10 +1685,26 @@ def parse_sql_action(input_val: Any) -> dict[str, Any]:
             raise TypeError("Expected one JSON action") from exc
         return _validate_sql_action_object(parsed)
 
+    action: Any = None
     try:
         action = json.loads(trimmed)
-    except Exception as exc:
-        raise TypeError("Expected one JSON action") from exc
+    except Exception:
+        body = re.sub(r"[.!?]+$", "", trimmed).rstrip()
+        if body.endswith("}"):
+            pos = body.rfind("{")
+            while pos >= 0:
+                try:
+                    cand = json.loads(body[pos:])
+                    if isinstance(cand, dict) and (
+                        isinstance(cand.get("type"), str) or cand.get("kind") in ("return", "throw")
+                    ):
+                        action = cand
+                        break
+                except Exception:
+                    pass
+                pos = body.rfind("{", 0, pos)
+        if action is None:
+            raise TypeError("Expected one JSON action")
     return _validate_sql_action_object(action)
 
 

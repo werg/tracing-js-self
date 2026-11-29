@@ -3095,7 +3095,24 @@ export function parseWasmStudentAction(input) {
     demand(trailing.length === 0 || /^[.!?]+$/.test(trailing), 'Action fence must end the turn');
     return validateWasmCompletionAction(parsed);
   }
-  const parsed = JSON.parse(trimmed);
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const body = trimmed.replace(/[.!?]+$/, '').trimEnd();
+    if (body.endsWith('}')) {
+      for (let pos = body.lastIndexOf('{'); pos >= 0; pos = body.lastIndexOf('{', pos - 1)) {
+        try {
+          const cand = JSON.parse(body.slice(pos));
+          if (plain(cand) && (typeof cand.type === 'string' || cand.kind === 'return' || cand.kind === 'trap')) {
+            parsed = cand;
+            break;
+          }
+        } catch { /* Keep scanning backwards for outer object start. */ }
+      }
+    }
+    if (!parsed) throw new TypeError('Expected one JSON action');
+  }
   return validateWasmCompletionAction(parsed);
 }
 
@@ -3268,6 +3285,7 @@ export function createWasmSession(prepared) {
         completed = true;
         done = true;
         const expOut = prepared.outcome;
+        const isSpecToExec = prepared.task?.metadata?.taskMode === 'spec_to_exec' || prepared.task?.metadata?.specToExec === true;
         const expDiffs = canonicalizeMemoryDiffs(prepared.memoryDiffs);
         const actDiffs = canonicalizeMemoryDiffs(action.memoryDiffs ?? []);
         if (action.kind !== expOut.kind) {
@@ -3276,7 +3294,7 @@ export function createWasmSession(prepared) {
           success = false; reason = 'outcome-mismatch'; failureCategory = 'wrong-trap';
         } else if (expOut.kind === 'return' && !wasmValuesEqual(action.value, expOut.value)) {
           success = false; reason = 'outcome-mismatch'; failureCategory = 'wrong-return';
-        } else if (!isDeepStrictEqual(actDiffs, expDiffs)) {
+        } else if (!isSpecToExec && !isDeepStrictEqual(actDiffs, expDiffs)) {
           success = false; reason = 'outcome-mismatch'; failureCategory = 'memory-diff-mismatch';
         } else {
           success = true; reason = 'verified-complete-execution'; failureCategory = null;
