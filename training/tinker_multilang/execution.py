@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,7 @@ import subprocess
 import tempfile
 import threading
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
 from tinker_py.codec import decode_readable, describe_graph, encode_readable, realize_graph
 from tinker_py.execution import (
@@ -304,6 +306,8 @@ def _build_multilang_system_prompt(
     multifile: bool = False,
     execution_kind: str = "function",
     world_mode: str = "scripted",
+    real_io: bool = False,
+    uses_host_rpc: bool = True,
 ) -> str:
     label = _LANG_LABELS[language]
     if execution_kind == "cli":
@@ -369,16 +373,24 @@ def _build_multilang_system_prompt(
             "for external calls made by the program; never invent observations. Independent commutative reads in the same epoch may be batched in parallel."
         )
     if world_mode == "stateful":
-        if language in ("bash", "awk", "jq"):
+        if language in ("bash", "awk", "jq") or (real_io and not uses_host_rpc):
             extra.append(
                 "- Stateful virtual world mode: use env.get / fs.readText to inspect initial sandbox environment variables "
-                "and workspace files, and fs.writeText / fs.unlink to record every filesystem mutation produced by the script."
+                "and workspace files, and fs.writeText / fs.unlink to record every filesystem mutation produced by the program."
             )
         else:
             extra.append(
                 "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
             )
-    if language not in ("bash", "awk", "jq") and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
+    if real_io and not uses_host_rpc and any(
+        op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "fs.unlink", "http.request")
+    ):
+        extra.append(
+            "- Real stdlib I/O mappings: native environment reads -> env.get([key]), native sandbox file reads/checks/writes/deletes -> "
+            'fs.readText([path]) / fs.exists([path]) / fs.writeText([path,text]) / fs.unlink([path]), and native HTTP calls -> '
+            'http.request([{"method":m,"url":u,"headers"?:h,"body"?:b}]).'
+        )
+    elif language not in ("bash", "awk", "jq") and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
         if language == "java":
             extra.append(
                 "- Host I/O mappings: Host.envGet(k)->env.get([k]), Host.fsReadText(p)->fs.readText([p]), "
@@ -516,21 +528,48 @@ def _tool_declaration(operation: str, language: str) -> dict[str, Any]:
     }
 
 
+def _is_real_io_task(prepared: dict[str, Any]) -> bool:
+    task = prepared.get("task") if isinstance(prepared.get("task"), dict) else {}
+    return bool(
+        prepared.get("realIo")
+        or task.get("realIo")
+        or prepared.get("httpFixtures")
+        or task.get("httpFixtures")
+    )
+
+
+def _skip_vendor_inst(prepared: dict[str, Any], rel: str) -> bool:
+    """Skip trace-injecting into verbatim third-party vendor/OSS library modules on realIo tasks."""
+    if not _is_real_io_task(prepared):
+        return False
+    norm = rel.replace("\\", "/")
+    return norm.startswith(("vendor/", "src/vendor/", "lib/vendor/", "include/", "org/", "com/"))
+
+
 def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
     tools: set[str] = set()
     world_mode = prepared.get("worldMode") or (prepared.get("task") or {}).get("worldMode") or "scripted"
     language = prepared.get("language") or (prepared.get("task") or {}).get("language") or ""
+    real_io = _is_real_io_task(prepared)
     if world_mode == "stateful":
         iw = prepared.get("initialWorld") or (prepared.get("task") or {}).get("initialWorld") or {}
         ew = prepared.get("expectedFinalWorld") or (prepared.get("task") or {}).get("expectedFinalWorld") or {}
         if "fs" in iw or "fs" in ew:
             tools.update(("fs.exists", "fs.readText", "fs.writeText"))
-            if language in ("bash", "awk", "jq"):
+            if language in ("bash", "awk", "jq") or real_io:
                 tools.add("fs.unlink")
         if "kv" in iw or "kv" in ew:
             tools.update(("kv.get", "kv.set"))
         if "env" in iw:
             tools.add("env.get")
+    if real_io:
+        http_fixtures = prepared.get("httpFixtures") or (prepared.get("task") or {}).get("httpFixtures")
+        fixture_calls = (prepared.get("fixture") or {}).get("calls") or []
+        if http_fixtures or any(
+            isinstance(c, dict) and canonicalize_operation_name(c.get("operation")) == "http.request"
+            for c in fixture_calls
+        ):
+            tools.add("http.request")
     declared = prepared.get("declaredTools")
     if isinstance(declared, list):
         tools.update(t for t in declared if isinstance(t, str) and t)
@@ -546,6 +585,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
     fence = _LANG_FENCES[language]
     execution_kind = prepared.get("executionKind") or "function"
     world_mode = prepared.get("worldMode") or "scripted"
+    real_io = _is_real_io_task(prepared)
     extra_tools = _stateful_world_tools(prepared)
 
     if is_multifile_task(prepared):
@@ -555,8 +595,11 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
         op_set: set[str] = {CODE_LOAD_OPERATION} | extra_tools
         if len(files) > ADAPTIVE_MANIFEST_FILE_THRESHOLD or (prepared.get("task") or {}).get("enableCodeSearch"):
             op_set.update({CODE_SEARCH_OPERATION, CODE_LIST_OPERATION})
+        scanned_host_ops: set[str] = set()
         for src in files.values():
-            op_set.update(_scan_multilang_source_tools(src, language))
+            scanned = _scan_multilang_source_tools(src, language)
+            scanned_host_ops.update(scanned)
+            op_set.update(scanned)
         operations = sorted(op_set)
         manifest = render_multilang_manifest(files, entry_file, loaded_files, language=language)
         parts = [
@@ -574,7 +617,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
         if execution_kind == "cli":
             parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
             parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
-            if language in ("bash", "awk", "tcl", "lua", "jq") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+            if (language in ("bash", "awk", "tcl", "lua", "jq") or real_io) and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
                 iw = prepared["initialWorld"]
                 if iw.get("env"):
                     parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
@@ -585,12 +628,20 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
                 f"Entry: {prepared['entry']} in {entry_file} with arguments "
                 + _json_compact(encode_readable(prepared["args"]))
             )
+            if real_io and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+                iw = prepared["initialWorld"]
+                if iw.get("env"):
+                    parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
+                if iw.get("fs"):
+                    parts.append("Sandbox files: " + _json_compact(dict(sorted(iw["fs"].items()))))
         system_prompt = _build_multilang_system_prompt(
             language,
             operations,
             multifile=True,
             execution_kind=execution_kind,
             world_mode=world_mode,
+            real_io=real_io,
+            uses_host_rpc=bool(scanned_host_ops),
         )
     else:
         scanned_ops = _scan_multilang_source_tools(prepared["source"], language)
@@ -602,7 +653,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
                 "Command argv: " + _json_compact(prepared.get("argv") or []),
                 "Stdin: " + _json_compact(prepared.get("stdin") or ""),
             ]
-            if language in ("bash", "awk", "tcl", "lua", "jq") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+            if (language in ("bash", "awk", "tcl", "lua", "jq") or real_io) and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
                 iw = prepared["initialWorld"]
                 if iw.get("env"):
                     parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
@@ -614,12 +665,20 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
                 f"```{fence}\n{prepared['source']}\n```",
                 f"Entry: {prepared['entry']} with arguments " + _json_compact(encode_readable(prepared["args"])),
             ]
+            if real_io and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+                iw = prepared["initialWorld"]
+                if iw.get("env"):
+                    parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
+                if iw.get("fs"):
+                    parts.append("Sandbox files: " + _json_compact(dict(sorted(iw["fs"].items()))))
         system_prompt = _build_multilang_system_prompt(
             language,
             operations,
             multifile=False,
             execution_kind=execution_kind,
             world_mode=world_mode,
+            real_io=real_io,
+            uses_host_rpc=bool(scanned_ops),
         )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
@@ -751,6 +810,21 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
     enable_handover = bool(input_task.get("enableHandover", False))
     code_load_plan = input_task.get("codeLoadPlan") if isinstance(input_task.get("codeLoadPlan"), list) else None
 
+    http_fixtures_raw = input_task.get("httpFixtures")
+    http_fixtures: list[dict[str, Any]] | None = None
+    if http_fixtures_raw is not None:
+        _demand(isinstance(http_fixtures_raw, list) and all(isinstance(r, dict) for r in http_fixtures_raw), "httpFixtures must be list[dict]")
+        http_fixtures = copy.deepcopy(http_fixtures_raw)
+    real_io = bool(input_task.get("realIo", False) or http_fixtures)
+    http_canonical_origin = str(input_task.get("httpCanonicalOrigin", "http://api.local")).rstrip("/")
+    raw_base_env = input_task.get("httpBaseUrlEnv")
+    if isinstance(raw_base_env, str) and raw_base_env.strip():
+        http_base_url_env: list[str] = [raw_base_env.strip()]
+    elif isinstance(raw_base_env, list) and all(isinstance(x, str) and x.strip() for x in raw_base_env):
+        http_base_url_env = [x.strip() for x in raw_base_env]
+    else:
+        http_base_url_env = ["API_BASE_URL"]
+
     canonical_task: dict[str, Any] = {
         **copy.deepcopy(input_task),
         "id": task_id,
@@ -794,6 +868,14 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
         canonical_task["batchCommutativeReads"] = True
     if enable_handover:
         canonical_task["enableHandover"] = True
+    if real_io:
+        canonical_task["realIo"] = True
+    if http_fixtures is not None:
+        canonical_task["httpFixtures"] = copy.deepcopy(http_fixtures)
+        if http_canonical_origin != "http://api.local":
+            canonical_task["httpCanonicalOrigin"] = http_canonical_origin
+        if http_base_url_env != ["API_BASE_URL"]:
+            canonical_task["httpBaseUrlEnv"] = list(http_base_url_env)
     if multifile:
         assert norm_files is not None and norm_entry_file is not None and norm_initial_loaded is not None
         canonical_task["files"] = norm_files
@@ -816,6 +898,10 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
         "worldMode": world_mode,
         "batchCommutativeReads": batch_reads,
         "enableHandover": enable_handover,
+        "realIo": real_io,
+        "httpFixtures": http_fixtures,
+        "httpCanonicalOrigin": http_canonical_origin,
+        "httpBaseUrlEnv": http_base_url_env,
         "codeLoadPlan": code_load_plan,
         "timeoutMs": timeout_ms,
         "task": canonical_task,
@@ -989,6 +1075,663 @@ def _run_binary_with_rpc(
     if broker.error is not None:
         raise RuntimeError(f"Host RPC error: {broker.error}") from broker.error
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+# ---------------------------------------------------------------------------
+# Real-Life Stdlib/OS Side-Effect Capture Engine:
+#   1) Deterministic Local Loopback HTTP Recording Proxy (_RecordingHttpProxy)
+#   2) Isolated Sandboxed Filesystem + Clean OS Env Capture (_RealIoRunContext)
+# ---------------------------------------------------------------------------
+
+_EPHEMERAL_HTTP_HEADERS = frozenset({
+    "host",
+    "user-agent",
+    "connection",
+    "content-length",
+    "accept-encoding",
+    "te",
+    "transfer-encoding",
+    "expect",
+    "http2-settings",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "pragma",
+    "cache-control",
+})
+
+_DEFAULT_ACCEPT_VALUES = frozenset({
+    "*/*",
+    "text/html, image/gif, image/jpeg, *; q=.2, */*; q=.2",
+})
+
+
+class _RecordingHttpProxy:
+    """Deterministic loopback-only HTTP/1.1 recording proxy for native stdlib clients.
+
+    Binds strictly to ``127.0.0.1:0`` (ephemeral port, zero external network access),
+    serves scripted deterministic route fixtures (including stateful per-route response
+    sequences like 503->200, 429 Retry-After->200, 409 Conflict, 401->refresh->200),
+    emits causal ``turn_split`` markers to the trace file before replying, and records
+    canonical ``http.request`` calls with the ephemeral port rewritten to
+    ``canonical_origin`` (default ``http://api.local``).
+    """
+
+    def __init__(
+        self,
+        routes: list[dict[str, Any]],
+        *,
+        canonical_origin: str = "http://api.local",
+        trace_file: Path | None = None,
+    ) -> None:
+        self._routes = copy.deepcopy(routes)
+        self._canonical_origin = canonical_origin.rstrip("/")
+        parsed_origin = urlsplit(self._canonical_origin)
+        self._canonical_host = parsed_origin.netloc or "api.local"
+        self._trace_file = trace_file
+        self._lock = threading.Lock()
+        self._route_hits: dict[int, int] = {}
+        self.recorded_calls: list[dict[str, Any]] = []
+        self.error: Exception | None = None
+
+        proxy = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _read_body(self) -> bytes:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks: list[bytes] = []
+                    while True:
+                        size_line = self.rfile.readline()
+                        if not size_line:
+                            break
+                        size_str = size_line.split(b";", 1)[0].strip()
+                        if not size_str:
+                            continue
+                        chunk_len = int(size_str, 16)
+                        if chunk_len == 0:
+                            # Consume optional trailer headers until blank line
+                            while True:
+                                trailer = self.rfile.readline()
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    break
+                            break
+                        chunks.append(self.rfile.read(chunk_len))
+                        # Consume trailing CRLF after chunk data
+                        self.rfile.readline()
+                    return b"".join(chunks)
+                raw_len = self.headers.get("Content-Length")
+                if not raw_len:
+                    return b""
+                n = int(raw_len.strip())
+                return self.rfile.read(n) if n > 0 else b""
+
+            def _handle_any(self) -> None:
+                try:
+                    method = self.command.upper()
+                    raw_path = self.path or "/"
+                    if not raw_path.startswith("/"):
+                        # Absolute-form request target (e.g. http://127.0.0.1:port/foo)
+                        sp = urlsplit(raw_path)
+                        raw_path = (sp.path or "/") + (f"?{sp.query}" if sp.query else "")
+                    body_bytes = self._read_body()
+                    body_text = body_bytes.decode("utf-8", errors="replace")
+                    raw_headers: dict[str, str] = {}
+                    for k, v in self.headers.items():
+                        raw_headers[k.lower()] = v.strip()
+                    status, resp_headers, resp_body = proxy._dispatch(
+                        method=method,
+                        raw_path=raw_path,
+                        raw_headers=raw_headers,
+                        body_text=body_text,
+                    )
+                    body_out = resp_body.encode("utf-8")
+                    self.send_response(status)
+                    has_ct = any(k.lower() == "content-type" for k in resp_headers)
+                    for hk, hv in sorted(resp_headers.items()):
+                        if hk.lower() in ("content-length", "connection", "transfer-encoding"):
+                            continue
+                        self.send_header(hk, hv)
+                    if not has_ct:
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body_out)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    if method != "HEAD" and body_out:
+                        self.wfile.write(body_out)
+                    self.wfile.flush()
+                    self.close_connection = True
+                except Exception as exc:
+                    proxy.error = exc
+                    try:
+                        err_bytes = _json_compact({"error": str(exc)}).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_bytes)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(err_bytes)
+                        self.close_connection = True
+                    except Exception:
+                        pass
+
+            do_GET = _handle_any
+            do_POST = _handle_any
+            do_PUT = _handle_any
+            do_PATCH = _handle_any
+            do_DELETE = _handle_any
+            do_HEAD = _handle_any
+            do_OPTIONS = _handle_any
+
+        class _Server(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self._server = _Server(("127.0.0.1", 0), _Handler)
+        self.port: int = int(self._server.server_address[1])
+        self.base_url: str = f"http://127.0.0.1:{self.port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        self._thread.start()
+
+    def normalize_text(self, text: str) -> str:
+        if not text:
+            return text
+        out = text.replace(f"http://127.0.0.1:{self.port}", self._canonical_origin)
+        out = out.replace(f"http://localhost:{self.port}", self._canonical_origin)
+        out = out.replace(f"127.0.0.1:{self.port}", self._canonical_host)
+        out = out.replace(f"localhost:{self.port}", self._canonical_host)
+        return out
+
+    def _emit_turn_split(self) -> None:
+        if self._trace_file is not None:
+            with self._trace_file.open("a", encoding="utf-8") as fh:
+                fh.write('{"ev":"turn_split"}\n')
+                fh.flush()
+
+    def _match_route(
+        self,
+        method: str,
+        raw_path: str,
+        raw_headers: dict[str, str],
+        body_text: str,
+    ) -> tuple[int, dict[str, str], str]:
+        sp = urlsplit(raw_path)
+        req_path = sp.path or "/"
+        req_query = dict(parse_qsl(sp.query, keep_blank_values=True))
+
+        for idx, route in enumerate(self._routes):
+            r_method = str(route.get("method", "*")).upper()
+            if r_method != "*" and r_method != method:
+                continue
+            r_path = route.get("path")
+            if isinstance(r_path, str):
+                if r_path.endswith("*"):
+                    if not (req_path.startswith(r_path[:-1]) or raw_path.startswith(r_path[:-1])):
+                        continue
+                elif r_path != req_path and r_path != raw_path:
+                    continue
+            r_query = route.get("query")
+            if isinstance(r_query, dict):
+                if any(req_query.get(str(qk)) != str(qv) for qk, qv in r_query.items()):
+                    continue
+            r_headers = route.get("headers")
+            if isinstance(r_headers, dict):
+                if any(raw_headers.get(str(hk).lower()) != str(hv) for hk, hv in r_headers.items()):
+                    continue
+            r_body_contains = route.get("bodyContains")
+            if isinstance(r_body_contains, str) and r_body_contains not in body_text:
+                continue
+
+            hit = self._route_hits.get(idx, 0)
+            self._route_hits[idx] = hit + 1
+            seq = route.get("responses")
+            if isinstance(seq, list) and seq:
+                resp_spec = seq[min(hit, len(seq) - 1)]
+            else:
+                resp_spec = route
+            status = int(resp_spec.get("status", 200))
+            raw_rh = resp_spec.get("headers") if isinstance(resp_spec.get("headers"), dict) else resp_spec.get("responseHeaders")
+            resp_headers = {str(k): str(v) for k, v in (raw_rh or {}).items()}
+            raw_body = resp_spec.get("body", "")
+            if isinstance(raw_body, (dict, list)):
+                resp_body = _json_compact(raw_body)
+            else:
+                resp_body = str(raw_body)
+            return status, resp_headers, resp_body
+
+        return 404, {"Content-Type": "application/json"}, _json_compact({
+            "error": "unmatched-route",
+            "method": method,
+            "path": raw_path,
+        })
+
+    def _dispatch(
+        self,
+        *,
+        method: str,
+        raw_path: str,
+        raw_headers: dict[str, str],
+        body_text: str,
+    ) -> tuple[int, dict[str, str], str]:
+        with self._lock:
+            self._emit_turn_split()
+            norm_path = self.normalize_text(raw_path)
+            norm_body = self.normalize_text(body_text)
+            recorded_headers: dict[str, str] = {}
+            for hk in sorted(raw_headers.keys()):
+                if hk in _EPHEMERAL_HTTP_HEADERS:
+                    continue
+                hv = self.normalize_text(raw_headers[hk])
+                if hk == "accept" and hv in _DEFAULT_ACCEPT_VALUES:
+                    continue
+                recorded_headers[hk] = hv
+
+            status, resp_headers, resp_body = self._match_route(
+                method,
+                norm_path,
+                {k: self.normalize_text(v) for k, v in raw_headers.items()},
+                norm_body,
+            )
+            canonical_url = f"{self._canonical_origin}{norm_path}"
+            req_arg: dict[str, Any] = {"method": method, "url": canonical_url}
+            if recorded_headers:
+                req_arg["headers"] = recorded_headers
+            if norm_body:
+                req_arg["body"] = norm_body
+
+            resp_obj: dict[str, Any] = {"status": int(status), "body": resp_body}
+            if resp_headers:
+                resp_obj["headers"] = {k.lower(): v for k, v in sorted(resp_headers.items())}
+
+            arg_list = [req_arg]
+            self.recorded_calls.append({
+                "operation": "http.request",
+                "arguments": arg_list,
+                "argumentGraph": describe_graph(arg_list),
+                "status": "fulfilled",
+                "result": resp_obj,
+            })
+            return status, resp_headers, resp_body
+
+    def close(self) -> None:
+        try:
+            self._server.shutdown()
+        finally:
+            self._server.server_close()
+            self._thread.join(timeout=2.0)
+
+
+def _normalize_nested_strings(value: Any, fn: Any) -> Any:
+    if isinstance(value, str):
+        return fn(value)
+    if isinstance(value, list):
+        return [_normalize_nested_strings(v, fn) for v in value]
+    if isinstance(value, dict):
+        return {k: _normalize_nested_strings(v, fn) for k, v in value.items()}
+    return value
+
+
+class _RealIoRunContext:
+    """Context manager for real stdlib FS + OS env + loopback HTTP side-effect capture."""
+
+    def __init__(
+        self,
+        prepared: dict[str, Any],
+        *,
+        root_dir: Path,
+        run_idx: int,
+        extra_env: dict[str, str],
+        trace_file: Path | None,
+        instrument: bool,
+    ) -> None:
+        self._prepared = prepared
+        self._world_mode: str = prepared["worldMode"]
+        self._instrument = instrument
+        self.sandbox_dir = root_dir / f"work_{run_idx}"
+        self.tmp_dir = root_dir / f"tmp_{run_idx}"
+        self.sandbox_dir.mkdir(parents=True, exist_ok=True)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        init_world = prepared.get("initialWorld") or {}
+        self._init_env: dict[str, str] = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
+        self._init_fs: dict[str, str] = {
+            _safe_sandbox_rel_path(str(k)): str(v) for k, v in (init_world.get("fs") or {}).items()
+        }
+        for rel, content in self._init_fs.items():
+            fp = self.sandbox_dir / rel
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8")
+
+        http_fixtures = prepared.get("httpFixtures")
+        self._canonical_origin: str = prepared.get("httpCanonicalOrigin") or "http://api.local"
+        self._http_base_env: list[str] = list(prepared.get("httpBaseUrlEnv") or ["API_BASE_URL"])
+        self.proxy: _RecordingHttpProxy | None = None
+        if http_fixtures:
+            self.proxy = _RecordingHttpProxy(
+                http_fixtures,
+                canonical_origin=self._canonical_origin,
+                trace_file=trace_file,
+            )
+
+        base_path = os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin"
+        self.run_env: dict[str, str] = {
+            "PATH": base_path,
+            "LC_ALL": "C",
+            "LANG": "C",
+            "TZ": "UTC",
+            "HOME": str(self.sandbox_dir),
+            "TMPDIR": str(self.tmp_dir),
+        }
+        for ek, ev in self._init_env.items():
+            if self.proxy is not None and self._canonical_origin in ev:
+                self.run_env[ek] = ev.replace(self._canonical_origin, self.proxy.base_url)
+            else:
+                self.run_env[ek] = ev
+        if self.proxy is not None:
+            for env_name in self._http_base_env:
+                if env_name not in self._init_env:
+                    self.run_env[env_name] = self.proxy.base_url
+                else:
+                    self.run_env[env_name] = self._init_env[env_name].replace(
+                        self._canonical_origin, self.proxy.base_url
+                    )
+        self.run_env.update(extra_env)
+
+    def __enter__(self) -> "_RealIoRunContext":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.proxy is not None:
+            self.proxy.close()
+
+    def normalize_text(self, text: str) -> str:
+        return self.proxy.normalize_text(text) if self.proxy is not None else text
+
+    def normalize_value(self, value: Any) -> Any:
+        if self.proxy is None:
+            return value
+        return _normalize_nested_strings(value, self.proxy.normalize_text)
+
+    def finalize(
+        self,
+        *,
+        outcome: dict[str, Any],
+        raw_trace: str,
+        extra_recorded_calls: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if self.proxy is not None and self.proxy.error is not None:
+            raise RuntimeError(f"Recording HTTP proxy error: {self.proxy.error}") from self.proxy.error
+
+        final_fs_raw = _snapshot_sandbox_fs(self.sandbox_dir, set())
+        final_fs = {k: self.normalize_text(v) for k, v in final_fs_raw.items()}
+
+        effects: list[dict[str, Any]] = []
+        recorded_calls: list[dict[str, Any]] = []
+        call_seq = 0
+
+        def _append_call(op: str, c_args: list[Any], c_status: str, c_val: Any) -> None:
+            nonlocal call_seq
+            cid = call_seq
+            call_seq += 1
+            ag = describe_graph(c_args)
+            effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+            effects.append({
+                "kind": "settlement",
+                "call": cid,
+                "operation": op,
+                "status": c_status,
+                "result": describe_graph([c_val], allow_exceptions=True),
+            })
+            recorded_calls.append({
+                "operation": op,
+                "arguments": copy.deepcopy(c_args),
+                "argumentGraph": ag,
+                "status": c_status,
+                "result": copy.deepcopy(c_val),
+            })
+
+        num_reads = 0
+        if self._world_mode == "stateful":
+            for ek in sorted(self._init_env.keys()):
+                _append_call("env.get", [ek], "fulfilled", self._init_env[ek])
+                num_reads += 1
+            for fp_rel in sorted(self._init_fs.keys()):
+                _append_call("fs.readText", [fp_rel], "fulfilled", self._init_fs[fp_rel])
+                num_reads += 1
+
+        if self.proxy is not None:
+            for hc in self.proxy.recorded_calls:
+                _append_call(hc["operation"], hc["arguments"], hc["status"], hc["result"])
+
+        if extra_recorded_calls:
+            for ec in extra_recorded_calls:
+                _append_call(ec["operation"], ec["arguments"], ec["status"], ec["result"])
+
+        num_writes = 0
+        final_world: dict[str, Any] | None = None
+        if self._world_mode == "stateful":
+            for fp_rel in sorted(final_fs.keys()):
+                if final_fs[fp_rel] != self._init_fs.get(fp_rel):
+                    _append_call("fs.writeText", [fp_rel, final_fs[fp_rel]], "fulfilled", None)
+                    num_writes += 1
+            for fp_rel in sorted(self._init_fs.keys()):
+                if fp_rel not in final_fs:
+                    _append_call("fs.unlink", [fp_rel], "fulfilled", None)
+                    num_writes += 1
+            final_world = {"fs": dict(final_fs)}
+            if self._init_env:
+                final_world["env"] = dict(self._init_env)
+
+        adjusted_trace = raw_trace
+        if self._instrument and (num_reads > 0 or num_writes > 0):
+            adjusted_trace = (
+                ('{"ev":"turn_split"}\n' * num_reads)
+                + raw_trace
+                + ('{"ev":"turn_split"}\n' * num_writes)
+            )
+
+        return {
+            "outcome": outcome,
+            "effects": effects,
+            "recordedCalls": recorded_calls,
+            "finalWorld": final_world,
+            "rawTrace": adjusted_trace,
+        }
+
+
+def _run_binary_clean_env(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    stdin_text: str,
+    timeout_s: float,
+    env: dict[str, str],
+) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Native execution timed out after {timeout_s:g}s")
+
+
+def _execute_compiled_runs(
+    prepared: dict[str, Any],
+    *,
+    lang_label: str,
+    cmd: list[str],
+    build_dir: Path,
+    instrument: bool,
+    runs: int,
+    timeout_s: float,
+    needs_host: bool,
+    base_extra_env: dict[str, str] | None = None,
+    needs_args_file: bool = True,
+    signal_as_throw: bool = False,
+) -> dict[str, Any]:
+    """Run compiled/interpreted native command `runs` times with either real-IO sandbox+proxy or Host RPC."""
+    exec_kind = prepared["executionKind"]
+    real_io = _is_real_io_task(prepared)
+    stdin_text = prepared.get("stdin", "") if exec_kind == "cli" else ""
+    first_res: dict[str, Any] | None = None
+
+    for run_idx in range(runs):
+        trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+        if trace_file is not None and trace_file.exists():
+            trace_file.unlink()
+        args_file = build_dir / f"args_{run_idx}.json"
+        result_file = build_dir / f"result_{run_idx}.json"
+        extra_env: dict[str, str] = dict(base_extra_env or {})
+        if trace_file is not None:
+            extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
+            extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+        if exec_kind == "function":
+            if needs_args_file:
+                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
+                extra_env["TINKER_ARGS_FILE"] = str(args_file)
+            extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+        if real_io:
+            with _RealIoRunContext(
+                prepared,
+                root_dir=build_dir,
+                run_idx=run_idx,
+                extra_env=extra_env,
+                trace_file=trace_file,
+                instrument=instrument,
+            ) as io_ctx:
+                extra_calls: list[dict[str, Any]] | None = None
+                if needs_host:
+                    broker = _HostRpcBroker(
+                        world_mode="scripted",
+                        initial_world=None,
+                        fixture_calls=prepared["fixture"]["calls"],
+                        trace_file=trace_file,
+                    )
+                    proc = _run_binary_with_rpc(
+                        cmd,
+                        cwd=io_ctx.sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        extra_env=io_ctx.run_env,
+                        broker=broker,
+                    )
+                    extra_calls = broker.recorded_calls
+                else:
+                    proc = _run_binary_clean_env(
+                        cmd,
+                        cwd=io_ctx.sandbox_dir,
+                        stdin_text=stdin_text,
+                        timeout_s=timeout_s,
+                        env=io_ctx.run_env,
+                    )
+
+                if exec_kind == "cli":
+                    outcome: dict[str, Any] = {
+                        "kind": "cli",
+                        "exitCode": int(proc.returncode),
+                        "stdout": io_ctx.normalize_text(proc.stdout),
+                        "stderr": io_ctx.normalize_text(proc.stderr),
+                    }
+                elif signal_as_throw and proc.returncode < 0:
+                    sig_num = -proc.returncode
+                    try:
+                        sig_name = signal.Signals(sig_num).name
+                    except ValueError:
+                        sig_name = f"SIG{sig_num}"
+                    err_val = {"name": sig_name, "message": io_ctx.normalize_text(proc.stderr.strip()) or f"Terminated by {sig_name}"}
+                    outcome = {
+                        "kind": "throw",
+                        "graph": describe_graph([*prepared["args"], err_val]),
+                    }
+                else:
+                    if proc.returncode != 0 or not result_file.exists():
+                        raise RuntimeError(
+                            f"{lang_label} harness failed (rc={proc.returncode}, instrument={instrument}): {proc.stderr[:2000]}"
+                        )
+                    parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                    out_args = io_ctx.normalize_value(decode_readable(parsed["arguments"]))
+                    out_val = io_ctx.normalize_value(decode_readable(parsed["value"]))
+                    outcome = {
+                        "kind": parsed["kind"],
+                        "graph": describe_graph([*out_args, out_val]),
+                    }
+                raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+                cur = io_ctx.finalize(outcome=outcome, raw_trace=raw_trace, extra_recorded_calls=extra_calls)
+        else:
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=stdin_text,
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            elif signal_as_throw and proc.returncode < 0:
+                sig_num = -proc.returncode
+                try:
+                    sig_name = signal.Signals(sig_num).name
+                except ValueError:
+                    sig_name = f"SIG{sig_num}"
+                err_val = {"name": sig_name, "message": proc.stderr.strip() or f"Terminated by {sig_name}"}
+                outcome = {
+                    "kind": "throw",
+                    "graph": describe_graph([*prepared["args"], err_val]),
+                }
+            else:
+                if proc.returncode != 0 or not result_file.exists():
+                    raise RuntimeError(
+                        f"{lang_label} harness failed (rc={proc.returncode}, instrument={instrument}): {proc.stderr[:2000]}"
+                    )
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                out_args = decode_readable(parsed["arguments"])
+                out_val = decode_readable(parsed["value"])
+                outcome = {
+                    "kind": parsed["kind"],
+                    "graph": describe_graph([*out_args, out_val]),
+                }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+
+        if first_res is None:
+            first_res = cur
+        else:
+            _demand(cur["outcome"] == first_res["outcome"], f"Non-deterministic {lang_label} outcome across 2x runs")
+            _demand(cur["effects"] == first_res["effects"], f"Non-deterministic {lang_label} effects across 2x runs")
+            _demand(cur["finalWorld"] == first_res["finalWorld"], f"Non-deterministic {lang_label} world across 2x runs")
+    assert first_res is not None
+    return first_res
 
 
 # ---------------------------------------------------------------------------
@@ -1531,7 +2274,11 @@ def _execute_java_native(
                 src_texts.append(content)
                 p = build_dir / rel
                 p.parent.mkdir(parents=True, exist_ok=True)
-                out_src = instrument_java_source(content) if (instrument and rel.endswith(".java")) else content
+                out_src = (
+                    instrument_java_source(content)
+                    if (instrument and rel.endswith(".java") and not _skip_vendor_inst(prepared, rel))
+                    else content
+                )
                 p.write_text(out_src, encoding="utf-8")
                 if rel.endswith(".java"):
                     java_files.append(p)
@@ -1593,77 +2340,25 @@ def _execute_java_native(
             cwd=str(build_dir),
             capture_output=True,
             text=True,
-            timeout=max(15.0, timeout_s),
+            timeout=max(45.0, timeout_s),
             check=False,
         )
         if comp.returncode != 0:
             raise RuntimeError(f"javac failed (instrument={instrument}):\n{comp.stderr[:2000]}")
 
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            args_file = build_dir / f"args_{run_idx}.json"
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {}
-            if trace_file is not None:
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
-                extra_env["TINKER_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = ["java", "-Xmx256m", "-cp", str(classes_dir), run_cls]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode != 0 or not result_file.exists():
-                    raise RuntimeError(f"Java harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
-                parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                out_args = decode_readable(parsed["arguments"])
-                out_val = decode_readable(parsed["value"])
-                outcome = {
-                    "kind": parsed["kind"],
-                    "graph": describe_graph([*out_args, out_val]),
-                }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Java outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Java effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Java world across 2x runs")
-        assert first_res is not None
-        return first_res
+        cmd = ["java", "-Xmx256m", "-cp", str(classes_dir), run_cls]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="Java",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2232,7 +2927,11 @@ def _execute_rust_native(
                 p.parent.mkdir(parents=True, exist_ok=True)
                 if rel != entry_rel:
                     mod_pref = Path(rel).stem
-                    out_src = instrument_rust_source(content, module_prefix=mod_pref) if (instrument and rel.endswith(".rs")) else content
+                    out_src = (
+                        instrument_rust_source(content, module_prefix=mod_pref)
+                        if (instrument and rel.endswith(".rs") and not _skip_vendor_inst(prepared, rel))
+                        else content
+                    )
                     p.write_text(out_src, encoding="utf-8")
             entry_path = build_dir / entry_rel
             entry_src = prepared["files"][entry_rel]
@@ -2279,71 +2978,20 @@ def _execute_rust_native(
         if comp.returncode != 0:
             raise RuntimeError(f"rustc failed (instrument={instrument}):\n{comp.stderr[:2500]}")
 
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            args_file = build_dir / f"args_{run_idx}.json"
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {"RUST_BACKTRACE": "0"}
-            if trace_file is not None:
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
-                extra_env["TINKER_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = [str(bin_path)]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode != 0 or not result_file.exists():
-                    raise RuntimeError(f"Rust harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
-                parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                out_args = decode_readable(parsed["arguments"])
-                out_val = decode_readable(parsed["value"])
-                outcome = {
-                    "kind": parsed["kind"],
-                    "graph": describe_graph([*out_args, out_val]),
-                }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Rust outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Rust effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Rust world across 2x runs")
-        assert first_res is not None
-        return first_res
+        cmd = [str(bin_path)]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="Rust",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+            base_extra_env={"RUST_BACKTRACE": "0"},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2811,8 +3459,15 @@ def _execute_c_native(
             c_files.append(hpath)
 
         bin_path = build_dir / "prog"
+        c_inc_flags = [f"-I{build_dir}"]
+        for sub in ("include", "src"):
+            sp = build_dir / sub
+            if sp.is_dir():
+                c_inc_flags.append(f"-I{sp}")
+        c_std_flag = "-std=gnu11" if _is_real_io_task(prepared) else "-std=c11"
+        c_def_flags = ["-D_GNU_SOURCE"] if _is_real_io_task(prepared) else []
         comp = subprocess.run(
-            ["gcc", "-std=c11", "-O1", f"-I{build_dir}", *[str(f) for f in c_files], "-lm", "-o", str(bin_path)],
+            ["gcc", c_std_flag, "-O1", *c_def_flags, *c_inc_flags, *[str(f) for f in c_files], "-lm", "-o", str(bin_path)],
             cwd=str(build_dir),
             capture_output=True,
             text=True,
@@ -2822,80 +3477,21 @@ def _execute_c_native(
         if comp.returncode != 0:
             raise RuntimeError(f"gcc failed (instrument={instrument}):\n{comp.stderr[:2000]}")
 
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {}
-            if trace_file is not None:
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = [str(bin_path)]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode < 0:
-                    sig_num = -proc.returncode
-                    try:
-                        sig_name = signal.Signals(sig_num).name
-                    except ValueError:
-                        sig_name = f"SIG{sig_num}"
-                    err_val = {"name": sig_name, "message": proc.stderr.strip() or f"Terminated by {sig_name}"}
-                    outcome = {
-                        "kind": "throw",
-                        "graph": describe_graph([*prepared["args"], err_val]),
-                    }
-                else:
-                    if proc.returncode != 0 or not result_file.exists():
-                        raise RuntimeError(f"C harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
-                    parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                    out_args = decode_readable(parsed["arguments"])
-                    out_val = decode_readable(parsed["value"])
-                    outcome = {
-                        "kind": parsed["kind"],
-                        "graph": describe_graph([*out_args, out_val]),
-                    }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic C outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic C effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic C world across 2x runs")
-        assert first_res is not None
-        return first_res
+        cmd = [str(bin_path)]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="C",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+            needs_args_file=False,
+            signal_as_throw=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -3517,7 +4113,10 @@ def _execute_cpp_native(
                 p.parent.mkdir(parents=True, exist_ok=True)
                 is_cpp_unit = rel.endswith((".cpp", ".cc", ".cxx"))
                 is_cpp_hdr = rel.endswith((".hpp", ".hh", ".hxx"))
-                out_src = instrument_cpp_source(content) if (instrument and (is_cpp_unit or is_cpp_hdr)) else content
+                skip_vendor_hdr = _is_real_io_task(prepared) and is_cpp_hdr and (
+                    rel.startswith(("include/", "vendor/"))
+                )
+                out_src = instrument_cpp_source(content) if (instrument and (is_cpp_unit or (is_cpp_hdr and not skip_vendor_hdr))) else content
                 p.write_text(out_src, encoding="utf-8")
                 if is_cpp_unit:
                     cpp_files.append(p)
@@ -3548,8 +4147,13 @@ def _execute_cpp_native(
             cpp_files.append(hpath)
 
         bin_path = build_dir / "prog"
+        cpp_inc_flags = [f"-I{build_dir}"]
+        for sub in ("include", "src"):
+            sp = build_dir / sub
+            if sp.is_dir():
+                cpp_inc_flags.append(f"-I{sp}")
         comp = subprocess.run(
-            ["g++", "-std=c++20", "-O0", f"-I{build_dir}", *[str(f) for f in cpp_files], "-lm", "-o", str(bin_path)],
+            ["g++", "-std=c++20", "-O0", *cpp_inc_flags, *[str(f) for f in cpp_files], "-lm", "-o", str(bin_path)],
             cwd=str(build_dir),
             capture_output=True,
             text=True,
@@ -3559,80 +4163,21 @@ def _execute_cpp_native(
         if comp.returncode != 0:
             raise RuntimeError(f"g++ failed (instrument={instrument}):\n{comp.stderr[:2500]}")
 
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {}
-            if trace_file is not None:
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = [str(bin_path)]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode < 0:
-                    sig_num = -proc.returncode
-                    try:
-                        sig_name = signal.Signals(sig_num).name
-                    except ValueError:
-                        sig_name = f"SIG{sig_num}"
-                    err_val = {"name": sig_name, "message": proc.stderr.strip() or f"Terminated by {sig_name}"}
-                    outcome = {
-                        "kind": "throw",
-                        "graph": describe_graph([*prepared["args"], err_val]),
-                    }
-                else:
-                    if proc.returncode != 0 or not result_file.exists():
-                        raise RuntimeError(f"C++ harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
-                    parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                    out_args = decode_readable(parsed["arguments"])
-                    out_val = decode_readable(parsed["value"])
-                    outcome = {
-                        "kind": parsed["kind"],
-                        "graph": describe_graph([*out_args, out_val]),
-                    }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic C++ outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic C++ effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic C++ world across 2x runs")
-        assert first_res is not None
-        return first_res
+        cmd = [str(bin_path)]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="C++",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+            needs_args_file=False,
+            signal_as_throw=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -6271,7 +6816,7 @@ def _execute_zig_native(
                     mod_pref = Path(rel).stem
                     out_src = (
                         instrument_zig_source(content, module_prefix=mod_pref)
-                        if (instrument and rel.endswith(".zig"))
+                        if (instrument and rel.endswith(".zig") and not _skip_vendor_inst(prepared, rel))
                         else content
                     )
                     file_map[rel] = out_src
@@ -6381,72 +6926,19 @@ def _execute_zig_native(
                 _prune_zig_bin_cache(bins_cache)
 
         bin_path = cached_bin
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            args_file = build_dir / f"args_{run_idx}.json"
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {}
-            if trace_file is not None:
-                extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
-                extra_env["TINKER_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = [str(bin_path)]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode != 0 or not result_file.exists():
-                    raise RuntimeError(f"Zig harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
-                parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                out_args = decode_readable(parsed["arguments"])
-                out_val = decode_readable(parsed["value"])
-                outcome = {
-                    "kind": parsed["kind"],
-                    "graph": describe_graph([*out_args, out_val]),
-                }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Zig outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Zig effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Zig world across 2x runs")
-        assert first_res is not None
-        return first_res
+        cmd = [str(bin_path)]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="Zig",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -6599,7 +7091,7 @@ def _execute_racket_native(
                 out_src = content
                 if rel == entry_rel and exec_kind == "function":
                     out_src = _ensure_racket_provide(out_src, prepared["entry"])
-                if instrument and rel.endswith((".rkt", ".ss", ".scm")):
+                if instrument and rel.endswith((".rkt", ".ss", ".scm")) and not _skip_vendor_inst(prepared, rel):
                     mod_pref = "" if rel == entry_rel else Path(rel).stem
                     out_src = instrument_racket_source(out_src, module_prefix=mod_pref, trace_rel_path=rel_trace)
                 p.write_text(out_src, encoding="utf-8")
@@ -6635,72 +7127,19 @@ def _execute_racket_native(
         else:
             run_target = str(build_dir / entry_rel)
 
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            args_file = build_dir / f"args_{run_idx}.json"
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {}
-            if trace_file is not None:
-                extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
-                extra_env["TINKER_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = [racket_bin, run_target]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode != 0 or not result_file.exists():
-                    raise RuntimeError(f"Racket harness failed (rc={proc.returncode}, instrument={instrument}): {proc.stderr[:2000]}")
-                parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                out_args = decode_readable(parsed["arguments"])
-                out_val = decode_readable(parsed["value"])
-                outcome = {
-                    "kind": parsed["kind"],
-                    "graph": describe_graph([*out_args, out_val]),
-                }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Racket outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Racket effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Racket world across 2x runs")
-        assert first_res is not None
-        return first_res
+        cmd = [racket_bin, run_target]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="Racket",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -7118,7 +7557,7 @@ def _execute_haskell_native(
                 out_src = content
                 if rel == entry_rel and exec_kind == "function" and _detect_haskell_module_name(out_src) is None:
                     out_src = "module Solution where\n" + out_src
-                if instrument and rel.endswith(".hs"):
+                if instrument and rel.endswith(".hs") and not _skip_vendor_inst(prepared, rel):
                     mod_pref = "" if rel == entry_rel else Path(rel).stem
                     out_src = instrument_haskell_source(out_src, module_prefix=mod_pref)
                 p.write_text(out_src, encoding="utf-8")
@@ -7164,79 +7603,27 @@ def _execute_haskell_native(
         else:
             run_target = str(build_dir / entry_rel)
 
-        # Include src/ or lib/ subdirs in -i search path if present
-        for sub in ("src", "lib"):
+        # Include src/, lib/, app/, library/, or vendor/ subdirs in -i search path if present
+        for sub in ("src", "lib", "app", "library", "vendor"):
             sp = build_dir / sub
             if sp.is_dir() and sp not in import_dirs:
                 import_dirs.append(sp)
         inc_flags = [f"-i{d}" for d in import_dirs]
 
-        first_res: dict[str, Any] | None = None
-        for run_idx in range(runs):
-            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
-            if trace_file is not None and trace_file.exists():
-                trace_file.unlink()
-            args_file = build_dir / f"args_{run_idx}.json"
-            result_file = build_dir / f"result_{run_idx}.json"
-            extra_env: dict[str, str] = {}
-            if trace_file is not None:
-                extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
-                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
-            if exec_kind == "function":
-                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
-                extra_env["TINKER_ARGS_FILE"] = str(args_file)
-                extra_env["TINKER_RESULT_FILE"] = str(result_file)
-
-            broker = _HostRpcBroker(
-                world_mode=prepared["worldMode"],
-                initial_world=prepared.get("initialWorld"),
-                fixture_calls=prepared["fixture"]["calls"],
-                trace_file=trace_file,
-            )
-            cmd = [runghc_bin, "--", "-Wno-missed-extra-shared-lib", *inc_flags, run_target]
-            if exec_kind == "cli":
-                cmd.extend(prepared.get("argv") or [])
-            proc = _run_binary_with_rpc(
-                cmd,
-                cwd=build_dir,
-                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
-                timeout_s=timeout_s,
-                extra_env=extra_env,
-                broker=broker,
-            )
-            if exec_kind == "cli":
-                outcome: dict[str, Any] = {
-                    "kind": "cli",
-                    "exitCode": int(proc.returncode),
-                    "stdout": proc.stdout,
-                    "stderr": proc.stderr,
-                }
-            else:
-                if proc.returncode != 0 or not result_file.exists():
-                    raise RuntimeError(f"Haskell harness failed (rc={proc.returncode}, instrument={instrument}): {proc.stderr[:2000]}")
-                parsed = json.loads(result_file.read_text(encoding="utf-8"))
-                out_args = decode_readable(parsed["arguments"])
-                out_val = decode_readable(parsed["value"])
-                outcome = {
-                    "kind": parsed["kind"],
-                    "graph": describe_graph([*out_args, out_val]),
-                }
-            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
-            cur = {
-                "outcome": outcome,
-                "effects": broker.effects,
-                "recordedCalls": broker.recorded_calls,
-                "finalWorld": broker.snapshot(),
-                "rawTrace": raw_trace,
-            }
-            if first_res is None:
-                first_res = cur
-            else:
-                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Haskell outcome across 2x runs")
-                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Haskell effects across 2x runs")
-                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Haskell world across 2x runs")
-        assert first_res is not None
-        return first_res
+        hs_ext_flags = ["-w", "-XCPP", "-XPartialTypeSignatures"] if _is_real_io_task(prepared) else []
+        cmd = [runghc_bin, "--", "-Wno-missed-extra-shared-lib", *hs_ext_flags, *inc_flags, run_target]
+        if exec_kind == "cli":
+            cmd.extend(prepared.get("argv") or [])
+        return _execute_compiled_runs(
+            prepared,
+            lang_label="Haskell",
+            cmd=cmd,
+            build_dir=build_dir,
+            instrument=instrument,
+            runs=runs,
+            timeout_s=timeout_s,
+            needs_host=needs_host,
+        )
 
 
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
