@@ -1,5 +1,5 @@
 """Lightweight, deterministic lexical block-level semantic trace instrumentors
-and causal trace renderers for Java, Rust, C, C++20, and Bash/Shell.
+and causal trace renderers for Java, Rust, C, C++20, Bash/Shell, and Perl (`DB::DB`).
 
 Key invariants:
 1. Student prompts ALWAYS show 100% clean, uninstrumented, idiomatic source.
@@ -1150,6 +1150,199 @@ def parse_bash_raw_trace_to_jsonl(raw_tsv: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Perl Built-In DB::DB Semantic Tracer (`Devel::TinkerTrace`)
+# ---------------------------------------------------------------------------
+
+PERL_TRACE_MODULE = r"""
+package DB;
+use strict;
+
+my $TFH;
+my $EVENT_COUNT = 0;
+my $MAX_EVENTS = 2500;
+my @CALL_STACK = ();
+my $LAST_LOOP_KEY = undef;
+my $LAST_LOOP_COUNT = 0;
+my $LAST_CAP = "";
+my $LAST_ERR = "";
+my %SEEN_LINE = ();
+
+BEGIN {
+    $^P |= 0x400;
+    if (defined $ENV{TINKER_TRACE_FILE} && length $ENV{TINKER_TRACE_FILE}) {
+        open($TFH, ">>:raw", $ENV{TINKER_TRACE_FILE});
+    }
+}
+
+sub _esc {
+    my ($s) = @_;
+    $s = "" unless defined $s;
+    $s =~ s/\\/\\\\/g;
+    $s =~ s/"/\\"/g;
+    $s =~ s/\n/\\n/g;
+    $s =~ s/\r/\\r/g;
+    $s =~ s/\t/\\t/g;
+    $s =~ s/[\x00-\x1f]/ /g;
+    return $s;
+}
+
+sub _compact {
+    my ($s, $lim) = @_;
+    $lim ||= 88;
+    $s = "" unless defined $s;
+    $s =~ s/^\s+|\s+$//g;
+    $s =~ s/\s+/ /g;
+    $s =~ s/\s+at\s+\S+\s+line\s+\d+\.?\s*$//;
+    if (length($s) > $lim) {
+        $s = substr($s, 0, $lim - 3) . "...";
+    }
+    return $s;
+}
+
+sub tinker_flush_loop {
+    return unless $TFH;
+    if (defined $LAST_LOOP_KEY && $LAST_LOOP_COUNT > 0) {
+        if ($EVENT_COUNT < $MAX_EVENTS) {
+            $EVENT_COUNT++;
+            my $line = '{"ev":"loop","msg":"' . _esc($LAST_LOOP_KEY) . '","count":' . $LAST_LOOP_COUNT . "}\n";
+            syswrite($TFH, $line);
+        }
+    }
+    $LAST_LOOP_KEY = undef;
+    $LAST_LOOP_COUNT = 0;
+}
+
+sub _emit {
+    my ($ev, $msg) = @_;
+    return unless $TFH;
+    tinker_flush_loop();
+    return if $EVENT_COUNT >= $MAX_EVENTS;
+    $EVENT_COUNT++;
+    my $line = '{"ev":"' . _esc($ev) . '","msg":"' . _esc($msg) . "\"}\n";
+    syswrite($TFH, $line);
+}
+
+sub tinker_emit_io {
+    my ($msg) = @_;
+    _emit("io", _compact($msg, 88));
+}
+
+sub _is_ignored_file {
+    my ($file) = @_;
+    return 1 unless defined $file;
+    return 1 if $file =~ m{^/usr/|^/lib/|Devel/TinkerTrace\.pm$|(?:/|^)Host\.pm$|__tinker_perl_harness\.pl$|^\(eval};
+    return 0;
+}
+
+sub DB {
+    return unless $TFH;
+    return if $EVENT_COUNT >= $MAX_EVENTS;
+
+    # Capture caller regex matches and eval error BEFORE running any regex in DB::DB
+    my $c1 = defined($1) ? "$1" : undef;
+    my $c2 = defined($2) ? "$2" : undef;
+    my $c3 = defined($3) ? "$3" : undef;
+    my $raw_err = "";
+    if (defined $@ && $@ ne "") {
+        $raw_err = ref($@) ? ref($@) : "$@";
+    }
+
+    local ($!, $^E, $?, $_, $,, $\);
+
+    my ($pkg, $file, $line) = caller(0);
+    return if _is_ignored_file($file);
+
+    # Compute current user call-stack frames
+    my @frames = ();
+    my $d = 1;
+    while (my @c = caller($d)) {
+        my ($cf, $csub) = ($c[1], $c[3]);
+        if (defined $csub && $csub ne "(eval)" && $csub !~ /^DB::/ && $csub !~ /::(?:BEGIN|END|INIT|CHECK|UNITCHECK)$/ && !_is_ignored_file($cf)) {
+            unshift @frames, $csub;
+        }
+        $d++;
+        last if $d > 40;
+    }
+
+    # Emit ret / enter transitions by diffing @CALL_STACK vs @frames
+    my $common = 0;
+    while ($common < scalar(@CALL_STACK) && $common < scalar(@frames) && $CALL_STACK[$common] eq $frames[$common]) {
+        $common++;
+    }
+    while (scalar(@CALL_STACK) > $common) {
+        my $left = pop @CALL_STACK;
+        _emit("ret", $left);
+    }
+    for (my $i = $common; $i < scalar(@frames); $i++) {
+        push @CALL_STACK, $frames[$i];
+        _emit("enter", $frames[$i]);
+    }
+
+    # Emit eval error transitions
+    my $norm_err = _compact($raw_err, 80);
+    if ($norm_err ne $LAST_ERR) {
+        $LAST_ERR = $norm_err;
+        if ($norm_err ne "") {
+            _emit("catch", "eval: $norm_err");
+        }
+    }
+
+    # Emit regex capture transitions
+    my @caps = ();
+    push @caps, '$1=' . _compact($c1, 28) if defined $c1;
+    push @caps, '$2=' . _compact($c2, 28) if defined $c2;
+    push @caps, '$3=' . _compact($c3, 24) if defined $c3;
+    my $cap_str = join(" ", @caps);
+    if ($cap_str ne $LAST_CAP) {
+        $LAST_CAP = $cap_str;
+        if ($cap_str ne "") {
+            _emit("regex", $cap_str);
+        }
+    }
+
+    # Inspect source line for branch & loop checkpoints
+    my $lines_ref;
+    { no strict "refs"; $lines_ref = \@{"main::_<$file"}; }
+    my $src = ($lines_ref && defined $lines_ref->[$line]) ? _compact($lines_ref->[$line], 80) : "";
+    return unless length($src);
+
+    my $loc_key = "L$line: $src";
+    if ($src =~ /^(?:for|foreach|while|until)\b/) {
+        if (defined $LAST_LOOP_KEY && $LAST_LOOP_KEY eq $loc_key) {
+            $LAST_LOOP_COUNT++;
+        } else {
+            tinker_flush_loop();
+            $LAST_LOOP_KEY = $loc_key;
+            $LAST_LOOP_COUNT = 1;
+        }
+        return;
+    }
+
+    if ($src =~ /^(?:if|elsif|unless|when)\b/) {
+        _emit("branch", $loc_key);
+        return;
+    }
+
+    # Collapse repeated non-header loop body hits cleanly
+    my $hit = ++$SEEN_LINE{"$file:$line"};
+    if ($hit > 1 && defined $LAST_LOOP_KEY) {
+        $LAST_LOOP_COUNT++;
+    }
+}
+
+END {
+    tinker_flush_loop();
+    while (@CALL_STACK) {
+        my $left = pop @CALL_STACK;
+        _emit("ret", $left);
+    }
+}
+
+1;
+""".strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
 # Causal Succinct Trace Renderer
 # ---------------------------------------------------------------------------
 
@@ -1159,6 +1352,9 @@ _FORBIDDEN_TRACE_SUBSTRINGS = (
     "__tinker_rt",
     "__tinker_tr_",
     "__TinkerHarness",
+    "__tinker_perl_harness",
+    "Devel::TinkerTrace",
+    "TinkerTrace",
     "TINKER_TRACE_FILE",
     "TINKER_TRACE_FD",
     "TINKER_HOST_",
@@ -1203,6 +1399,10 @@ def parse_trace_turns(
             continue
         if ev == "enter":
             formatted = f"call {msg}"
+        elif ev == "ret":
+            formatted = f"return {msg}"
+        elif ev == "regex":
+            formatted = f"regex {msg}"
         elif ev == "ctor":
             formatted = f"ctor {msg}"
         elif ev == "dtor":
@@ -1255,6 +1455,7 @@ __all__ = [
     "CPP_TRACE_HEADER",
     "C_TRACE_HEADER",
     "JAVA_TRACE_HELPER_CLASS",
+    "PERL_TRACE_MODULE",
     "RUST_TRACE_MODULE",
     "instrument_c_source",
     "instrument_cpp_source",

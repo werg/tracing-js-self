@@ -15,6 +15,7 @@ EVAL_BUCKETS = (
     "c",
     "cpp",
     "bash",
+    "perl",
     "wasm",
     "multifile",
     "sql",
@@ -59,6 +60,8 @@ def task_eval_bucket(row_or_record: dict) -> str:
         return "cpp"
     if language == "bash" or task_id.startswith(("bash-", "shell-")) or "bash" in features or "shell" in features:
         return "bash"
+    if language == "perl" or task_id.startswith("perl-") or "perl" in features:
+        return "perl"
     if language == "c" or task_id.startswith("c-") or "c-lang" in features or "lang-c" in features:
         return "c"
     if language == "wasm" or task_id.startswith("wasm-") or "wasm" in features:

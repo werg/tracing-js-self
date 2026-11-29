@@ -59,6 +59,7 @@ from .tracers import (
     CPP_TRACE_HEADER,
     C_TRACE_HEADER,
     JAVA_TRACE_HELPER_CLASS,
+    PERL_TRACE_MODULE,
     RUST_TRACE_MODULE,
     instrument_c_source,
     instrument_cpp_source,
@@ -68,11 +69,11 @@ from .tracers import (
     parse_trace_turns,
 )
 
-MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash")
+MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl")
 TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
 
-_LANG_LABELS = {"java": "Java", "rust": "Rust", "c": "C", "cpp": "C++", "bash": "Bash"}
-_LANG_FENCES = {"java": "java", "rust": "rust", "c": "c", "cpp": "cpp", "bash": "bash"}
+_LANG_LABELS = {"java": "Java", "rust": "Rust", "c": "C", "cpp": "C++", "bash": "Bash", "perl": "Perl"}
+_LANG_FENCES = {"java": "java", "rust": "rust", "c": "c", "cpp": "cpp", "bash": "bash", "perl": "perl"}
 
 
 def is_multilang_language(lang: Any) -> bool:
@@ -147,6 +148,16 @@ _CPP_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bhost::http_(?:get|request)\s*\("), "http.request"),
 ]
 
+_PERL_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bHost::env_get\s*\("), "env.get"),
+    (re.compile(r"\bHost::fs_read_text\s*\("), "fs.readText"),
+    (re.compile(r"\bHost::fs_write_text\s*\("), "fs.writeText"),
+    (re.compile(r"\bHost::fs_exists\s*\("), "fs.exists"),
+    (re.compile(r"\bHost::kv_get\s*\("), "kv.get"),
+    (re.compile(r"\bHost::kv_set\s*\("), "kv.set"),
+    (re.compile(r"\bHost::http_(?:get|request)\s*\("), "http.request"),
+]
+
 
 def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
     if language == "bash":
@@ -157,7 +168,11 @@ def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
         else (
             _RUST_HOST_PATTERNS
             if language == "rust"
-            else (_CPP_HOST_PATTERNS if language == "cpp" else _C_HOST_PATTERNS)
+            else (
+                _CPP_HOST_PATTERNS
+                if language == "cpp"
+                else (_PERL_HOST_PATTERNS if language == "perl" else _C_HOST_PATTERNS)
+            )
         )
     )
     ops: set[str] = set()
@@ -185,7 +200,7 @@ def _build_multilang_system_prompt(
 ) -> str:
     label = _LANG_LABELS[language]
     if execution_kind == "cli":
-        runner_noun = "script" if language == "bash" else "compiled program"
+        runner_noun = "script" if language in ("bash", "perl") else "compiled program"
         base = (
             f"Execute the supplied {label} CLI program directly and accurately.\n"
             "- Never invoke undeclared tools or attempt to run the program via an external shell or compiler.\n"
@@ -204,7 +219,11 @@ def _build_multilang_system_prompt(
                 else (
                     'Standard C++ exceptions use {"name":"std::runtime_error","message":"..."}.'
                     if language == "cpp"
-                    else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                    else (
+                        'Uncaught die errors use {"name":"PerlError","message":"..."}.'
+                        if language == "perl"
+                        else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                    )
                 )
             )
         )
@@ -246,6 +265,13 @@ def _build_multilang_system_prompt(
                 "host::fs_write_text(p,t)->fs.writeText([p,t]), host::fs_exists(p)->fs.exists([p]), "
                 "host::kv_get(k)->kv.get([k]), host::kv_set(k,v)->kv.set([k,v]), "
                 'host::http_request(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "perl":
+            extra.append(
+                "- Host I/O mappings: Host::env_get($k)->env.get([k]), Host::fs_read_text($p)->fs.readText([p]), "
+                "Host::fs_write_text($p,$t)->fs.writeText([p,t]), Host::fs_exists($p)->fs.exists([p]), "
+                "Host::kv_get($k)->kv.get([k]), Host::kv_set($k,$v)->kv.set([k,v]), "
+                'Host::http_request($m,$u,$b)->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
         else:
             extra.append(
@@ -3627,6 +3653,330 @@ def _execute_bash_native(
         return first_res
 
 
+# ---------------------------------------------------------------------------
+# Perl Native Execution, Host RPC Shim (`Host.pm`) & DB::DB Semantic Tracer
+# ---------------------------------------------------------------------------
+
+PERL_HOST_PM = r"""
+package Host;
+use strict;
+use warnings;
+use IO::Handle;
+use JSON::PP ();
+
+my $JSON = JSON::PP->new->utf8->allow_nonref->canonical(1);
+my ($REQ_FH, $RESP_FH);
+
+sub _init {
+    return if defined $REQ_FH;
+    my $rfd = $ENV{TINKER_HOST_REQ_FD};
+    my $pfd = $ENV{TINKER_HOST_RESP_FD};
+    die "Host RPC file descriptors not configured" unless defined $rfd && defined $pfd;
+    open($REQ_FH, ">&=", int($rfd)) or die "Host RPC req fdopen failed: $!";
+    open($RESP_FH, "<&=", int($pfd)) or die "Host RPC resp fdopen failed: $!";
+    $REQ_FH->autoflush(1);
+}
+
+sub _rpc {
+    my ($op, $args) = @_;
+    _init();
+    if (defined &DB::tinker_flush_loop) {
+        DB::tinker_flush_loop();
+    }
+    my $payload = $JSON->encode({ op => $op, args => $args }) . "\n";
+    print {$REQ_FH} $payload or die "Host RPC write failed: $!";
+    my $line;
+    {
+        local $/ = "\n";
+        $line = <$RESP_FH>;
+    }
+    die "Host RPC closed unexpectedly" unless defined $line;
+    my $resp = $JSON->decode($line);
+    if (($resp->{status} // "") eq "rejected") {
+        my $v = $resp->{value};
+        my $msg = ref($v) eq "HASH" ? ($v->{message} // $v->{name} // "Host RPC rejected") : (defined($v) ? "$v" : "Host RPC rejected");
+        die "$msg\n";
+    }
+    return $resp->{value};
+}
+
+sub env_get {
+    my ($key) = @_;
+    return _rpc("env.get", ["$key"]);
+}
+
+sub fs_read_text {
+    my ($path) = @_;
+    return _rpc("fs.readText", ["$path"]);
+}
+
+sub fs_write_text {
+    my ($path, $text) = @_;
+    return _rpc("fs.writeText", ["$path", "$text"]);
+}
+
+sub fs_exists {
+    my ($path) = @_;
+    my $v = _rpc("fs.exists", ["$path"]);
+    return $v ? 1 : 0;
+}
+
+sub kv_get {
+    my ($key) = @_;
+    return _rpc("kv.get", ["$key"]);
+}
+
+sub kv_set {
+    my ($key, $val) = @_;
+    return _rpc("kv.set", ["$key", $val]);
+}
+
+sub http_request {
+    my ($method, $url, $body) = @_;
+    my %req = (method => "$method", url => "$url");
+    $req{body} = "$body" if defined $body;
+    return _rpc("http.request", [\%req]);
+}
+
+sub http_get {
+    my ($url) = @_;
+    return http_request("GET", $url);
+}
+
+1;
+""".strip() + "\n"
+
+
+PERL_FUNCTION_HARNESS = r"""
+use strict;
+use warnings;
+use JSON::PP ();
+
+my $JSON = JSON::PP->new->utf8->allow_nonref->canonical(1);
+my $entry_file = $ENV{TINKER_PERL_ENTRY_FILE} or die "Missing TINKER_PERL_ENTRY_FILE";
+my $entry_sub = $ENV{TINKER_PERL_ENTRY_SUB} || "run";
+my $args_file = $ENV{TINKER_PERL_ARGS_FILE} or die "Missing TINKER_PERL_ARGS_FILE";
+my $res_file = $ENV{TINKER_PERL_RESULT_FILE} or die "Missing TINKER_PERL_RESULT_FILE";
+
+if (defined $ENV{TINKER_HOST_REQ_FD} && length $ENV{TINKER_HOST_REQ_FD}) {
+    require Host;
+}
+
+open(my $afh, "<:raw", $args_file) or die "Cannot read args file: $!";
+my $args_raw;
+{
+    local $/;
+    $args_raw = <$afh>;
+}
+close($afh);
+my $args_ref = $JSON->decode($args_raw);
+die "Decoded args must be ARRAY" unless ref($args_ref) eq "ARRAY";
+
+my $load_ok = do $entry_file;
+if (!defined $load_ok) {
+    die $@ if $@;
+    die "Cannot load $entry_file: $!" if $!;
+}
+
+my $full_sub = ($entry_sub =~ /::/) ? $entry_sub : "main::$entry_sub";
+my $fn;
+{
+    no strict "refs";
+    $fn = \&{$full_sub};
+}
+die "Entry subroutine '$full_sub' not defined" unless defined(&{$fn});
+
+my $res = eval { $fn->(@$args_ref) };
+my $err = $@;
+
+my $out;
+if (defined $err && $err ne "") {
+    my $msg = ref($err) ? (eval { "$err" } || ref($err)) : "$err";
+    $msg =~ s/\s+at\s+\S+\s+line\s+\d+\.?\s*$//;
+    $msg =~ s/\r?\n$//;
+    $out = {
+        kind => "throw",
+        arguments => $args_ref,
+        value => { name => "PerlError", message => $msg },
+    };
+} else {
+    $out = {
+        kind => "return",
+        arguments => $args_ref,
+        value => $res,
+    };
+}
+
+open(my $rfh, ">:raw", $res_file) or die "Cannot write result file: $!";
+syswrite($rfh, $JSON->encode($out));
+close($rfh);
+""".strip() + "\n"
+
+
+def _execute_perl_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    execution_kind = prepared["executionKind"]
+    world_mode = prepared["worldMode"]
+    sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
+    uses_rpc = _uses_host_rpc(sources, "perl")
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+
+    # Use distinct Perl hash seeds across 2x runs to prove hash-order determinism
+    hash_seeds = ("0x11111111", "0x22222222")
+
+    with tempfile.TemporaryDirectory(prefix="tinker-perl-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        if uses_rpc:
+            (meta_dir / "Host.pm").write_text(PERL_HOST_PM, encoding="utf-8")
+        if instrument:
+            devel_dir = meta_dir / "Devel"
+            devel_dir.mkdir(parents=True, exist_ok=True)
+            (devel_dir / "TinkerTrace.pm").write_text(PERL_TRACE_MODULE, encoding="utf-8")
+
+        harness_path = meta_dir / "__tinker_perl_harness.pl"
+        if execution_kind == "function":
+            harness_path.write_text(PERL_FUNCTION_HARNESS, encoding="utf-8")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+            if multifile:
+                for rel, content in prepared["files"].items():
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text(content, encoding="utf-8")
+                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+            else:
+                entry_script = sandbox_dir / "solution.pl"
+                entry_script.write_text(prepared["source"], encoding="utf-8")
+
+            trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+
+            inc_flags = [f"-I{sandbox_dir}"]
+            if (sandbox_dir / "lib").is_dir():
+                inc_flags.append(f"-I{sandbox_dir / 'lib'}")
+            if uses_rpc or instrument:
+                inc_flags.append(f"-I{meta_dir}")
+
+            cmd = ["perl", *inc_flags]
+            if instrument:
+                cmd.append("-d:TinkerTrace")
+
+            extra_env: dict[str, str] = {
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "PERL_HASH_SEED": hash_seeds[run_idx % len(hash_seeds)],
+                "PERL_PERTURB_KEYS": "0",
+            }
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+
+            res_file: Path | None = None
+            if execution_kind == "function":
+                args_file = meta_dir / f"args_{run_idx}.json"
+                res_file = meta_dir / f"res_{run_idx}.json"
+                if res_file.exists():
+                    res_file.unlink()
+                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                extra_env["TINKER_PERL_ENTRY_FILE"] = str(entry_script)
+                extra_env["TINKER_PERL_ENTRY_SUB"] = str(prepared["entry"])
+                extra_env["TINKER_PERL_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_PERL_RESULT_FILE"] = str(res_file)
+                cmd.append(str(harness_path))
+            else:
+                if uses_rpc:
+                    cmd.append("-MHost")
+                cmd.append(str(entry_script))
+                cmd.extend(argv)
+
+            broker = _HostRpcBroker(
+                world_mode=world_mode,
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+
+            if uses_rpc:
+                proc = _run_binary_with_rpc(
+                    cmd,
+                    cwd=sandbox_dir,
+                    stdin_text=stdin_text,
+                    timeout_s=timeout_s,
+                    extra_env=extra_env,
+                    broker=broker,
+                )
+            else:
+                env = {**os.environ, **extra_env}
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"Perl execution timed out after {timeout_s:g}s")
+
+            if execution_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                assert res_file is not None
+                if proc.returncode != 0 or not res_file.exists():
+                    raise RuntimeError(
+                        f"Perl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                    )
+                payload = json.loads(res_file.read_text(encoding="utf-8"))
+                out_kind = payload.get("kind")
+                _demand(out_kind in ("return", "throw"), f"Invalid Perl harness outcome kind: {out_kind!r}")
+                out_args = decode_readable(payload.get("arguments", []))
+                out_val = decode_readable(payload.get("value"))
+                outcome = {
+                    "kind": out_kind,
+                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                }
+
+            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Perl outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Perl effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Perl world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
     lang = prepared["language"]
     if lang == "java":
@@ -3639,6 +3989,8 @@ def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2
         return _execute_cpp_native(prepared, instrument=instrument, runs=runs)
     if lang == "bash":
         return _execute_bash_native(prepared, instrument=instrument, runs=runs)
+    if lang == "perl":
+        return _execute_perl_native(prepared, instrument=instrument, runs=runs)
     raise ValueError(f"Unsupported language: {lang!r}")
 
 
@@ -4430,7 +4782,11 @@ def export_multilang_example(
         "traceFormat": fmt,
         "reasoningChannel": channel,
         "traceAudit": trace_audit,
-        "traceRenderer": f"native-{lang}-semantic-block-compact",
+        "traceRenderer": (
+            "native-perl-db-semantic-compact"
+            if lang == "perl"
+            else f"native-{lang}-semantic-block-compact"
+        ),
         "externalObservationsTrainable": False,
         "runtimeIdentifiersInTargets": False,
         "externalCalls": len(prepared["fixture"]["calls"]),

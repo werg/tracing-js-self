@@ -1,10 +1,10 @@
 """Multi-language virtual codebase indexer, manifest renderer, and on-demand `code.load` server
-for Java, Rust, C, C++, and Bash/Shell repositories.
+for Java, Rust, C, C++, Bash/Shell, and Perl repositories.
 
 Mirrors the exact wire protocol of `tinker_py.codebase` (`code.load`, `code.search`, `code.list`,
 including `mode: "file" | "range" | "symbol" | "outline" | "imports"`) while providing
 language-aware declaration symbol indexing for `.java`, `.rs`, `.c`, `.h`, `.cpp`, `.hpp`,
-`.sh`, `.awk`, and `.jq`.
+`.sh`, `.awk`, `.jq`, `.pl`, and `.pm`.
 """
 
 from __future__ import annotations
@@ -159,8 +159,12 @@ def _strip_bash_comments_preserve_lines(source: str) -> str:
 
 
 def normalized_multilang_source_digest(source: str, language: str = "") -> str:
-    """Whitespace- and comment-normalized SHA-256 digest of Java/Rust/C/C++/Bash source."""
-    stripped = _strip_bash_comments_preserve_lines(source) if language == "bash" else _strip_comments_preserve_lines(source)
+    """Whitespace- and comment-normalized SHA-256 digest of Java/Rust/C/C++/Bash/Perl source."""
+    stripped = (
+        _strip_bash_comments_preserve_lines(source)
+        if language in ("bash", "perl")
+        else _strip_comments_preserve_lines(source)
+    )
     collapsed = re.sub(r"\s+", " ", stripped).strip()
     return hashlib.sha256(collapsed.encode("utf-8")).hexdigest()
 
@@ -243,10 +247,13 @@ _BASH_FUNC_RE = re.compile(
 )
 _BASH_CONST_RE = re.compile(r"^\s*(?:(?:export|readonly|declare(?:\s+-[a-zA-Z]+)*)\s+)?([A-Z_][A-Z0-9_]*)\s*=")
 _BASH_SOURCE_RE = re.compile(r"^\s*(?:source|\.)\s+(.+)$")
+_PERL_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_:]*)\b")
+_PERL_SUB_RE = re.compile(r"^\s*sub\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_PERL_CONST_RE = re.compile(r"^\s*use\s+constant\s+([A-Z_][A-Z0-9_]*)\b")
 
 
 def _detect_lang_from_path(path: str, language: str | None = None) -> str:
-    if language in ("java", "rust", "c", "cpp", "bash"):
+    if language in ("java", "rust", "c", "cpp", "bash", "perl"):
         return language
     lower = path.lower()
     if lower.endswith(".java"):
@@ -257,6 +264,8 @@ def _detect_lang_from_path(path: str, language: str | None = None) -> str:
         return "cpp"
     if lower.endswith((".sh", ".bash", ".awk", ".jq")):
         return "bash"
+    if lower.endswith((".pl", ".pm", ".t")):
+        return "perl"
     return "c"
 
 
@@ -265,7 +274,7 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
     lang = _detect_lang_from_path(path, language or None)
     src_bytes = len(source.encode("utf-8"))
     raw_lines = source.splitlines()
-    cleaner = _strip_bash_comments_preserve_lines if lang == "bash" else _strip_comments_preserve_lines
+    cleaner = _strip_bash_comments_preserve_lines if lang in ("bash", "perl") else _strip_comments_preserve_lines
     clean_lines = cleaner(source).splitlines()
     if len(clean_lines) < len(raw_lines):
         clean_lines.extend([""] * (len(raw_lines) - len(clean_lines)))
@@ -377,6 +386,33 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
                         if name not in seen_names:
                             seen_names.add(name)
                             symbols.append(MLFileSymbol(name=name, kind="constant", start_line=lineno, end_line=lineno))
+        elif lang == "perl":
+            if stripped.startswith(("use ", "require ", "package ")):
+                header_ranges.append((lineno, lineno))
+            m_pkg = _PERL_PKG_RE.match(clean)
+            if m_pkg:
+                name = m_pkg.group(1)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    symbols.append(MLFileSymbol(name=name, kind="package", start_line=lineno, end_line=lineno))
+            m_const = _PERL_CONST_RE.match(clean)
+            if m_const:
+                name = m_const.group(1)
+                if name not in seen_names:
+                    seen_names.add(name)
+                    symbols.append(MLFileSymbol(name=name, kind="constant", start_line=lineno, end_line=lineno))
+            elif brace_depth == 0:
+                m_sub = _PERL_SUB_RE.match(clean)
+                if m_sub:
+                    name = m_sub.group(1)
+                    end_line = (
+                        _find_matching_brace_line(clean_lines, idx)
+                        if "{" in clean or (idx + 1 < len(clean_lines) and "{" in clean_lines[idx + 1])
+                        else lineno
+                    )
+                    if name not in seen_names:
+                        seen_names.add(name)
+                        symbols.append(MLFileSymbol(name=name, kind="sub", start_line=lineno, end_line=end_line))
         else:
             if stripped.startswith("#include"):
                 header_ranges.append((lineno, lineno))
@@ -574,6 +610,29 @@ def build_multilang_imports(files: dict[str, str], source: str, rel_path: str, l
             m_use = re.match(r"^(?:pub\s+)?use\s+([^;]+);", s)
             if m_use:
                 imports.append({"line": lineno, "raw": s, "target": m_use.group(1).strip()})
+        elif lang == "perl":
+            m_use = re.match(r"^(?:use|require)\s+([A-Za-z_][A-Za-z0-9_:]*)\b", s)
+            if m_use:
+                mod = m_use.group(1)
+                if mod not in ("strict", "warnings", "utf8", "feature", "constant", "lib", "Exporter", "overload"):
+                    pm_rel = mod.replace("::", "/") + ".pm"
+                    resolved = (
+                        _resolve_repo_include(files, rel_path, pm_rel)
+                        or _resolve_repo_include(files, rel_path, f"lib/{pm_rel}")
+                    )
+                    rec = {"line": lineno, "raw": s, "target": mod}
+                    if resolved:
+                        rec["resolved_path"] = resolved
+                    imports.append(rec)
+            else:
+                m_req_str = re.match(r'^(?:require|do)\s+["\']([^"\']+)["\']', s)
+                if m_req_str:
+                    tgt = m_req_str.group(1)
+                    resolved = _resolve_repo_include(files, rel_path, tgt)
+                    rec = {"line": lineno, "raw": s, "target": tgt}
+                    if resolved:
+                        rec["resolved_path"] = resolved
+                    imports.append(rec)
 
     exports = [s.name for s in idx.symbols]
     out_lines = [f"# imports: {rel_path}"]
@@ -711,7 +770,7 @@ def serve_multilang_code_load(
                 merged = _merge_ranges(selected)
                 blocks: list[str] = []
                 prev_end: int | None = None
-                comment_prefix = "#" if _detect_lang_from_path(norm_path, language or None) == "bash" else "//"
+                comment_prefix = "#" if _detect_lang_from_path(norm_path, language or None) in ("bash", "perl") else "//"
                 for s, e in merged:
                     if prev_end is not None and s > prev_end + 1:
                         blocks.append(f"{comment_prefix} ... (lines {prev_end + 1}-{s - 1} omitted)")
