@@ -474,6 +474,10 @@ class Wave11BridgeRunnerMetricsTests(unittest.TestCase):
         self.assertIn("bash", EVAL_BUCKETS)
         self.assertEqual(task_eval_bucket({"id": "cpp-foo-0", "language": "cpp"}), "cpp")
         self.assertEqual(task_eval_bucket({"id": "bash-foo-0", "language": "bash"}), "bash")
+        self.assertEqual(
+            task_eval_bucket({"id": "py-shell-exec-0", "language": "py", "features": ["shell"]}),
+            "python",
+        )
         self.assertTrue(Bridge._is_py_task({"language": "cpp"}))
         self.assertTrue(Bridge._is_py_task({"language": "bash"}))
 

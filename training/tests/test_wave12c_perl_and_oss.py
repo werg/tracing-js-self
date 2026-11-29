@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import pytest
+import unittest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _TRAINING_DIR = str(_REPO_ROOT / "training")
@@ -339,3 +339,27 @@ def test_wave12c_perl_builder_quotas() -> None:
             pairs[pid] = pairs.get(pid, 0) + 1
     complete_pairs = sum(1 for c in pairs.values() if c == 2)
     assert complete_pairs >= 38
+
+
+class Wave12CPerlAndOssTests(unittest.TestCase):
+    def test_perl_registered_across_runtime_runner_and_metrics(self) -> None:
+        test_perl_registered_across_runtime_runner_and_metrics()
+
+    def test_perl_function_context_regex_eval_and_db_trace_parity(self) -> None:
+        test_perl_function_context_regex_eval_and_db_trace_parity()
+
+    def test_perl_uncaught_die_and_dynamic_local_vs_my(self) -> None:
+        test_perl_uncaught_die_and_dynamic_local_vs_my()
+
+    def test_perl_multifile_pm_code_load_and_stateful_batched_io_pair(self) -> None:
+        test_perl_multifile_pm_code_load_and_stateful_batched_io_pair()
+
+    def test_perl_cli_mode_and_live_bridge_replay(self) -> None:
+        test_perl_cli_mode_and_live_bridge_replay()
+
+    def test_wave12c_perl_builder_quotas(self) -> None:
+        test_wave12c_perl_builder_quotas()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -58,7 +58,7 @@ def task_eval_bucket(row_or_record: dict) -> str:
         return "rust"
     if language == "cpp" or task_id.startswith("cpp-") or "cpp" in features:
         return "cpp"
-    if language == "bash" or task_id.startswith(("bash-", "shell-")) or "bash" in features or "shell" in features:
+    if language == "bash" or task_id.startswith(("bash-", "shell-")) or "bash" in features:
         return "bash"
     if language == "perl" or task_id.startswith("perl-") or "perl" in features:
         return "perl"
