@@ -113,6 +113,48 @@ def _collect_frozen_exclusions() -> tuple[set[str], set[str], set[str], set[str]
     return ids, fams, hashes, repos
 
 
+def _is_unfair_spec_to_exec_row(row: dict[str, Any]) -> bool:
+    """Filter out spec_to_exec rows backed by unit-test wrappers with un-inferrable import-time side effects."""
+    task = row.get("task") or {}
+    meta = task.get("metadata") or {}
+    if meta.get("taskMode") != "spec_to_exec":
+        return False
+    src = str(task.get("source") or "")
+    rid = str(row.get("id") or "")
+    # Unit-test wrappers (`def run(pos_args, kw_args): return _target_fn(...)`) often trigger hidden
+    # library-import env.get / platform.random calls that are never part of the NL spec.
+    if "def run(pos_args, kw_args):" in src or "-ut-" in rid:
+        return True
+    return False
+
+
+def _prune_scripted_spec_tools(row: dict[str, Any]) -> dict[str, Any]:
+    """On non-stateful spec_to_exec rows, prune unused tools (e.g. dangling fs.exists) from tool_declare."""
+    task = row.get("task") or {}
+    meta = task.get("metadata") or {}
+    if meta.get("taskMode") != "spec_to_exec" or task.get("worldMode") == "stateful":
+        return row
+    calls = (task.get("fixture") or {}).get("calls") or []
+    used_ops = {str(c.get("operation") or "") for c in calls if isinstance(c, dict)}
+    msgs = row.get("messages")
+    if not isinstance(msgs, list) or not used_ops:
+        return row
+    for msg in msgs:
+        if msg.get("role") == "tool_declare" and isinstance(msg.get("content"), str):
+            try:
+                decls = json.loads(msg["content"])
+                if isinstance(decls, list):
+                    kept = [
+                        d for d in decls
+                        if isinstance(d, dict) and str((d.get("function") or {}).get("name") or "") in used_ops
+                    ]
+                    if kept:
+                        msg["content"] = json.dumps(kept, ensure_ascii=False, separators=(",", ":"))
+            except Exception:
+                pass
+    return row
+
+
 def _overlaps_frozen(row: dict[str, Any], f_ids: set[str], f_fams: set[str], f_hashes: set[str], f_repos: set[str]) -> bool:
     if str(row.get("id") or "") in f_ids:
         return True
@@ -222,12 +264,12 @@ def main() -> int:
     for row in _iter_jsonl(wave18_rl_path):
         if row.get("split") != "validation":
             continue
-        if _overlaps_frozen(row, f_ids, f_fams, f_hashes, f_repos):
+        if _overlaps_frozen(row, f_ids, f_fams, f_hashes, f_repos) or _is_unfair_spec_to_exec_row(row):
             continue
         if str(row["id"]) in seen_ids:
             continue
         row["split"] = "validation"
-        spec_val_candidates.append(row)
+        spec_val_candidates.append(_prune_scripted_spec_tools(row))
 
     by_lang: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in spec_val_candidates:
@@ -257,12 +299,12 @@ def main() -> int:
             rid = str(row.get("id") or "")
             if not rid or rid in sft_seen:
                 continue
-            if _overlaps_frozen(row, f_ids, f_fams, f_hashes, f_repos):
+            if _overlaps_frozen(row, f_ids, f_fams, f_hashes, f_repos) or _is_unfair_spec_to_exec_row(row):
                 continue
             if filter_fn is not None and not filter_fn(row):
                 continue
             row["split"] = "train"
-            sft_train.append(row)
+            sft_train.append(_prune_scripted_spec_tools(row))
             sft_seen.add(rid)
             added += 1
             if limit is not None and added >= limit:
@@ -307,10 +349,10 @@ def main() -> int:
             rid = str(row.get("id") or "")
             if not rid or rid in rl_seen:
                 continue
-            if _overlaps_frozen(row, f_ids, f_fams, f_hashes, f_repos):
+            if _overlaps_frozen(row, f_ids, f_fams, f_hashes, f_repos) or _is_unfair_spec_to_exec_row(row):
                 continue
             row["split"] = "train"
-            rl_train.append(row)
+            rl_train.append(_prune_scripted_spec_tools(row))
             rl_seen.add(rid)
             added += 1
         print(f"[stage14] RL source {label}: +{added} rows", flush=True)
@@ -331,11 +373,11 @@ def main() -> int:
             fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
 
     # Verify both SFT and RL datasets pass runner.split_examples() with zero split-component contradictions
-    sft_tr, sft_va, _ = split_examples(sft_train + val_rows, 17, 0.0, 0.0)
-    rl_tr, rl_va, _ = split_examples(rl_train + val_rows, 17, 0.0, 0.0)
+    sft_splits, _ = split_examples(sft_train + val_rows, 17, 0.0, 0.0)
+    rl_splits, _ = split_examples(rl_train + val_rows, 17, 0.0, 0.0)
     print(
-        f"[stage14] runner.split_examples verified: SFT(train={len(sft_tr)}, val={len(sft_va)}) "
-        f"RL(train={len(rl_tr)}, val={len(rl_va)})",
+        f"[stage14] runner.split_examples verified: SFT(train={len(sft_splits['train'])}, val={len(sft_splits['validation'])}) "
+        f"RL(train={len(rl_splits['train'])}, val={len(rl_splits['validation'])})",
         flush=True,
     )
 

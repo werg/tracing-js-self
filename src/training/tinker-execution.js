@@ -1801,7 +1801,24 @@ export function parseStudentAction(input) {
     return validateActionObject(parsed);
   }
   let action;
-  try { action = JSON.parse(trimmed); } catch { throw new TypeError('Expected one JSON action'); }
+  try {
+    action = JSON.parse(trimmed);
+  } catch {
+    // Allow concise reasoning prose followed by a single trailing bare JSON completion object.
+    const body = trimmed.replace(/[.!?]+$/, '').trimEnd();
+    if (body.endsWith('}')) {
+      for (let pos = body.lastIndexOf('{'); pos >= 0; pos = body.lastIndexOf('{', pos - 1)) {
+        try {
+          const cand = JSON.parse(body.slice(pos));
+          if (plain(cand) && (typeof cand.type === 'string' || ['cli', 'return', 'throw'].includes(cand.kind))) {
+            action = cand;
+            break;
+          }
+        } catch { /* Keep scanning backwards for outer object start. */ }
+      }
+    }
+    if (!action) throw new TypeError('Expected one JSON action');
+  }
   return validateActionObject(action);
 }
 

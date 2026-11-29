@@ -1924,10 +1924,26 @@ def parse_student_action(input_val: Any) -> dict[str, Any]:
             raise TypeError("Expected one JSON action") from exc
         return _validate_action_object(parsed)
 
+    action: Any = None
     try:
         action = json.loads(trimmed)
-    except Exception as exc:
-        raise TypeError("Expected one JSON action") from exc
+    except Exception:
+        body = re.sub(r"[.!?]+$", "", trimmed).rstrip()
+        if body.endswith("}"):
+            pos = body.rfind("{")
+            while pos >= 0:
+                try:
+                    cand = json.loads(body[pos:])
+                    if isinstance(cand, dict) and (
+                        isinstance(cand.get("type"), str) or cand.get("kind") in ("cli", "return", "throw")
+                    ):
+                        action = cand
+                        break
+                except Exception:
+                    pass
+                pos = body.rfind("{", 0, pos)
+        if action is None:
+            raise TypeError("Expected one JSON action")
     return _validate_action_object(action)
 
 
