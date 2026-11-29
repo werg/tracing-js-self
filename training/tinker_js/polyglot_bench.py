@@ -381,6 +381,7 @@ def _execute_one_polyglot_task(
 
     segment_index = 0
     segment_start_sample = 0
+    segment_start_tokens = 0
     pressure_notified_segment = -1
     pressure_notified_count = 0
 
@@ -415,14 +416,21 @@ def _execute_one_polyglot_task(
                 handover_enabled
                 and pressure_threshold is not None
                 and pressure_notified_segment < segment_index
+                and pressure_notified_count < 3
+                and (segment_index == 0 or len(samples) > segment_start_sample)
             ):
                 active_tokens = _estimate_active_prompt_tokens(messages, samples, segment_start_sample)
-                if active_tokens >= pressure_threshold:
+                effective_threshold = (
+                    pressure_threshold
+                    if segment_index == 0
+                    else max(pressure_threshold, segment_start_tokens + 1024)
+                )
+                if active_tokens >= effective_threshold:
                     messages.append({
                         "role": "user",
                         "content": (
                             f"[Context Budget Notice] Active context (~{active_tokens} tokens) has reached "
-                            f"the compaction threshold ({pressure_threshold} tokens). Call context.handover "
+                            f"the compaction threshold ({effective_threshold} tokens). Call context.handover "
                             "with a complete structured state summary (active call stack, live mutated variables "
                             "& aliases, completed external effects, exact next step) and only the code slices "
                             "needed for the next phase before continuing."
@@ -522,6 +530,7 @@ def _execute_one_polyglot_task(
                 messages = copy.deepcopy(compacted_msgs)
                 segment_index += 1
                 segment_start_sample = len(samples)
+                segment_start_tokens = _estimate_active_prompt_tokens(messages, samples, segment_start_sample)
             else:
                 messages.extend(copy.deepcopy(observations))
 
