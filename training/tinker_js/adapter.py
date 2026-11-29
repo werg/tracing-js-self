@@ -135,9 +135,13 @@ def _supervised_action_kind(text: str) -> str:
     if (set(action) == {"type", "calls"} and action.get("type") == "calls"
             and isinstance(action.get("calls"), list) and len(action["calls"]) > 0):
         return "call_request"
-    if (set(action) in ({"type", "kind", "value", "arguments"}, {"type", "kind", "value"})
+    if ((set(action) in ({"type", "kind", "value", "arguments"}, {"type", "kind", "value"})
             and action.get("type") == "complete"
-            and isinstance(action.get("kind"), str) and action["kind"] in {"return", "throw"}):
+            and isinstance(action.get("kind"), str) and action["kind"] in {"return", "throw"})
+            or (set(action) in ({"kind", "value"}, {"kind", "value", "arguments"})
+                and isinstance(action.get("kind"), str) and action["kind"] in {"return", "throw"})
+            or (set(action) in ({"kind", "exitCode", "stdout", "stderr"}, {"type", "kind", "exitCode", "stdout", "stderr"})
+                and action.get("kind") == "cli")):
         return "completion"
     return "unknown"
 
@@ -677,11 +681,18 @@ class TinkerAdapter:
         messages: Sequence[Mapping[str, Any]],
         *,
         max_trace_chars: int | None = None,
+        task: Mapping[str, Any] | None = None,
     ) -> list[dict]:
         """Decompose a recorded conversation into per-turn (thinking_prompt, target_action_tokens, optional OPSD teacher prompt)."""
         msg_model_id, content_thinking_id, _end_message_id = self.thinking_token_ids()
         sdk = self._sdk()
         trace_limit = self.opsd_max_trace_chars if max_trace_chars is None else _positive_int(max_trace_chars, "max_trace_chars")
+
+        from .spec_to_exec import (
+            build_spec_to_exec_opsd_teacher_messages,
+            is_spec_to_exec_row,
+        )
+        is_spec_task = bool(task is not None and is_spec_to_exec_row(task))
 
         def _strip_thinking(msg: Mapping[str, Any]) -> dict:
             if msg.get("role") != "assistant":
@@ -725,6 +736,14 @@ class TinkerAdapter:
         # maximizes multi-turn + group KV prefix sharing and eliminates last-line shortcutting.
         all_turn_traces = [_extract_trace_raw(m) for m in messages if m.get("role") == "assistant"]
         full_episode_trace = _clip_trace("\n---\n".join(t for t in all_turn_traces if t))
+        spec_pseudocode_plan: str | None = None
+        if is_spec_task and all_turn_traces:
+            first_trace = all_turn_traces[0]
+            if "### Pseudocode Plan" in first_trace:
+                plan_body = first_trace.split("### Pseudocode Plan", 1)[1]
+                if "### Execution" in plan_body:
+                    plan_body = plan_body.split("### Execution", 1)[0]
+                spec_pseudocode_plan = plan_body.strip() or None
         trace_header = (
             "<mechanistic_trace>\n" + full_episode_trace + "\n</mechanistic_trace>\n\n"
             "Reference execution trace above (do not cite it; derive your execution naturally from the code below).\n\n"
@@ -753,7 +772,21 @@ class TinkerAdapter:
                 if not target_action_tokens:
                     continue
                 teacher_thinking_prompt_tokens: list[int] | None = None
-                if trace_header:
+                if is_spec_task and task is not None:
+                    teacher_prefix_messages = build_spec_to_exec_opsd_teacher_messages(
+                        prefix_messages,
+                        task,
+                        pseudocode_plan=spec_pseudocode_plan,
+                        reference_trace=full_episode_trace,
+                        max_trace_chars=trace_limit,
+                    )
+                    teacher_prefix_tokens = list(
+                        sdk.renderer.build_generation_prompt(teacher_prefix_messages, effort=self.effort).to_ints()
+                    )
+                    candidate_teacher = teacher_prefix_tokens + [msg_model_id, content_thinking_id]
+                    if len(candidate_teacher) + 256 < self.max_context_tokens:
+                        teacher_thinking_prompt_tokens = candidate_teacher
+                elif trace_header:
                     teacher_prefix_messages = copy.deepcopy(prefix_messages)
                     user_idx = next(
                         (i for i, m in enumerate(teacher_prefix_messages)
@@ -781,7 +814,7 @@ class TinkerAdapter:
                     and isinstance(tc["function"].get("name"), str)
                 ]
                 op_name = op_names[0] if op_names else "complete"
-                turns.append({
+                turn_entry: dict[str, Any] = {
                     "turn_index": len(turns),
                     "message_index": idx,
                     "prefix_tokens": prefix_tokens,
@@ -795,7 +828,12 @@ class TinkerAdapter:
                     "operations": op_names,
                     "tool_call_count": len(tool_calls),
                     "is_parallel_tool_call": len(tool_calls) > 1,
-                })
+                }
+                if is_spec_task and task is not None:
+                    turn_entry["spec_to_exec_task"] = task
+                    if spec_pseudocode_plan:
+                        turn_entry["pseudocode_plan"] = spec_pseudocode_plan
+                turns.append(turn_entry)
         return turns
 
     def sample_thinking_and_score_target(
@@ -992,8 +1030,9 @@ class TinkerAdapter:
         opsd_clip: float = 5.0,
         teacher_scorer=None,
         anchor_weight: float = 0.0,
+        task: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Score a failing rollout turn's thinking under C3_user_front OPSD and optional target action anchor."""
+        """Score a failing rollout turn's thinking under C3_user_front or Privileged Hidden-Source OPSD."""
         if sample.get("provenance_error"):
             return {"opsd_token_deltas": None, "anchor_sample": None,
                     "opsd_tokens_scored": 0, "opsd_mean_log_ratio": None}
@@ -1034,7 +1073,31 @@ class TinkerAdapter:
             ):
                 teacher_thinking_prompt: list[int] | None = None
                 full_trace_text = turn_target.get("full_trace_text")
-                if full_trace_text and prefix_messages:
+                effective_spec_task = task if task is not None else turn_target.get("spec_to_exec_task")
+                from .spec_to_exec import (
+                    build_spec_to_exec_opsd_teacher_messages,
+                    is_spec_to_exec_row,
+                )
+                if (
+                    effective_spec_task is not None
+                    and is_spec_to_exec_row(effective_spec_task)
+                    and prefix_messages
+                ):
+                    teacher_prefix_messages = build_spec_to_exec_opsd_teacher_messages(
+                        prefix_messages,
+                        effective_spec_task,
+                        pseudocode_plan=turn_target.get("pseudocode_plan"),
+                        reference_trace=full_trace_text,
+                        max_trace_chars=self.opsd_max_trace_chars,
+                    )
+                    with self._lock:
+                        teacher_prefix_tokens = list(
+                            sdk.renderer.build_generation_prompt(
+                                self._messages(teacher_prefix_messages), effort=self.effort
+                            ).to_ints()
+                        )
+                    teacher_thinking_prompt = teacher_prefix_tokens + [msg_model_id, content_thinking_id]
+                elif full_trace_text and prefix_messages:
                     trace_header = (
                         "<mechanistic_trace>\n" + str(full_trace_text) + "\n</mechanistic_trace>\n\n"
                         "Reference execution trace above (do not cite it; derive your execution naturally from the code below).\n\n"

@@ -1,0 +1,174 @@
+{
+  "schema": "wave18-spec-to-exec-manifest/v1",
+  "source_corpus": "/home/werg/tracing-js-self/runs/messy-v11-stage13/stage13-oss-only.jsonl",
+  "real_oss_only": true,
+  "excluded_non_oss_rows": 220,
+  "excluded_handover_rows": 172,
+  "replay_verification_rate": 1.0,
+  "replay_verified_counts": {
+    "sft": 1145,
+    "rl": 1307,
+    "rl_train": 1167,
+    "rl_validation": 140
+  },
+  "replay_stats": {
+    "ok": 1396,
+    "grade_fail:wrong-return": 1,
+    "bridge_error:Python environment start failed: {'name': 'RuntimeError', 'message': 'External call #1 mismatch: got shell.exec, expecte": 3,
+    "bridge_error:Python environment start failed: {'name': 'TimeoutExpired', 'message': \"Command '['/home/werg/.gemini/antigravity-cli/wo": 6,
+    "future_err:OSError": 1186
+  },
+  "sft": {
+    "total_rows": 1145,
+    "unique_families": 566,
+    "unique_source_hashes": 566,
+    "multi_variant_families": 444,
+    "counterfactual_pairs": 579,
+    "by_language": {
+      "c": 12,
+      "cpp": 8,
+      "java": 10,
+      "js": 454,
+      "py": 513,
+      "rust": 8,
+      "ts": 140
+    },
+    "by_split": {
+      "train": 1145
+    },
+    "side_effectful_rows": 1121,
+    "side_effect_rate": 0.979,
+    "docstring_rows": 199,
+    "docstring_rate": 0.1738,
+    "docstring_and_side_effect_rows": 187,
+    "cli_rows": 60,
+    "stateful_world_rows": 117,
+    "max_estimated_tokens": 25046,
+    "mean_estimated_tokens": 3540.5
+  },
+  "rl": {
+    "total_rows": 1307,
+    "unique_families": 660,
+    "unique_source_hashes": 660,
+    "multi_variant_families": 498,
+    "counterfactual_pairs": 647,
+    "by_language": {
+      "c": 12,
+      "cpp": 12,
+      "java": 12,
+      "js": 513,
+      "py": 595,
+      "rust": 12,
+      "ts": 151
+    },
+    "by_split": {
+      "train": 1167,
+      "validation": 140
+    },
+    "side_effectful_rows": 1260,
+    "side_effect_rate": 0.964,
+    "docstring_rows": 237,
+    "docstring_rate": 0.1813,
+    "docstring_and_side_effect_rows": 225,
+    "cli_rows": 73,
+    "stateful_world_rows": 153,
+    "max_estimated_tokens": 25046,
+    "mean_estimated_tokens": 3522.0
+  },
+  "rl_train": {
+    "total_rows": 1167,
+    "unique_families": 588,
+    "unique_source_hashes": 588,
+    "multi_variant_families": 444,
+    "counterfactual_pairs": 579,
+    "by_language": {
+      "c": 12,
+      "cpp": 8,
+      "java": 10,
+      "js": 460,
+      "py": 528,
+      "rust": 8,
+      "ts": 141
+    },
+    "by_split": {
+      "train": 1167
+    },
+    "side_effectful_rows": 1121,
+    "side_effect_rate": 0.9606,
+    "docstring_rows": 199,
+    "docstring_rate": 0.1705,
+    "docstring_and_side_effect_rows": 187,
+    "cli_rows": 61,
+    "stateful_world_rows": 138,
+    "max_estimated_tokens": 25046,
+    "mean_estimated_tokens": 3521.0
+  },
+  "rl_validation": {
+    "total_rows": 140,
+    "unique_families": 72,
+    "unique_source_hashes": 72,
+    "multi_variant_families": 54,
+    "counterfactual_pairs": 68,
+    "by_language": {
+      "cpp": 4,
+      "java": 2,
+      "js": 53,
+      "py": 67,
+      "rust": 4,
+      "ts": 10
+    },
+    "by_split": {
+      "validation": 140
+    },
+    "side_effectful_rows": 139,
+    "side_effect_rate": 0.9929,
+    "docstring_rows": 38,
+    "docstring_rate": 0.2714,
+    "docstring_and_side_effect_rows": 38,
+    "cli_rows": 12,
+    "stateful_world_rows": 15,
+    "max_estimated_tokens": 14542,
+    "mean_estimated_tokens": 3530.2
+  },
+  "anti_cheat_audit": {
+    "passed": true,
+    "sft": {
+      "passed": true,
+      "rows_audited": 1145,
+      "unique_families": 566,
+      "unique_source_hashes": 566,
+      "family_spec_mismatches": [],
+      "source_hash_spec_mismatches": [],
+      "leakage_failures": [],
+      "leakage_failure_count": 0,
+      "code_tool_violations": []
+    },
+    "rl": {
+      "passed": true,
+      "rows_audited": 1307,
+      "unique_families": 660,
+      "unique_source_hashes": 660,
+      "family_spec_mismatches": [],
+      "source_hash_spec_mismatches": [],
+      "leakage_failures": [],
+      "leakage_failure_count": 0,
+      "code_tool_violations": []
+    },
+    "disjoint": {
+      "bench_vs_sft_family_overlap": 0,
+      "bench_vs_sft_source_hash_overlap": 0,
+      "bench_vs_rl_family_overlap": 0,
+      "bench_vs_rl_source_hash_overlap": 0,
+      "rl_train_vs_val_family_overlap": 0,
+      "rl_train_vs_val_source_hash_overlap": 0,
+      "sft_vs_val_family_overlap": 0,
+      "sft_vs_val_source_hash_overlap": 0,
+      "passed": true
+    }
+  },
+  "files": {
+    "sft": "/home/werg/.gemini/antigravity-cli/worktrees/7250c635-77bb-42a3-a808-87185a04059e/subagent-Wave-18-Spec-to-Exec-Pseudocode-Builder-self-4803a5a4/runs/wave18-spec-to-exec/sft.jsonl",
+    "rl": "/home/werg/.gemini/antigravity-cli/worktrees/7250c635-77bb-42a3-a808-87185a04059e/subagent-Wave-18-Spec-to-Exec-Pseudocode-Builder-self-4803a5a4/runs/wave18-spec-to-exec/rl.jsonl"
+  },
+  "elapsed_seconds": 314.31
+}

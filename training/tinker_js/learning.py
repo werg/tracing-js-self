@@ -690,6 +690,7 @@ DIFFICULTY_SAMPLING_DEFAULTS: dict[str, Any] = {
     "polyglot_boost": 1.0,
     "handover_boost": 1.0,
     "cli_stateful_boost": 1.0,
+    "spec_to_exec_boost": 1.0,
 }
 
 
@@ -716,6 +717,9 @@ def difficulty_weight(row: dict, config: dict, state: dict) -> float:
     if (task.get("executionKind") == "cli" or task.get("worldMode") == "stateful"
             or "cli" in features or "stateful-world" in features):
         weight *= float(ds["cli_stateful_boost"])
+    if (meta.get("taskMode") == "spec_to_exec" or bool(meta.get("specToExec"))
+            or "spec-to-exec" in features):
+        weight *= float(ds["spec_to_exec_boost"])
     stats_table = state.setdefault("task_difficulty", {})
     stats = stats_table.get(row["id"])
     if isinstance(stats, dict) and stats.get("visits", 0) > 0:

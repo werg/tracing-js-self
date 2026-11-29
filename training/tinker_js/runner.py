@@ -37,6 +37,10 @@ from .learning import (DIFFICULTY_SAMPLING_DEFAULTS, choose_validation_checkpoin
                        external_prefix_shaping_reward, likelihood_advantages, pick_turn_target, sft_epoch_rows,
                        task_metadata, trace_length_scaling_params, update_curriculum, update_task_difficulty)
 from .metrics import paired_statistics, summarize_records, task_eval_bucket
+from .spec_to_exec import (
+    extract_spec_to_exec_prompt_prefix,
+    is_spec_to_exec_row,
+)
 
 
 DEFAULTS: dict[str, Any] = {
@@ -453,7 +457,7 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
     ds = {**DEFAULTS["difficulty_sampling"], **ds}
     for name in ("effectful_boost", "unit_test_boost", "tier5_boost", "long_boost",
                  "hard_weight", "easy_weight", "tool_turn_boost", "easy_token_threshold",
-                 "polyglot_boost", "handover_boost", "cli_stateful_boost"):
+                 "polyglot_boost", "handover_boost", "cli_stateful_boost", "spec_to_exec_boost"):
         value = ds[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"difficulty_sampling.{name} must be finite and positive")
@@ -1122,27 +1126,54 @@ def _estimate_active_prompt_tokens(messages: list[dict], samples: list[dict], la
     return (len(json_text(messages)) + 3) // 4
 
 
-def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, temperature: float | None = None) -> dict:
+def rollout(
+    bridge: Any,
+    adapter: Any,
+    task: dict,
+    config: dict,
+    seed: int,
+    *,
+    temperature: float | None = None,
+    prompt_override: list[dict] | None = None,
+) -> dict:
     """Sample a complete execution, never showing private task fields to the model.
 
     Supports multi-segment chained `context.handover` compaction: when a step returns
     `compacted: True` with `compactedMessages`, the active conversation resets to the
     compacted window while ALL samples across both pre-handover and post-handover
     segments remain in `samples` for end-to-end RL credit assignment.
+
+    For `spec_to_exec` tasks (`taskMode == "spec_to_exec"`), replaces the bridge's
+    initial source-code prompt messages with the verified NL-spec prompt prefix
+    `[system, (tool_declare,) user]` (ZERO source code!) while keeping the bridge's
+    live tool and flat semantic outcome verifier 100% active.
     """
+    is_spec_mode = is_spec_to_exec_row(task)
+    spec_prefix: list[dict] | None = None
+    if prompt_override:
+        spec_prefix = copy.deepcopy(prompt_override)
+    elif is_spec_mode:
+        spec_prefix = extract_spec_to_exec_prompt_prefix(task)
+    if is_spec_mode and not spec_prefix:
+        raise ValueError(
+            "spec_to_exec rollout requires a verified NL-spec prompt prefix "
+            "(refusing to fall back to bridge source-code prompt)"
+        )
+
     already_handover = _task_handover_enabled(task)
-    auto_handover = (not already_handover) and _should_auto_enable_handover(task, config)
+    auto_handover = (not already_handover) and (not is_spec_mode) and _should_auto_enable_handover(task, config)
     effective_task = task
-    if auto_handover:
-        effective_task = dict(task)
-        effective_task["enableHandover"] = True
-        if isinstance(effective_task.get("task"), dict):
-            inner_copy = dict(effective_task["task"])
-            inner_copy["enableHandover"] = True
-            effective_task["task"] = inner_copy
+    if auto_handover or "specPromptMessages" in effective_task:
+        effective_task = {k: v for k, v in task.items() if k != "specPromptMessages"}
+        if auto_handover:
+            effective_task["enableHandover"] = True
+            if isinstance(effective_task.get("task"), dict):
+                inner_copy = dict(effective_task["task"])
+                inner_copy["enableHandover"] = True
+                effective_task["task"] = inner_copy
     started = bridge.request("start", task=effective_task)
     session_id = started["sessionId"]
-    started_messages = started["messages"]
+    started_messages = spec_prefix if spec_prefix is not None else started["messages"]
     if auto_handover:
         started_messages = _ensure_handover_prompt_injection(started_messages)
     messages = prompt_messages(started_messages, config)
@@ -1467,7 +1498,10 @@ def evaluate(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
     started_at = time.monotonic()
 
     def _run_eval_job(row: dict, repeat: int, seed: int) -> dict:
-        record = rollout(bridge, adapter, row["task"], config, seed)
+        eval_kwargs: dict[str, Any] = {}
+        if is_spec_to_exec_row(row):
+            eval_kwargs["prompt_override"] = extract_spec_to_exec_prompt_prefix(row)
+        record = rollout(bridge, adapter, row["task"], config, seed, **eval_kwargs)
         lang = row.get("language") or (row.get("task") or {}).get("language")
         extra_lang = {"language": lang} if lang else {}
         record.update(task_id=row["id"], family=row["family"], source_hash=row["sourceHash"],
@@ -2314,7 +2348,10 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                     group_mode = "likelihood"
                     turns = turn_cache.get(row["id"])
                     if turns is None:
-                        turns = adapter.extract_turn_targets(row["messages"])
+                        if is_spec_to_exec_row(row) and _accepts_kwarg(adapter.extract_turn_targets, "task"):
+                            turns = adapter.extract_turn_targets(row["messages"], task=row["task"])
+                        else:
+                            turns = adapter.extract_turn_targets(row["messages"])
                         turn_cache[row["id"]] = turns
                     if not turns:
                         raise ValueError(f"Task {row['id']} has no assistant turns for likelihood RL")
@@ -2406,7 +2443,9 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                     "token_categories": sample["token_categories"],
                 }
             else:
-                rollout_kwargs = {"temperature": rollout_temp} if temp_spread > 0.0 else {}
+                rollout_kwargs: dict[str, Any] = {"temperature": rollout_temp} if temp_spread > 0.0 else {}
+                if is_spec_to_exec_row(row):
+                    rollout_kwargs["prompt_override"] = extract_spec_to_exec_prompt_prefix(row)
                 record = rollout(bridge, adapter, row["task"], config, seed, **rollout_kwargs)
             lang = row.get("language") or (row.get("task") or {}).get("language")
             extra_lang = {"language": lang} if lang else {}
@@ -2569,12 +2608,16 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                     ):
                         record["has_token_advantages"] = True
             if (not is_likelihood_group) and multiturn_opsd_enabled and row.get("messages"):
+                row_is_spec = is_spec_to_exec_row(row)
                 turns = turn_cache.get(row["id"])
                 if turns is None:
-                    turns = adapter.extract_turn_targets(row["messages"])
+                    if row_is_spec and _accepts_kwarg(adapter.extract_turn_targets, "task"):
+                        turns = adapter.extract_turn_targets(row["messages"], task=row["task"])
+                    else:
+                        turns = adapter.extract_turn_targets(row["messages"])
                     turn_cache[row["id"]] = turns
                 row_has_tools = any(m.get("role") == "tool" for m in row["messages"])
-                row_has_code_load = (
+                row_has_code_load = (not row_is_spec) and (
                     isinstance((row.get("task") or {}).get("files"), dict)
                     or any(m.get("role") == "tool" and m.get("name") == "code.load" for m in row["messages"])
                 )
@@ -2703,14 +2746,19 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                         if (turn_target.get("is_tool_call") and raw_tool_anchor is not None)
                         else base_anchor
                     )
+                    fail_kwargs: dict[str, Any] = {
+                        "opsd_coef": float(config.get("opsd_coef", 0.0)),
+                        "opsd_clip": float(config.get("opsd_clip", 5.0)),
+                        "teacher_scorer": teacher_scorer,
+                        "anchor_weight": eff_anchor,
+                    }
+                    if row_is_spec and _accepts_kwarg(adapter.score_rollout_turn_failure, "task"):
+                        fail_kwargs["task"] = row["task"]
                     credit = adapter.score_rollout_turn_failure(
                         fail_sample,
                         prefix_messages,
                         turn_target,
-                        opsd_coef=float(config.get("opsd_coef", 0.0)),
-                        opsd_clip=float(config.get("opsd_clip", 5.0)),
-                        teacher_scorer=teacher_scorer,
-                        anchor_weight=eff_anchor,
+                        **fail_kwargs,
                     )
                     opsd_deltas = credit.get("opsd_token_deltas")
                     anchor_sample = credit.get("anchor_sample")
