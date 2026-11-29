@@ -168,9 +168,10 @@ def _scan_tokens(source: str, language: str) -> list[tuple[str, int, int]]:
 def _header_before_brace(source: str, brace_pos: int, prev_delim_pos: int) -> str:
     start = max(prev_delim_pos + 1, brace_pos - 260)
     segment = source[start:brace_pos]
-    # Strip line comments inside header segment
+    # Strip line/block comments and C/C++ preprocessor directives inside header segment
     segment = re.sub(r"//[^\n]*", " ", segment)
     segment = re.sub(r"/\*[\s\S]*?\*/", " ", segment)
+    segment = re.sub(r"(?m)^\s*#[^\n]*", " ", segment)
     return segment.strip()
 
 
@@ -313,6 +314,10 @@ def instrument_java_source(source: str, *, class_prefix: str = "") -> str:
             paren_depth = max(0, paren_depth - 1)
             continue
         if kind == "brace_open":
+            if paren_depth > 0:
+                brace_depth += 1
+                prev_delim = start
+                continue
             hdr = _header_before_brace(source, start, prev_delim)
             # Check if opening a class/interface/enum/record
             m_cls = _JAVA_SKIP_CLASS_RE.search(hdr)
@@ -562,8 +567,8 @@ def instrument_rust_source(source: str, *, module_prefix: str = "") -> str:
                 if m_ctrl:
                     kw = re.sub(r"\s+", " ", m_ctrl.group(1))
                     cond = _compact_ws(m_ctrl.group(2), 72)
-                    # Guard against struct literals inside `if let` or `if x == Foo { ... }`
-                    if not re.search(r"\b[A-Z][A-Za-z0-9_]*\s*$", cond):
+                    # Guard against struct literals or `if !match x {` inside conditions
+                    if not re.search(r"\b[A-Z][A-Za-z0-9_]*\s*$", cond) and not re.search(r"\bmatch\b", cond):
                         if kw in ("if", "else if"):
                             insertions.append((end, f' crate::__tinker_trace::branch("{kw} {_c_escape(cond)} -> true");'))
                         else:
@@ -686,6 +691,10 @@ def instrument_c_source(source: str) -> str:
             paren_depth = max(0, paren_depth - 1)
             continue
         if kind == "brace_open":
+            if paren_depth > 0:
+                brace_depth += 1
+                prev_delim = start
+                continue
             hdr = _header_before_brace(source, start, prev_delim)
             trimmed = hdr.strip()
 
@@ -917,6 +926,10 @@ def instrument_cpp_source(source: str) -> str:
             paren_depth = max(0, paren_depth - 1)
             continue
         if kind == "brace_open":
+            if paren_depth > 0:
+                brace_depth += 1
+                prev_delim = start
+                continue
             hdr = _header_before_brace(source, start, prev_delim)
             trimmed = hdr.strip()
             in_fn = len(fn_depth_stack) > 0
@@ -952,8 +965,8 @@ def instrument_cpp_source(source: str) -> str:
                     prev_delim = start
                     continue
 
-                # Skip constexpr / consteval functions (cannot call runtime I/O in constant evaluation)
-                if re.search(r"\b(?:constexpr|consteval)\b", trimmed):
+                # Skip constexpr / consteval functions (including uppercase CONSTEXPR macros)
+                if re.search(r"\b(?:constexpr|consteval|[A-Z0-9_]*CONSTEXPR[A-Z0-9_]*)\b", trimmed):
                     brace_depth += 1
                     fn_depth_stack.append(brace_depth)
                     prev_delim = start
