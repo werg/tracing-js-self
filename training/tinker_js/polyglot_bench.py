@@ -21,6 +21,7 @@ import warnings
 from .adapter import ContextOverflow, TinkerAdapter
 from .metrics import failure_category as metrics_failure_category
 from .metrics import paired_statistics, quantile
+from .spec_to_exec import extract_spec_to_exec_prompt_prefix, is_spec_to_exec_row
 from .runner import (
     Bridge,
     BridgeError,
@@ -377,6 +378,18 @@ def _extract_code_load_stats(grade: dict[str, Any], all_tool_msgs: list[dict[str
     return final_calls, final_bytes
 
 
+def _row_track(row: dict[str, Any]) -> str:
+    explicit = row.get("track")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    if is_spec_to_exec_row(row):
+        return f"spec-to-exec-{_row_language(row)}"
+    meta_track = (row.get("metadata") or {}).get("track")
+    if isinstance(meta_track, str) and meta_track:
+        return meta_track
+    return "unknown"
+
+
 def _execute_one_polyglot_task(
     bridge: Any,
     adapter: Any,
@@ -393,7 +406,13 @@ def _execute_one_polyglot_task(
     t0 = time.monotonic()
     started = bridge.request("start", task=task)
     session_id = started["sessionId"]
-    messages = copy.deepcopy(started["messages"])
+    if is_spec_to_exec_row(row):
+        override = extract_spec_to_exec_prompt_prefix(row)
+        if not override:
+            raise ValueError(f"spec_to_exec benchmark task {row.get('id')!r} missing verified NL-spec prompt prefix")
+        messages = copy.deepcopy(override)
+    else:
+        messages = copy.deepcopy(started["messages"])
     samples: list[dict[str, Any]] = []
     all_tool_observations: list[dict[str, Any]] = []
     handover_events: list[dict[str, Any]] = []
@@ -592,7 +611,7 @@ def _execute_one_polyglot_task(
             "split_component": row.get("split_component") or row["family"],
             "seed": seed,
             "repeat": 0,
-            "track": row.get("track") or (row.get("metadata") or {}).get("track") or "unknown",
+            "track": _row_track(row),
             "pair_id": row.get("pair_id") or (row.get("metadata") or {}).get("pair_id"),
             "language": _row_language(row),
             "success": bool(grade["success"]),
@@ -629,7 +648,7 @@ def _execute_one_polyglot_task(
             "split_component": row.get("split_component") or row["family"],
             "seed": seed,
             "repeat": 0,
-            "track": row.get("track") or (row.get("metadata") or {}).get("track") or "unknown",
+            "track": _row_track(row),
             "pair_id": row.get("pair_id") or (row.get("metadata") or {}).get("pair_id"),
             "language": _row_language(row),
             "success": False,
@@ -876,7 +895,7 @@ def evaluate_polyglot_bench(
     all_rows = read_jsonl(bench_path)
     if tracks:
         track_set = set(tracks)
-        selected = [r for r in all_rows if (r.get("track") or (r.get("metadata") or {}).get("track")) in track_set]
+        selected = [r for r in all_rows if _row_track(r) in track_set]
     else:
         selected = list(all_rows)
 
@@ -892,7 +911,7 @@ def evaluate_polyglot_bench(
         "model": model,
         "checkpoint": checkpoint,
         "benchmark_sha256": bench_sha,
-        "tracks": sorted({str(r.get("track") or "unknown") for r in selected}),
+        "tracks": sorted({_row_track(r) for r in selected}),
         "seed": seed,
     }
     config_path = out_dir / "run_config.json"
@@ -972,7 +991,7 @@ def evaluate_polyglot_bench(
             "split_component": row.get("split_component") or row["family"],
             "seed": int(digest([seed, row["id"], 0])[:8], 16) % 2147483647,
             "repeat": 0,
-            "track": row.get("track") or (row.get("metadata") or {}).get("track") or "unknown",
+            "track": _row_track(row),
             "pair_id": row.get("pair_id") or (row.get("metadata") or {}).get("pair_id"),
             "language": _row_language(row),
             "model": model,
