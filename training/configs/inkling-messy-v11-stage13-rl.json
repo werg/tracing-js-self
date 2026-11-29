@@ -70,6 +70,8 @@
   "multiturn_opsd_on_failure": true,
   "handover_continuation_opsd": true,
   "handover_pressure_tokens": 12288,
+  "enable_handover_on_long_tasks": true,
+  "handover_long_task_min_prompt_tokens": 8192,
   "difficulty_sampling": {
     "enabled": true,
     "effectful_boost": 2.4,

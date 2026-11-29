@@ -98,6 +98,8 @@ DEFAULTS: dict[str, Any] = {
     "multiturn_opsd_on_failure": False,
     "handover_pressure_tokens": None,
     "handover_continuation_opsd": False,
+    "enable_handover_on_long_tasks": False,
+    "handover_long_task_min_prompt_tokens": 8192,
     "compression_warmup_steps": 0,
     "compression_ramp_steps": 4,
     "compression_min_accuracy": 0.5,
@@ -304,13 +306,14 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
     for name in ("max_context_tokens", "max_tokens", "batch_size", "group_size", "max_turns",
                  "max_generated_tokens", "evaluation_samples", "checkpoint_every", "length_scale_tokens",
                  "bootstrap_samples", "minimum_evaluation_families", "rl_prompts_per_step",
-                 "rollout_concurrency", "recovery_checkpoint_ttl_seconds"):
+                 "rollout_concurrency", "recovery_checkpoint_ttl_seconds",
+                 "handover_long_task_min_prompt_tokens"):
         value = config[name]
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     for name in ("checkpoint_every_update", "enforce_turn_budget",
                  "compress_only_accurate_groups", "multiturn_opsd_on_failure",
-                 "handover_continuation_opsd"):
+                 "handover_continuation_opsd", "enable_handover_on_long_tasks"):
         if not isinstance(config[name], bool):
             raise ValueError(f"{name} must be a boolean")
     pressure_toks = config.get("handover_pressure_tokens")
@@ -956,16 +959,148 @@ def _step_action(message: dict, text: str | None = None) -> Any:
     return visible_text(message) if text is None else text
 
 
+_HANDOVER_SUPPORTED_LANGUAGES = frozenset({None, "", "js", "javascript", "ts", "typescript", "py", "python"})
+_HANDOVER_LONG_TASK_MIN_FILES = 6
+_HANDOVER_SYSTEM_HINT = (
+    '- Context compaction: you may invoke context.handover with '
+    '{"state":"...","load":[...],"drop_previous_code":true} to compact conversation '
+    'history into a fresh lean window while preserving all completed external effects '
+    'and mutable virtual world state.'
+)
+_CONTEXT_HANDOVER_TOOL_SPEC: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "context.handover",
+        "description": (
+            "Compact conversation history mid-episode into a fresh lean window while preserving all live runtime/world state and completed external effects. "
+            'Pass {"state":"...","load":[...],"drop_previous_code":true} (or {"arguments":[{"state":"...","load":[...],"drop_previous_code":true}]}). '
+            "state must describe active call stack, line/phase, live mutated variables & aliases, completed external effects, and exact next step; "
+            'load is an optional array of code.load directives ({path, mode: "file"|"range"|"outline"|"imports", startLine?, endLine?, symbol?}) to preload into the fresh window.'
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "description": "Structured prose describing active call stack, line/phase, live mutated variables & aliases, completed external effects, and exact next step.",
+                },
+                "load": {
+                    "type": "array",
+                    "description": "Optional list of code.load directives ({path, mode?, startLine?, endLine?, symbol?}) to preload into the compacted window.",
+                },
+                "drop_previous_code": {
+                    "type": "boolean",
+                    "description": "Whether to drop previously loaded code from the compacted window (default true).",
+                },
+            },
+            "required": ["state"],
+        },
+    },
+}
+
+
 def _task_handover_enabled(task: dict) -> bool:
     if not isinstance(task, dict):
         return False
+    inner = task.get("task") if isinstance(task.get("task"), dict) else task
     pressure = task.get("handoverPressureTokens")
-    declared = task.get("declaredTools") or []
+    if pressure is None:
+        pressure = inner.get("handoverPressureTokens")
+    declared = task.get("declaredTools") or inner.get("declaredTools") or []
     return bool(
         task.get("enableHandover")
+        or inner.get("enableHandover")
         or (isinstance(pressure, int) and not isinstance(pressure, bool) and pressure > 0)
         or (isinstance(declared, list) and "context.handover" in declared)
     )
+
+
+def _estimate_task_prompt_tokens(task: dict) -> int:
+    if not isinstance(task, dict):
+        return 0
+    inner = task.get("task") if isinstance(task.get("task"), dict) else task
+    chars = 0
+    files = inner.get("files")
+    if isinstance(files, dict) and files:
+        for path, content in files.items():
+            chars += len(str(path)) + 48 + len(str(content or ""))
+    else:
+        source = inner.get("source")
+        if isinstance(source, str):
+            chars += len(source)
+    for field in ("initialHtml", "initialUrl", "stdin"):
+        val = inner.get(field)
+        if isinstance(val, str):
+            chars += len(val)
+    for field in ("args", "argv", "initialWorld"):
+        val = inner.get(field)
+        if val is not None:
+            chars += len(json_text(val))
+    return (chars + 3) // 4
+
+
+def _should_auto_enable_handover(task: dict, config: dict) -> bool:
+    """Return True if a non-dedicated long/multi-file task qualifies for handover self-rescue."""
+    if not isinstance(config, dict) or not config.get("enable_handover_on_long_tasks", False):
+        return False
+    if not isinstance(task, dict):
+        return False
+    inner = task.get("task") if isinstance(task.get("task"), dict) else task
+    lang = inner.get("language")
+    if isinstance(lang, str):
+        lang = lang.strip().lower()
+    if lang not in _HANDOVER_SUPPORTED_LANGUAGES:
+        return False
+    files = inner.get("files")
+    if isinstance(files, dict) and len(files) >= _HANDOVER_LONG_TASK_MIN_FILES:
+        return True
+    min_tokens = int(config.get("handover_long_task_min_prompt_tokens") or 8192)
+    return _estimate_task_prompt_tokens(inner) >= min_tokens
+
+
+def _ensure_handover_prompt_injection(messages: list[dict]) -> list[dict]:
+    """Ensure `context.handover` is declared once in `tool_declare` and noted concisely in `system`."""
+    out = [copy.deepcopy(m) for m in messages]
+    # 1. Inject concise system prompt mention if not already present.
+    for msg in out:
+        if msg.get("role") == "system" and isinstance(msg.get("content"), str):
+            if "context.handover" not in msg["content"]:
+                msg["content"] = msg["content"].rstrip() + "\n" + _HANDOVER_SYSTEM_HINT
+            break
+    # 2. Inject tool declaration without duplicating if already present.
+    tool_msg_idx = next((i for i, m in enumerate(out) if m.get("role") == "tool_declare"), None)
+    if tool_msg_idx is not None:
+        raw_content = out[tool_msg_idx].get("content")
+        parsed_tools: list[Any] | None = None
+        if isinstance(raw_content, str):
+            try:
+                loaded = json.loads(raw_content)
+                if isinstance(loaded, list):
+                    parsed_tools = loaded
+            except ValueError:
+                parsed_tools = None
+        elif isinstance(raw_content, list):
+            parsed_tools = list(raw_content)
+        if parsed_tools is not None:
+            existing_names = {
+                t.get("function", {}).get("name")
+                for t in parsed_tools
+                if isinstance(t, dict) and isinstance(t.get("function"), dict)
+            }
+            if "context.handover" not in existing_names:
+                parsed_tools.append(copy.deepcopy(_CONTEXT_HANDOVER_TOOL_SPEC))
+                out[tool_msg_idx]["content"] = (
+                    json.dumps(parsed_tools, separators=(",", ":"))
+                    if isinstance(raw_content, str)
+                    else parsed_tools
+                )
+    else:
+        insert_idx = 1 if (out and out[0].get("role") == "system") else 0
+        out.insert(insert_idx, {
+            "role": "tool_declare",
+            "content": json.dumps([copy.deepcopy(_CONTEXT_HANDOVER_TOOL_SPEC)], separators=(",", ":")),
+        })
+    return out
 
 
 def _estimate_active_prompt_tokens(messages: list[dict], samples: list[dict], last_segment_start_sample: int) -> int:
@@ -991,9 +1126,22 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
     compacted window while ALL samples across both pre-handover and post-handover
     segments remain in `samples` for end-to-end RL credit assignment.
     """
-    started = bridge.request("start", task=task)
+    already_handover = _task_handover_enabled(task)
+    auto_handover = (not already_handover) and _should_auto_enable_handover(task, config)
+    effective_task = task
+    if auto_handover:
+        effective_task = dict(task)
+        effective_task["enableHandover"] = True
+        if isinstance(effective_task.get("task"), dict):
+            inner_copy = dict(effective_task["task"])
+            inner_copy["enableHandover"] = True
+            effective_task["task"] = inner_copy
+    started = bridge.request("start", task=effective_task)
     session_id = started["sessionId"]
-    messages = prompt_messages(started["messages"], config)
+    started_messages = started["messages"]
+    if auto_handover:
+        started_messages = _ensure_handover_prompt_injection(started_messages)
+    messages = prompt_messages(started_messages, config)
     samples: list[dict] = []
     handover_events: list[dict] = []
     segment_index = 0
@@ -1001,13 +1149,15 @@ def rollout(bridge: Any, adapter: Any, task: dict, config: dict, seed: int, *, t
     segment_start_tokens = 0
     pressure_notified_segment = -1
     pressure_notified_count = 0
-    handover_enabled = _task_handover_enabled(task)
-    task_pressure = task.get("handoverPressureTokens")
+    handover_enabled = already_handover or auto_handover
+    task_pressure = effective_task.get("handoverPressureTokens")
     pressure_threshold = (
         task_pressure
         if isinstance(task_pressure, int) and not isinstance(task_pressure, bool) and task_pressure > 0
         else config.get("handover_pressure_tokens")
     )
+    if auto_handover and pressure_threshold is None:
+        pressure_threshold = max(16384, int(config.get("handover_long_task_min_prompt_tokens") or 8192))
     total = 0
     done = False
     forced_failure = None

@@ -197,7 +197,7 @@ class EvaluationDesignTests(unittest.TestCase):
 
     def test_initial_sft_checkpoint_initializes_a_fresh_rl_experiment(self):
         initial = {"training_path": "tinker://training/source", "sampler_path": "tinker://sampler/source"}
-        config = load_config(overrides={"initial_sft_checkpoint": initial})
+        config = load_config(overrides={"initial_sft_checkpoint": initial, "sft_epochs": 0})
         with tempfile.TemporaryDirectory() as directory:
             state, rng = load_state(Path(directory), config,
                 {"dataset_hash": "corpus", "split_manifest": {"hash": "splits"}}, False)
@@ -205,6 +205,14 @@ class EvaluationDesignTests(unittest.TestCase):
             self.assertEqual(state["training_path"], initial["training_path"])
             self.assertEqual(state["sft_sampler_path"], initial["sampler_path"])
             self.assertEqual(state["sft_batches_completed"], 0)
+        # Warm-started RFT SFT (sft_epochs > 0) stays in 'created' phase so SFT runs first.
+        rft_config = load_config(overrides={"initial_sft_checkpoint": initial, "sft_epochs": 1})
+        with tempfile.TemporaryDirectory() as directory:
+            rft_state, _ = load_state(Path(directory), rft_config,
+                {"dataset_hash": "corpus", "split_manifest": {"hash": "splits"}}, False)
+            self.assertEqual(rft_state["phase"], "created")
+            self.assertEqual(rft_state["training_path"], initial["training_path"])
+            self.assertEqual(rft_state["sft_sampler_path"], initial["sampler_path"])
 
 
 class CurriculumTests(unittest.TestCase):
