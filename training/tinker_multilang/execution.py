@@ -55,12 +55,16 @@ from .codebase import (
     serve_multilang_code_load,
 )
 from .tracers import (
+    AWK_TRACE_END,
+    AWK_TRACE_LIB,
     BASH_TRACE_ENV_SCRIPT,
     CPP_TRACE_HEADER,
     C_TRACE_HEADER,
     JAVA_TRACE_HELPER_CLASS,
     PERL_TRACE_MODULE,
     RUST_TRACE_MODULE,
+    TCL_TRACE_MODULE,
+    instrument_awk_source,
     instrument_c_source,
     instrument_cpp_source,
     instrument_java_source,
@@ -69,11 +73,29 @@ from .tracers import (
     parse_trace_turns,
 )
 
-MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl")
+MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk")
 TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
 
-_LANG_LABELS = {"java": "Java", "rust": "Rust", "c": "C", "cpp": "C++", "bash": "Bash", "perl": "Perl"}
-_LANG_FENCES = {"java": "java", "rust": "rust", "c": "c", "cpp": "cpp", "bash": "bash", "perl": "perl"}
+_LANG_LABELS = {
+    "java": "Java",
+    "rust": "Rust",
+    "c": "C",
+    "cpp": "C++",
+    "bash": "Bash",
+    "perl": "Perl",
+    "tcl": "Tcl",
+    "awk": "AWK",
+}
+_LANG_FENCES = {
+    "java": "java",
+    "rust": "rust",
+    "c": "c",
+    "cpp": "cpp",
+    "bash": "bash",
+    "perl": "perl",
+    "tcl": "tcl",
+    "awk": "awk",
+}
 
 
 def is_multilang_language(lang: Any) -> bool:
@@ -158,9 +180,19 @@ _PERL_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bHost::http_(?:get|request)\s*\("), "http.request"),
 ]
 
+_TCL_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bhost::env_get\b"), "env.get"),
+    (re.compile(r"\bhost::fs_read_text\b"), "fs.readText"),
+    (re.compile(r"\bhost::fs_write_text\b"), "fs.writeText"),
+    (re.compile(r"\bhost::fs_exists\b"), "fs.exists"),
+    (re.compile(r"\bhost::kv_get\b"), "kv.get"),
+    (re.compile(r"\bhost::kv_set\b"), "kv.set"),
+    (re.compile(r"\bhost::http_(?:get|request)\b"), "http.request"),
+]
+
 
 def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
-    if language == "bash":
+    if language in ("bash", "awk"):
         return []
     patterns = (
         _JAVA_HOST_PATTERNS
@@ -171,7 +203,11 @@ def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
             else (
                 _CPP_HOST_PATTERNS
                 if language == "cpp"
-                else (_PERL_HOST_PATTERNS if language == "perl" else _C_HOST_PATTERNS)
+                else (
+                    _PERL_HOST_PATTERNS
+                    if language == "perl"
+                    else (_TCL_HOST_PATTERNS if language == "tcl" else _C_HOST_PATTERNS)
+                )
             )
         )
     )
@@ -200,7 +236,7 @@ def _build_multilang_system_prompt(
 ) -> str:
     label = _LANG_LABELS[language]
     if execution_kind == "cli":
-        runner_noun = "script" if language in ("bash", "perl") else "compiled program"
+        runner_noun = "script" if language in ("bash", "perl", "tcl", "awk") else "compiled program"
         base = (
             f"Execute the supplied {label} CLI program directly and accurately.\n"
             "- Never invoke undeclared tools or attempt to run the program via an external shell or compiler.\n"
@@ -222,7 +258,11 @@ def _build_multilang_system_prompt(
                     else (
                         'Uncaught die errors use {"name":"PerlError","message":"..."}.'
                         if language == "perl"
-                        else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                        else (
+                            'In Tcl, every value is a string; return "value" as the exact Tcl result string. Uncaught errors use {"name":"TclError","message":"..."}.'
+                            if language == "tcl"
+                            else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                        )
                     )
                 )
             )
@@ -242,7 +282,7 @@ def _build_multilang_system_prompt(
             "for external calls made by the program; never invent observations. Independent commutative reads in the same epoch may be batched in parallel."
         )
     if world_mode == "stateful":
-        if language == "bash":
+        if language in ("bash", "awk"):
             extra.append(
                 "- Stateful virtual world mode: use env.get / fs.readText to inspect initial sandbox environment variables "
                 "and workspace files, and fs.writeText / fs.unlink to record every filesystem mutation produced by the script."
@@ -251,7 +291,7 @@ def _build_multilang_system_prompt(
             extra.append(
                 "- Stateful virtual world mode: fs.*, kv.*, and env.* operations execute live against the mutable virtual world and reflect prior mutations."
             )
-    if language != "bash" and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
+    if language not in ("bash", "awk") and any(op in operations for op in ("env.get", "fs.readText", "fs.writeText", "fs.exists", "kv.get", "kv.set", "http.request")):
         if language == "java":
             extra.append(
                 "- Host I/O mappings: Host.envGet(k)->env.get([k]), Host.fsReadText(p)->fs.readText([p]), "
@@ -272,6 +312,13 @@ def _build_multilang_system_prompt(
                 "Host::fs_write_text($p,$t)->fs.writeText([p,t]), Host::fs_exists($p)->fs.exists([p]), "
                 "Host::kv_get($k)->kv.get([k]), Host::kv_set($k,$v)->kv.set([k,v]), "
                 'Host::http_request($m,$u,$b)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "tcl":
+            extra.append(
+                "- Host I/O mappings: host::env_get k->env.get([k]), host::fs_read_text p->fs.readText([p]), "
+                "host::fs_write_text p t->fs.writeText([p,t]), host::fs_exists p->fs.exists([p]), "
+                "host::kv_get k->kv.get([k]), host::kv_set k v->kv.set([k,v]), "
+                'host::http_request m u ?b?->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
         else:
             extra.append(
@@ -346,7 +393,7 @@ def _stateful_world_tools(prepared: dict[str, Any]) -> set[str]:
         ew = prepared.get("expectedFinalWorld") or (prepared.get("task") or {}).get("expectedFinalWorld") or {}
         if "fs" in iw or "fs" in ew:
             tools.update(("fs.exists", "fs.readText", "fs.writeText"))
-            if language == "bash":
+            if language in ("bash", "awk"):
                 tools.add("fs.unlink")
         if "kv" in iw or "kv" in ew:
             tools.update(("kv.get", "kv.set"))
@@ -393,7 +440,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
         if execution_kind == "cli":
             parts.append("Command argv: " + _json_compact(prepared.get("argv") or []))
             parts.append("Stdin: " + _json_compact(prepared.get("stdin") or ""))
-            if language == "bash" and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+            if language in ("bash", "awk", "tcl") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
                 iw = prepared["initialWorld"]
                 if iw.get("env"):
                     parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
@@ -421,7 +468,7 @@ def initial_messages(prepared: dict[str, Any]) -> list[dict[str, Any]]:
                 "Command argv: " + _json_compact(prepared.get("argv") or []),
                 "Stdin: " + _json_compact(prepared.get("stdin") or ""),
             ]
-            if language == "bash" and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
+            if language in ("bash", "awk", "tcl") and world_mode == "scripted" and isinstance(prepared.get("initialWorld"), dict):
                 iw = prepared["initialWorld"]
                 if iw.get("env"):
                     parts.append("Environment: " + _json_compact(dict(sorted(iw["env"].items()))))
@@ -479,11 +526,11 @@ def normalize_multilang_task(input_task: dict[str, Any]) -> dict[str, Any]:
     _demand(isinstance(family, str) and len(family) > 0, "Source family required")
     _demand(is_multilang_language(language), f"Unsupported language: {language!r}")
 
-    default_exec_kind = "cli" if language == "bash" else "function"
+    default_exec_kind = "cli" if language in ("bash", "awk") else "function"
     execution_kind = input_task.get("executionKind", default_exec_kind)
     _demand(execution_kind in ("function", "cli"), "executionKind must be function or cli")
-    if language == "bash":
-        _demand(execution_kind == "cli", "Bash tasks require executionKind == 'cli'")
+    if language in ("bash", "awk"):
+        _demand(execution_kind == "cli", f"{language} tasks require executionKind == 'cli'")
     world_mode = input_task.get("worldMode", "scripted")
     _demand(world_mode in ("scripted", "stateful"), "worldMode must be scripted or stateful")
 
@@ -3977,6 +4024,724 @@ def _execute_perl_native(
         return first_res
 
 
+# ---------------------------------------------------------------------------
+# Tcl 8.6 Native Execution, Host RPC Shim & Harness
+# ---------------------------------------------------------------------------
+
+TCL_JSON_HELPERS = r"""
+namespace eval ::__tinker_json {
+    proc quote {s} {
+        return "\"[string map [list \\ \\\\ \" \\\" \b \\b \f \\f \n \\n \r \\r \t \\t] $s]\""
+    }
+
+    proc _skip_ws {txt posVar len} {
+        upvar 1 $posVar pos
+        while {$pos < $len} {
+            set ch [string index $txt $pos]
+            if {$ch in {" " "\t" "\r" "\n"}} {
+                incr pos
+            } else {
+                break
+            }
+        }
+    }
+
+    proc _parse_str {txt posVar len} {
+        upvar 1 $posVar pos
+        incr pos
+        set out ""
+        while {$pos < $len} {
+            set ch [string index $txt $pos]
+            if {$ch eq "\""} {
+                incr pos
+                return $out
+            }
+            if {$ch eq "\\"} {
+                incr pos
+                set esc [string index $txt $pos]
+                incr pos
+                switch -- $esc {
+                    "\"" { append out "\"" }
+                    "\\" { append out "\\" }
+                    "/"  { append out "/" }
+                    "b"  { append out "\b" }
+                    "f"  { append out "\f" }
+                    "n"  { append out "\n" }
+                    "r"  { append out "\r" }
+                    "t"  { append out "\t" }
+                    "u"  {
+                        set hex [string range $txt $pos [expr {$pos + 3}]]
+                        incr pos 4
+                        append out [format %c [scan $hex %x]]
+                    }
+                    default { append out $esc }
+                }
+            } else {
+                append out $ch
+                incr pos
+            }
+        }
+        error "Unterminated JSON string"
+    }
+
+    proc _parse_val {txt posVar len} {
+        upvar 1 $posVar pos
+        _skip_ws $txt pos $len
+        set ch [string index $txt $pos]
+        if {$ch eq "\""} {
+            return [_parse_str $txt pos $len]
+        }
+        if {$ch eq "\["} {
+            incr pos
+            set arr [list]
+            _skip_ws $txt pos $len
+            if {$pos < $len && [string index $txt $pos] eq "\]"} {
+                incr pos
+                return $arr
+            }
+            while {$pos < $len} {
+                lappend arr [_parse_val $txt pos $len]
+                _skip_ws $txt pos $len
+                set sep [string index $txt $pos]
+                if {$sep eq ","} {
+                    incr pos
+                } elseif {$sep eq "\]"} {
+                    incr pos
+                    return $arr
+                } else {
+                    error "Malformed JSON array at $pos"
+                }
+            }
+            error "Unterminated JSON array"
+        }
+        if {$ch eq "\{"} {
+            incr pos
+            set obj [dict create]
+            _skip_ws $txt pos $len
+            if {$pos < $len && [string index $txt $pos] eq "\}"} {
+                incr pos
+                return $obj
+            }
+            while {$pos < $len} {
+                _skip_ws $txt pos $len
+                set k [_parse_str $txt pos $len]
+                _skip_ws $txt pos $len
+                if {[string index $txt $pos] ne ":"} {
+                    error "Expected ':' in JSON object at $pos"
+                }
+                incr pos
+                set v [_parse_val $txt pos $len]
+                dict set obj $k $v
+                _skip_ws $txt pos $len
+                set sep [string index $txt $pos]
+                if {$sep eq ","} {
+                    incr pos
+                } elseif {$sep eq "\}"} {
+                    incr pos
+                    return $obj
+                } else {
+                    error "Malformed JSON object at $pos"
+                }
+            }
+            error "Unterminated JSON object"
+        }
+        if {[string range $txt $pos [expr {$pos + 3}]] eq "true"} {
+            incr pos 4
+            return 1
+        }
+        if {[string range $txt $pos [expr {$pos + 4}]] eq "false"} {
+            incr pos 5
+            return 0
+        }
+        if {[string range $txt $pos [expr {$pos + 3}]] eq "null"} {
+            incr pos 4
+            return ""
+        }
+        if {[regexp -start $pos {\A-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?} $txt num]} {
+            incr pos [string length $num]
+            return $num
+        }
+        error "Unexpected JSON token at $pos: [string range $txt $pos [expr {$pos + 12}]]"
+    }
+
+    proc parse {txt} {
+        set pos 0
+        set len [string length $txt]
+        return [_parse_val $txt pos $len]
+    }
+}
+""".strip() + "\n"
+
+
+TCL_HOST_MODULE = r"""
+namespace eval ::host {
+    variable req_ch ""
+    variable resp_ch ""
+
+    proc _init {} {
+        variable req_ch
+        variable resp_ch
+        if {$req_ch ne ""} return
+        set rfd $::env(TINKER_HOST_REQ_FD)
+        set pfd $::env(TINKER_HOST_RESP_FD)
+        set req_ch [open "/proc/self/fd/$rfd" w]
+        fconfigure $req_ch -encoding utf-8 -buffering line
+        set resp_ch [open "/proc/self/fd/$pfd" r]
+        fconfigure $resp_ch -encoding utf-8 -buffering line
+    }
+
+    proc _rpc_raw {op raw_args_json} {
+        variable req_ch
+        variable resp_ch
+        set had_tr [namespace exists ::__tinker_tcl_tr]
+        set prev_act 0
+        if {$had_tr} {
+            set prev_act $::__tinker_tcl_tr::active
+            set ::__tinker_tcl_tr::active 1
+        }
+        set rc [catch {
+            _init
+            puts $req_ch "{\"op\":[::__tinker_json::quote $op],\"args\":$raw_args_json}"
+            flush $req_ch
+            if {[gets $resp_ch line] < 0} {
+                error "Host RPC EOF on $op"
+            }
+            set resp [::__tinker_json::parse $line]
+            set status [dict get $resp status]
+            set val [dict get $resp value]
+            if {$status eq "rejected"} {
+                if {[catch {dict get $val message} msg]} {
+                    set msg $val
+                }
+                error $msg
+            }
+            set val
+        } out opts]
+        if {$had_tr} {
+            set ::__tinker_tcl_tr::active $prev_act
+        }
+        return -options $opts $out
+    }
+
+    proc env_get {key} {
+        return [_rpc_raw "env.get" "\[[::__tinker_json::quote $key]\]"]
+    }
+
+    proc fs_read_text {path} {
+        return [_rpc_raw "fs.readText" "\[[::__tinker_json::quote $path]\]"]
+    }
+
+    proc fs_write_text {path text} {
+        return [_rpc_raw "fs.writeText" "\[[::__tinker_json::quote $path],[::__tinker_json::quote $text]\]"]
+    }
+
+    proc fs_exists {path} {
+        set v [_rpc_raw "fs.exists" "\[[::__tinker_json::quote $path]\]"]
+        return [expr {$v ? 1 : 0}]
+    }
+
+    proc kv_get {key} {
+        return [_rpc_raw "kv.get" "\[[::__tinker_json::quote $key]\]"]
+    }
+
+    proc kv_set {key val} {
+        return [_rpc_raw "kv.set" "\[[::__tinker_json::quote $key],[::__tinker_json::quote $val]\]"]
+    }
+
+    proc http_request {method url {body ""}} {
+        set obj "{\"method\":[::__tinker_json::quote $method],\"url\":[::__tinker_json::quote $url]"
+        if {[llength [info level 0]] >= 4} {
+            append obj ",\"body\":[::__tinker_json::quote $body]"
+        }
+        append obj "}"
+        return [_rpc_raw "http.request" "\[$obj\]"]
+    }
+
+    proc http_get {url} {
+        return [http_request "GET" $url]
+    }
+}
+""".strip() + "\n"
+
+
+TCL_FUNCTION_HARNESS = r"""
+source $::env(TINKER_TCL_JSON_FILE)
+if {[info exists ::env(TINKER_TCL_HOST_FILE)] && $::env(TINKER_TCL_HOST_FILE) ne ""} {
+    source $::env(TINKER_TCL_HOST_FILE)
+}
+if {[info exists ::env(TINKER_TCL_TRACE_FILE)] && $::env(TINKER_TCL_TRACE_FILE) ne ""} {
+    source $::env(TINKER_TCL_TRACE_FILE)
+    ::__tinker_tcl_tr::enable 0
+}
+
+set __tinker_afh [open $::env(TINKER_TCL_ARGS_FILE) r]
+fconfigure $__tinker_afh -encoding utf-8
+set __tinker_args_raw [read $__tinker_afh]
+close $__tinker_afh
+set __tinker_args [::__tinker_json::parse $__tinker_args_raw]
+
+source $::env(TINKER_TCL_ENTRY_FILE)
+
+set __tinker_entry $::env(TINKER_TCL_ENTRY_PROC)
+set __tinker_code [catch { $__tinker_entry {*}$__tinker_args } __tinker_res __tinker_opts]
+
+if {[info exists ::env(TINKER_TCL_TRACE_FILE)] && $::env(TINKER_TCL_TRACE_FILE) ne ""} {
+    ::__tinker_tcl_tr::close_trace
+}
+
+if {$__tinker_code == 0 || $__tinker_code == 2} {
+    set __tinker_json "{\"kind\":\"return\",\"value\":[::__tinker_json::quote $__tinker_res]}"
+} else {
+    set __tinker_json "{\"kind\":\"throw\",\"value\":{\"name\":\"TclError\",\"message\":[::__tinker_json::quote $__tinker_res]}}"
+}
+
+set __tinker_rfh [open $::env(TINKER_TCL_RESULT_FILE) w]
+fconfigure $__tinker_rfh -encoding utf-8
+puts -nonewline $__tinker_rfh $__tinker_json
+close $__tinker_rfh
+""".strip() + "\n"
+
+
+TCL_CLI_HARNESS = r"""
+if {[info exists ::env(TINKER_TCL_JSON_FILE)] && $::env(TINKER_TCL_JSON_FILE) ne ""} {
+    source $::env(TINKER_TCL_JSON_FILE)
+}
+if {[info exists ::env(TINKER_TCL_HOST_FILE)] && $::env(TINKER_TCL_HOST_FILE) ne ""} {
+    source $::env(TINKER_TCL_HOST_FILE)
+}
+if {[info exists ::env(TINKER_TCL_TRACE_FILE)] && $::env(TINKER_TCL_TRACE_FILE) ne ""} {
+    source $::env(TINKER_TCL_TRACE_FILE)
+    ::__tinker_tcl_tr::enable 1
+}
+
+set ::argv0 $::env(TINKER_TCL_ENTRY_FILE)
+set __tinker_entry_file $::env(TINKER_TCL_ENTRY_FILE)
+unset -nocomplain ::env(TINKER_TCL_JSON_FILE) ::env(TINKER_TCL_HOST_FILE) ::env(TINKER_TCL_TRACE_FILE) ::env(TINKER_TCL_ENTRY_FILE)
+
+set __tinker_cli_code [catch { uplevel #0 [list source $__tinker_entry_file] } __tinker_cli_res __tinker_cli_opts]
+
+if {[namespace exists ::__tinker_tcl_tr]} {
+    ::__tinker_tcl_tr::close_trace
+}
+
+if {$__tinker_cli_code != 0} {
+    puts stderr $__tinker_cli_res
+    exit 1
+}
+""".strip() + "\n"
+
+
+def _execute_tcl_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    execution_kind = prepared["executionKind"]
+    world_mode = prepared["worldMode"]
+    sources = list(prepared["files"].values()) if multifile else [prepared["source"]]
+    uses_rpc = _uses_host_rpc(sources, "tcl")
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+    init_world = prepared.get("initialWorld") or {}
+    init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in (init_world.get("fs") or {}).items()}
+    init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
+
+    with tempfile.TemporaryDirectory(prefix="tinker-tcl-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        json_file = meta_dir / "__tinker_tcl_json.tcl"
+        json_file.write_text(TCL_JSON_HELPERS, encoding="utf-8")
+        host_file = meta_dir / "__tinker_tcl_host.tcl"
+        if uses_rpc:
+            host_file.write_text(TCL_HOST_MODULE, encoding="utf-8")
+        trace_mod_file = meta_dir / "__tinker_tcl_trace.tcl"
+        if instrument:
+            trace_mod_file.write_text(TCL_TRACE_MODULE, encoding="utf-8")
+
+        fn_harness = meta_dir / "__tinker_tcl_harness.tcl"
+        cli_harness = meta_dir / "__tinker_tcl_cli_harness.tcl"
+        if execution_kind == "function":
+            fn_harness.write_text(TCL_FUNCTION_HARNESS, encoding="utf-8")
+        elif instrument or uses_rpc:
+            cli_harness.write_text(TCL_CLI_HARNESS, encoding="utf-8")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+
+            if multifile:
+                for rel, content in prepared["files"].items():
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text(content, encoding="utf-8")
+                entry_script = sandbox_dir / _safe_sandbox_rel_path(prepared["entryFile"])
+            else:
+                entry_script = sandbox_dir / "solution.tcl"
+                entry_script.write_text(prepared["source"], encoding="utf-8")
+
+            if execution_kind == "cli" and world_mode == "scripted" and init_fs:
+                for rel, content in init_fs.items():
+                    fp = sandbox_dir / rel
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(content, encoding="utf-8")
+
+            trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+
+            extra_env: dict[str, str] = {
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+            }
+            if execution_kind == "cli" and world_mode == "scripted" and init_env:
+                extra_env.update(init_env)
+            if trace_file is not None:
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+
+            res_file: Path | None = None
+            if execution_kind == "function":
+                args_file = meta_dir / f"args_{run_idx}.json"
+                res_file = meta_dir / f"res_{run_idx}.json"
+                if res_file.exists():
+                    res_file.unlink()
+                args_file.write_text(_json_compact(encode_readable(prepared["args"])), encoding="utf-8")
+                extra_env["TINKER_TCL_JSON_FILE"] = str(json_file)
+                if uses_rpc:
+                    extra_env["TINKER_TCL_HOST_FILE"] = str(host_file)
+                if instrument:
+                    extra_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
+                extra_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
+                extra_env["TINKER_TCL_ENTRY_PROC"] = str(prepared["entry"])
+                extra_env["TINKER_TCL_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_TCL_RESULT_FILE"] = str(res_file)
+                cmd = ["tclsh", str(fn_harness)]
+            else:
+                if instrument or uses_rpc:
+                    extra_env["TINKER_TCL_JSON_FILE"] = str(json_file)
+                    if uses_rpc:
+                        extra_env["TINKER_TCL_HOST_FILE"] = str(host_file)
+                    if instrument:
+                        extra_env["TINKER_TCL_TRACE_FILE"] = str(trace_mod_file)
+                    extra_env["TINKER_TCL_ENTRY_FILE"] = str(entry_script)
+                    cmd = ["tclsh", str(cli_harness), *argv]
+                else:
+                    cmd = ["tclsh", str(entry_script), *argv]
+
+            broker = _HostRpcBroker(
+                world_mode=world_mode,
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+
+            if uses_rpc:
+                proc = _run_binary_with_rpc(
+                    cmd,
+                    cwd=sandbox_dir,
+                    stdin_text=stdin_text,
+                    timeout_s=timeout_s,
+                    extra_env=extra_env,
+                    broker=broker,
+                )
+            else:
+                env = {**os.environ, **extra_env}
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        cwd=str(sandbox_dir),
+                        input=stdin_text,
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=timeout_s,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError(f"Tcl execution timed out after {timeout_s:g}s")
+
+            if execution_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                assert res_file is not None
+                if proc.returncode != 0 or not res_file.exists():
+                    raise RuntimeError(
+                        f"Tcl execution failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+                    )
+                payload = json.loads(res_file.read_text(encoding="utf-8"))
+                out_kind = payload.get("kind")
+                _demand(out_kind in ("return", "throw"), f"Invalid Tcl harness outcome kind: {out_kind!r}")
+                out_args = copy.deepcopy(prepared["args"])
+                out_val = decode_readable(payload.get("value"))
+                outcome = {
+                    "kind": out_kind,
+                    "graph": describe_graph([*out_args, out_val], allow_exceptions=True),
+                }
+
+            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Tcl outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Tcl effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Tcl world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
+# ---------------------------------------------------------------------------
+# AWK (mawk 1.3.4 / POSIX) Native Execution & Semantic Tracer
+# ---------------------------------------------------------------------------
+
+_AWK_INC_LINE_RE = re.compile(r"^\s*#\s*@?(?:include|require):?\s+([^\s;#]+)")
+
+
+def _resolve_awk_source_order(files: dict[str, str], entry_file: str) -> list[str]:
+    """Return ordered list of `.awk` files to pass via `-f` (dependencies before entry)."""
+    ordered: list[str] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def _visit(rel: str) -> None:
+        if rel in visited or rel in visiting or rel not in files:
+            return
+        visiting.add(rel)
+        base_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        for line in files[rel].splitlines():
+            m = _AWK_INC_LINE_RE.match(line)
+            if not m:
+                continue
+            tgt = m.group(1).strip('"\'<>').lstrip("./")
+            cands = [f"{base_dir}/{tgt}", tgt] if base_dir else [tgt]
+            for c in cands:
+                if c in files:
+                    _visit(c)
+                    break
+        visiting.remove(rel)
+        visited.add(rel)
+        ordered.append(rel)
+
+    _visit(entry_file)
+    # Include any remaining `.awk` library files before entry_file in deterministic sorted order
+    extras = [p for p in sorted(files.keys()) if p.endswith(".awk") and p not in visited]
+    if extras:
+        entry_idx = ordered.index(entry_file)
+        ordered = ordered[:entry_idx] + extras + ordered[entry_idx:]
+    return ordered
+
+
+def _split_awk_argv(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split AWK CLI argv into leading flags (`-F`, `-v`, `-W`) and trailing args (files/vars)."""
+    leading: list[str] = []
+    trailing: list[str] = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            trailing.extend(argv[i + 1 :])
+            break
+        if tok in ("-F", "-v", "-W"):
+            leading.append(tok)
+            if i + 1 < n:
+                leading.append(argv[i + 1])
+                i += 2
+            else:
+                i += 1
+        elif tok.startswith(("-F", "-v", "-W")) and len(tok) > 2:
+            leading.append(tok)
+            i += 1
+        else:
+            trailing.extend(argv[i:])
+            break
+    return leading, trailing
+
+
+def _execute_awk_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    timeout_s = max(5.0, prepared["timeoutMs"] / 1000.0)
+    multifile = is_multifile_task(prepared)
+    world_mode = prepared["worldMode"]
+    init_world = prepared.get("initialWorld") or {}
+    init_fs = {_safe_sandbox_rel_path(k): str(v) for k, v in (init_world.get("fs") or {}).items()}
+    init_env = {str(k): str(v) for k, v in (init_world.get("env") or {}).items()}
+    argv = list(prepared.get("argv") or [])
+    stdin_text = str(prepared.get("stdin") or "")
+    leading_opts, trailing_args = _split_awk_argv(argv)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-awk-") as td:
+        root_dir = Path(td)
+        meta_dir = root_dir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        trace_lib_path = meta_dir / "__tinker_awk_trace.awk"
+        trace_end_path = meta_dir / "__tinker_awk_trace_end.awk"
+        if instrument:
+            trace_lib_path.write_text(AWK_TRACE_LIB, encoding="utf-8")
+            trace_end_path.write_text(AWK_TRACE_END, encoding="utf-8")
+
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            sandbox_dir = root_dir / f"work_{run_idx}"
+            tmp_dir = root_dir / f"tmp_{run_idx}"
+            sandbox_dir.mkdir(parents=True, exist_ok=True)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+
+            script_rel_paths: set[str] = set()
+            prog_paths: list[Path] = []
+            if multifile:
+                awk_order = _resolve_awk_source_order(prepared["files"], prepared["entryFile"])
+                for rel, content in prepared["files"].items():
+                    norm_rel = _safe_sandbox_rel_path(rel)
+                    script_rel_paths.add(norm_rel)
+                    sp = sandbox_dir / norm_rel
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    src_text = instrument_awk_source(content) if (instrument and rel in awk_order) else content
+                    sp.write_text(src_text, encoding="utf-8")
+                for rel in awk_order:
+                    prog_paths.append(sandbox_dir / _safe_sandbox_rel_path(rel))
+            else:
+                src_text = instrument_awk_source(prepared["source"]) if instrument else prepared["source"]
+                main_awk = meta_dir / f"main_{run_idx}.awk"
+                main_awk.write_text(src_text, encoding="utf-8")
+                prog_paths.append(main_awk)
+
+            for rel, content in init_fs.items():
+                fp = sandbox_dir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+
+            trace_file = (meta_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+
+            cmd: list[str] = ["awk", *leading_opts]
+            if instrument and trace_file is not None:
+                cmd.extend(["-v", f"__tinker_tr_file={trace_file}", "-f", str(trace_lib_path)])
+            for pp in prog_paths:
+                cmd.extend(["-f", str(pp)])
+            if instrument:
+                cmd.extend(["-f", str(trace_end_path)])
+            if trailing_args:
+                cmd.extend(trailing_args)
+
+            env: dict[str, str] = {
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "LC_ALL": "C",
+                "LANG": "C",
+                "TZ": "UTC",
+                "HOME": str(sandbox_dir),
+                "TMPDIR": str(tmp_dir),
+            }
+            env.update(init_env)
+
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(sandbox_dir),
+                    input=stdin_text,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=timeout_s,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f"AWK execution timed out after {timeout_s:g}s")
+
+            final_fs = _snapshot_sandbox_fs(sandbox_dir, script_rel_paths)
+            outcome: dict[str, Any] = {
+                "kind": "cli",
+                "exitCode": int(proc.returncode),
+                "stdout": proc.stdout,
+                "stderr": proc.stderr,
+            }
+
+            raw_trace = trace_file.read_text(encoding="utf-8", errors="replace") if (trace_file and trace_file.exists()) else ""
+            effects: list[dict[str, Any]] = []
+            recorded_calls: list[dict[str, Any]] = []
+            final_world: dict[str, Any] | None = None
+
+            if world_mode == "stateful":
+                call_seq = 0
+
+                def _rec_world_call(op: str, c_args: list[Any], c_val: Any) -> None:
+                    nonlocal call_seq
+                    cid = call_seq
+                    call_seq += 1
+                    ag = describe_graph(c_args)
+                    effects.append({"kind": "dispatch", "call": cid, "operation": op, "arguments": ag})
+                    effects.append({
+                        "kind": "settlement",
+                        "call": cid,
+                        "operation": op,
+                        "status": "fulfilled",
+                        "result": describe_graph([c_val], allow_exceptions=True),
+                    })
+                    recorded_calls.append({
+                        "operation": op,
+                        "arguments": copy.deepcopy(c_args),
+                        "argumentGraph": ag,
+                        "status": "fulfilled",
+                        "result": copy.deepcopy(c_val),
+                    })
+
+                num_reads = 0
+                for ek in sorted(init_env.keys()):
+                    _rec_world_call("env.get", [ek], init_env[ek])
+                    num_reads += 1
+                for fp_rel in sorted(init_fs.keys()):
+                    _rec_world_call("fs.readText", [fp_rel], init_fs[fp_rel])
+                    num_reads += 1
+                for fp_rel in sorted(final_fs.keys()):
+                    if init_fs.get(fp_rel) != final_fs[fp_rel]:
+                        _rec_world_call("fs.writeText", [fp_rel, final_fs[fp_rel]], None)
+                for fp_rel in sorted(init_fs.keys()):
+                    if fp_rel not in final_fs:
+                        _rec_world_call("fs.unlink", [fp_rel], True)
+
+                final_world = {"fs": final_fs}
+                if instrument and num_reads > 0 and raw_trace:
+                    raw_trace = ('{"ev":"turn_split"}\n' * num_reads) + raw_trace
+
+            cur = {
+                "outcome": outcome,
+                "effects": effects,
+                "recordedCalls": recorded_calls,
+                "finalWorld": final_world,
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic AWK outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic AWK effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic AWK world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
     lang = prepared["language"]
     if lang == "java":
@@ -3991,6 +4756,10 @@ def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2
         return _execute_bash_native(prepared, instrument=instrument, runs=runs)
     if lang == "perl":
         return _execute_perl_native(prepared, instrument=instrument, runs=runs)
+    if lang == "tcl":
+        return _execute_tcl_native(prepared, instrument=instrument, runs=runs)
+    if lang == "awk":
+        return _execute_awk_native(prepared, instrument=instrument, runs=runs)
     raise ValueError(f"Unsupported language: {lang!r}")
 
 
@@ -4785,7 +5554,15 @@ def export_multilang_example(
         "traceRenderer": (
             "native-perl-db-semantic-compact"
             if lang == "perl"
-            else f"native-{lang}-semantic-block-compact"
+            else (
+                "native-tcl-exec-trace-compact"
+                if lang == "tcl"
+                else (
+                    "native-awk-semantic-compact"
+                    if lang == "awk"
+                    else f"native-{lang}-semantic-block-compact"
+                )
+            )
         ),
         "externalObservationsTrainable": False,
         "runtimeIdentifiersInTargets": False,

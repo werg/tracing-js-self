@@ -1,10 +1,10 @@
 """Multi-language virtual codebase indexer, manifest renderer, and on-demand `code.load` server
-for Java, Rust, C, C++, Bash/Shell, and Perl repositories.
+for Java, Rust, C, C++, Bash/Shell, Perl, Tcl, and AWK repositories.
 
 Mirrors the exact wire protocol of `tinker_py.codebase` (`code.load`, `code.search`, `code.list`,
 including `mode: "file" | "range" | "symbol" | "outline" | "imports"`) while providing
 language-aware declaration symbol indexing for `.java`, `.rs`, `.c`, `.h`, `.cpp`, `.hpp`,
-`.sh`, `.awk`, `.jq`, `.pl`, and `.pm`.
+`.sh`, `.awk`, `.jq`, `.pl`, `.pm`, and `.tcl`.
 """
 
 from __future__ import annotations
@@ -159,10 +159,10 @@ def _strip_bash_comments_preserve_lines(source: str) -> str:
 
 
 def normalized_multilang_source_digest(source: str, language: str = "") -> str:
-    """Whitespace- and comment-normalized SHA-256 digest of Java/Rust/C/C++/Bash/Perl source."""
+    """Whitespace- and comment-normalized SHA-256 digest of Java/Rust/C/C++/Bash/Perl/Tcl/AWK source."""
     stripped = (
         _strip_bash_comments_preserve_lines(source)
-        if language in ("bash", "perl")
+        if language in ("bash", "perl", "tcl", "awk")
         else _strip_comments_preserve_lines(source)
     )
     collapsed = re.sub(r"\s+", " ", stripped).strip()
@@ -250,10 +250,14 @@ _BASH_SOURCE_RE = re.compile(r"^\s*(?:source|\.)\s+(.+)$")
 _PERL_PKG_RE = re.compile(r"^\s*package\s+([A-Za-z_][A-Za-z0-9_:]*)\b")
 _PERL_SUB_RE = re.compile(r"^\s*sub\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 _PERL_CONST_RE = re.compile(r"^\s*use\s+constant\s+([A-Z_][A-Z0-9_]*)\b")
+_TCL_NS_RE = re.compile(r"^\s*namespace\s+eval\s+([A-Za-z_:][A-Za-z0-9_:]*)\b")
+_TCL_PROC_RE = re.compile(r"^\s*proc\s+([A-Za-z_:][A-Za-z0-9_:]*)\b")
+_AWK_FUNC_RE = re.compile(r"^\s*function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_AWK_INCLUDE_RE = re.compile(r"^\s*#\s*@?(?:include|require):?\s+([^\s;#]+)")
 
 
 def _detect_lang_from_path(path: str, language: str | None = None) -> str:
-    if language in ("java", "rust", "c", "cpp", "bash", "perl"):
+    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk"):
         return language
     lower = path.lower()
     if lower.endswith(".java"):
@@ -262,7 +266,11 @@ def _detect_lang_from_path(path: str, language: str | None = None) -> str:
         return "rust"
     if lower.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")):
         return "cpp"
-    if lower.endswith((".sh", ".bash", ".awk", ".jq")):
+    if lower.endswith(".awk"):
+        return "awk"
+    if lower.endswith((".tcl", ".tm", ".itcl")):
+        return "tcl"
+    if lower.endswith((".sh", ".bash", ".jq")):
         return "bash"
     if lower.endswith((".pl", ".pm", ".t")):
         return "perl"
@@ -274,7 +282,7 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
     lang = _detect_lang_from_path(path, language or None)
     src_bytes = len(source.encode("utf-8"))
     raw_lines = source.splitlines()
-    cleaner = _strip_bash_comments_preserve_lines if lang in ("bash", "perl") else _strip_comments_preserve_lines
+    cleaner = _strip_bash_comments_preserve_lines if lang in ("bash", "perl", "tcl", "awk") else _strip_comments_preserve_lines
     clean_lines = cleaner(source).splitlines()
     if len(clean_lines) < len(raw_lines):
         clean_lines.extend([""] * (len(raw_lines) - len(clean_lines)))
@@ -413,6 +421,50 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
                     if name not in seen_names:
                         seen_names.add(name)
                         symbols.append(MLFileSymbol(name=name, kind="sub", start_line=lineno, end_line=end_line))
+        elif lang == "tcl":
+            if stripped.startswith(("source ", "package ")):
+                header_ranges.append((lineno, lineno))
+            if brace_depth <= 1:
+                m_ns = _TCL_NS_RE.match(clean)
+                if m_ns:
+                    name = m_ns.group(1).lstrip(":")
+                    end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean else lineno
+                    if name and name not in seen_names:
+                        seen_names.add(name)
+                        symbols.append(MLFileSymbol(name=name, kind="namespace", start_line=lineno, end_line=end_line))
+                else:
+                    m_proc = _TCL_PROC_RE.match(clean)
+                    if m_proc:
+                        name = m_proc.group(1).lstrip(":")
+                        end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean else lineno
+                        if name and name not in seen_names:
+                            seen_names.add(name)
+                            symbols.append(MLFileSymbol(name=name, kind="proc", start_line=lineno, end_line=end_line))
+        elif lang == "awk":
+            if _AWK_INCLUDE_RE.match(raw_lines[idx]):
+                header_ranges.append((lineno, lineno))
+            if brace_depth == 0:
+                m_afn = _AWK_FUNC_RE.match(clean)
+                if m_afn:
+                    name = m_afn.group(1)
+                    end_line = (
+                        _find_matching_brace_line(clean_lines, idx)
+                        if "{" in clean or (idx + 1 < len(clean_lines) and "{" in clean_lines[idx + 1])
+                        else lineno
+                    )
+                    if name not in seen_names:
+                        seen_names.add(name)
+                        symbols.append(MLFileSymbol(name=name, kind="function", start_line=lineno, end_line=end_line))
+                elif re.match(r"^\s*BEGIN\b", clean):
+                    end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean else lineno
+                    if "BEGIN" not in seen_names:
+                        seen_names.add("BEGIN")
+                        symbols.append(MLFileSymbol(name="BEGIN", kind="rule", start_line=lineno, end_line=end_line))
+                elif re.match(r"^\s*END\b", clean):
+                    end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean else lineno
+                    if "END" not in seen_names:
+                        seen_names.add("END")
+                        symbols.append(MLFileSymbol(name="END", kind="rule", start_line=lineno, end_line=end_line))
         else:
             if stripped.startswith("#include"):
                 header_ranges.append((lineno, lineno))
@@ -633,6 +685,33 @@ def build_multilang_imports(files: dict[str, str], source: str, rel_path: str, l
                     if resolved:
                         rec["resolved_path"] = resolved
                     imports.append(rec)
+        elif lang == "tcl":
+            m_src = re.match(r"^source\s+(.+)$", s)
+            if m_src:
+                raw_expr = m_src.group(1).strip()
+                m_join = re.search(
+                    r'file\s+join\s+\[file\s+dirname\s+\[info\s+script\]\]\s+([^\]]+)\]',
+                    raw_expr,
+                )
+                if m_join:
+                    parts = [p.strip('"\'{}') for p in m_join.group(1).strip().split()]
+                    tgt = "/".join(parts)
+                else:
+                    tgt = raw_expr.split()[0].strip('"\'{}')
+                resolved = _resolve_repo_include(files, rel_path, tgt)
+                rec = {"line": lineno, "raw": s, "target": tgt}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
+        elif lang == "awk":
+            m_inc = _AWK_INCLUDE_RE.match(s)
+            if m_inc:
+                tgt = m_inc.group(1).strip('"\'<>')
+                resolved = _resolve_repo_include(files, rel_path, tgt)
+                rec = {"line": lineno, "raw": s, "target": tgt}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
 
     exports = [s.name for s in idx.symbols]
     out_lines = [f"# imports: {rel_path}"]
@@ -770,7 +849,7 @@ def serve_multilang_code_load(
                 merged = _merge_ranges(selected)
                 blocks: list[str] = []
                 prev_end: int | None = None
-                comment_prefix = "#" if _detect_lang_from_path(norm_path, language or None) in ("bash", "perl") else "//"
+                comment_prefix = "#" if _detect_lang_from_path(norm_path, language or None) in ("bash", "perl", "tcl", "awk") else "//"
                 for s, e in merged:
                     if prev_end is not None and s > prev_end + 1:
                         blocks.append(f"{comment_prefix} ... (lines {prev_end + 1}-{s - 1} omitted)")

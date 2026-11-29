@@ -1343,6 +1343,706 @@ END {
 
 
 # ---------------------------------------------------------------------------
+# Tcl 8.6 Native Semantic Execution Tracer (trace add execution)
+# ---------------------------------------------------------------------------
+
+TCL_TRACE_MODULE = r"""
+namespace eval ::__tinker_tcl_tr {
+    variable active 0
+    variable ch ""
+    variable count 0
+    variable max_events 220
+    variable loop_key ""
+    variable loop_count 0
+    variable last_state ""
+    variable owner_stack {}
+
+    proc init {} {
+        variable ch
+        if {$ch ne ""} return
+        if {[info exists ::env(TINKER_TRACE_FILE)] && $::env(TINKER_TRACE_FILE) ne ""} {
+            set ch [open $::env(TINKER_TRACE_FILE) a]
+            fconfigure $ch -encoding utf-8 -buffering line
+        }
+    }
+
+    proc esc {s} {
+        string map [list \\ \\\\ \" \\\" \n \\n \r \\r \t \\t] $s
+    }
+
+    proc compact {s {maxlen 72}} {
+        set c [regsub -all {\s+} [string trim $s] " "]
+        if {[string length $c] > $maxlen} {
+            return "[string range $c 0 [expr {$maxlen - 4}]]..."
+        }
+        return $c
+    }
+
+    proc flush_loop {} {
+        variable ch
+        variable count
+        variable max_events
+        variable loop_key
+        variable loop_count
+        if {$loop_key eq "" || $loop_count <= 0} return
+        set k $loop_key
+        set n $loop_count
+        set loop_key ""
+        set loop_count 0
+        if {$ch eq "" || $count >= $max_events} return
+        incr count
+        puts $ch "{\"ev\":\"loop\",\"msg\":\"[esc $k]\",\"count\":$n}"
+    }
+
+    proc emit {ev msg} {
+        variable ch
+        variable count
+        variable max_events
+        if {$ch eq ""} return
+        flush_loop
+        if {$count >= $max_events} return
+        incr count
+        puts $ch "{\"ev\":\"[esc $ev]\",\"msg\":\"[esc [compact $msg 88]]\"}"
+    }
+
+    proc on_exec {owner cmd args} {
+        variable active
+        variable count
+        variable max_events
+        variable loop_key
+        variable loop_count
+        variable last_state
+        variable owner_stack
+        if {$active || $count >= $max_events} return
+        set active 1
+        catch {
+            set op [lindex $args end]
+            set cns ""
+            catch { set cns [uplevel 1 {namespace current}] }
+            if {[string match "::host*" $cns] || [string match "::__tinker_*" $cns] || [string match "::tcl*" $cns] || [string match "::oo*" $cns]} {
+                set active 0
+                return
+            }
+            if {$op eq "enter"} {
+                lappend owner_stack $owner
+                set head [lindex $cmd 0]
+                set rest [lrange $cmd 1 end]
+                if {[llength $rest] > 0} {
+                    emit enter "[compact $head 40]([compact $rest 44])"
+                } else {
+                    emit enter "[compact $head 48]()"
+                }
+            } elseif {$op eq "leave"} {
+                if {[llength $owner_stack] > 0} {
+                    set owner_stack [lrange $owner_stack 0 end-1]
+                }
+                set code [lindex $args 0]
+                set res [lindex $args 1]
+                set head [lindex $cmd 0]
+                if {$code == 1} {
+                    emit catch "error [compact $head 32]: [compact $res 48]"
+                } else {
+                    emit ret "[compact $head 36] -> [compact $res 44]"
+                }
+            } elseif {$op eq "enterstep"} {
+                if {[llength $owner_stack] > 0 && $owner ne [lindex $owner_stack end]} {
+                    set active 0
+                    return
+                }
+                set kw [lindex $cmd 0]
+                if {$kw in {while for foreach}} {
+                    set lk "$kw [compact [lindex $cmd 1] 48]"
+                    if {$loop_key eq $lk} {
+                        incr loop_count
+                    } else {
+                        flush_loop
+                        set loop_key $lk
+                        set loop_count 1
+                    }
+                } elseif {$kw in {if switch}} {
+                    emit branch "$kw [compact [lindex $cmd 1] 64]"
+                } elseif {$kw eq "try"} {
+                    emit try "try"
+                } elseif {$kw eq "coroutine"} {
+                    emit state "coroutine [compact [lindex $cmd 1] 40]"
+                }
+            } elseif {$op eq "leavestep"} {
+                if {[llength $owner_stack] > 0 && $owner ne [lindex $owner_stack end]} {
+                    set active 0
+                    return
+                }
+                set code [lindex $args 0]
+                set res [lindex $args 1]
+                set kw [lindex $cmd 0]
+                if {$kw eq "set" && [llength $cmd] >= 3} {
+                    set st "[compact [lindex $cmd 1] 28]=[compact $res 44]"
+                    if {$st ne $last_state} {
+                        set last_state $st
+                        emit state $st
+                    }
+                } elseif {$kw in {incr lappend} && [llength $cmd] >= 2} {
+                    set st "$kw [compact [lindex $cmd 1] 24]=[compact $res 40]"
+                    if {$st ne $last_state} {
+                        set last_state $st
+                        emit state $st
+                    }
+                } elseif {$kw eq "dict" && [llength $cmd] >= 3 && [lindex $cmd 1] in {set incr append lappend unset}} {
+                    set st "dict [lindex $cmd 1] [compact [lindex $cmd 2] 24]"
+                    if {$st ne $last_state} {
+                        set last_state $st
+                        emit state $st
+                    }
+                } elseif {$kw eq "catch" && $code == 0 && $res ne "0"} {
+                    emit catch "catch code=$res"
+                } elseif {$kw in {regexp regsub} && $code == 0 && $res ne "0"} {
+                    emit regex "$kw match=$res"
+                } elseif {$kw eq "yield" && $code == 0} {
+                    emit state "yield -> [compact $res 48]"
+                }
+            }
+        }
+        set active 0
+    }
+
+    proc on_top_step {cmd args} {
+        variable active
+        variable count
+        variable max_events
+        variable loop_key
+        variable loop_count
+        if {$active || $count >= $max_events} return
+        if {[info level] != 1} return
+        set active 1
+        catch {
+            set op [lindex $args end]
+            set kw [lindex $cmd 0]
+            if {$op eq "enter"} {
+                if {$kw in {while for foreach}} {
+                    set lk "$kw [compact [lindex $cmd 1] 48]"
+                    if {$loop_key eq $lk} {
+                        incr loop_count
+                    } else {
+                        flush_loop
+                        set loop_key $lk
+                        set loop_count 1
+                    }
+                } elseif {$kw in {if switch}} {
+                    emit branch "$kw [compact [lindex $cmd 1] 64]"
+                } elseif {$kw eq "try"} {
+                    emit try "try"
+                }
+            } elseif {$op eq "leave"} {
+                set code [lindex $args 0]
+                set res [lindex $args 1]
+                if {$kw eq "catch" && $code == 0 && $res ne "0"} {
+                    emit catch "catch code=$res"
+                } elseif {$kw in {regexp regsub} && $code == 0 && $res ne "0"} {
+                    emit regex "$kw match=$res"
+                }
+            }
+        }
+        set active 0
+    }
+
+    proc _attach_proc {fqn} {
+        if {[string match "::__tinker_tcl_tr::*" $fqn] || [string match "::host::*" $fqn]} return
+        if {[string match "::tcl::*" $fqn] || [string match "::oo::*" $fqn]} return
+        set existing [trace info execution $fqn]
+        foreach t $existing {
+            if {[lindex [lindex $t 1] 0] eq "::__tinker_tcl_tr::on_exec"} return
+        }
+        trace add execution $fqn {enter leave enterstep leavestep} [list ::__tinker_tcl_tr::on_exec $fqn]
+    }
+
+    proc on_proc_def {cmd code result op} {
+        variable active
+        if {$active || $code != 0} return
+        set active 1
+        catch {
+            set pname [lindex $cmd 1]
+            set ns [uplevel 1 {namespace current}]
+            if {[string match "::*" $pname]} {
+                set fqn $pname
+            } elseif {$ns eq "::"} {
+                set fqn "::$pname"
+            } else {
+                set fqn "${ns}::$pname"
+            }
+            _attach_proc $fqn
+        }
+        set active 0
+    }
+
+    proc on_exit {cmd op} {
+        variable active
+        if {$active} return
+        set active 1
+        catch {
+            if {[llength $cmd] >= 2} {
+                emit rc "exit [lindex $cmd 1]"
+            }
+            close_trace
+        }
+        set active 0
+    }
+
+    proc close_trace {} {
+        variable ch
+        if {$ch ne ""} {
+            catch { flush_loop }
+            catch { close $ch }
+            set ch ""
+        }
+    }
+
+    proc enable {{trace_top 0}} {
+        init
+        trace add execution ::proc leave ::__tinker_tcl_tr::on_proc_def
+        trace add execution ::exit enter ::__tinker_tcl_tr::on_exit
+        if {$trace_top} {
+            foreach c {::if ::switch ::while ::for ::foreach ::try} {
+                trace add execution $c enter ::__tinker_tcl_tr::on_top_step
+            }
+            foreach c {::catch ::regexp ::regsub} {
+                trace add execution $c leave ::__tinker_tcl_tr::on_top_step
+            }
+        }
+    }
+}
+""".strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# AWK (mawk 1.3.4 / POSIX) Source-Level Semantic Execution Tracer
+# ---------------------------------------------------------------------------
+
+AWK_TRACE_LIB = r"""
+function __tinker_tr_esc(s,    r) {
+    r = s
+    gsub(/\\/, "\\\\", r)
+    gsub(/"/, "\\\"", r)
+    gsub(/\n/, "\\n", r)
+    gsub(/\r/, "\\r", r)
+    gsub(/\t/, "\\t", r)
+    return r
+}
+function __tinker_tr_compact(s, maxlen,    r) {
+    r = s
+    gsub(/[ \t\r\n]+/, " ", r)
+    sub(/^ /, "", r)
+    sub(/ $/, "", r)
+    if (length(r) > maxlen) {
+        r = substr(r, 1, maxlen - 3) "..."
+    }
+    return r
+}
+function __tinker_tr_flush(    ln) {
+    if (__tinker_tr_rk == "" || __tinker_tr_rn <= 0) return
+    if (__tinker_tr_file != "" && __tinker_tr_cnt < 220) {
+        __tinker_tr_cnt++
+        ln = sprintf("{\"ev\":\"loop\",\"msg\":\"%s\",\"count\":%d}\n", __tinker_tr_esc(__tinker_tr_rk), __tinker_tr_rn)
+        printf "%s", ln >> __tinker_tr_file
+    }
+    __tinker_tr_rk = ""
+    __tinker_tr_rn = 0
+}
+function __tinker_tr_emit(ev, msg,    ln, c) {
+    if (__tinker_tr_file == "") return
+    __tinker_tr_flush()
+    if (__tinker_tr_cnt >= 220) return
+    __tinker_tr_cnt++
+    c = __tinker_tr_compact(msg, 88)
+    ln = sprintf("{\"ev\":\"%s\",\"msg\":\"%s\"}\n", __tinker_tr_esc(ev), __tinker_tr_esc(c))
+    printf "%s", ln >> __tinker_tr_file
+}
+function __tinker_tr_rule(label, nr, fnr, rec,    rk, detail) {
+    if (__tinker_tr_file == "" || __tinker_tr_cnt >= 220) return
+    rk = sprintf("rule %s", label)
+    if (__tinker_tr_rk == rk) {
+        __tinker_tr_rn++
+        return
+    }
+    __tinker_tr_flush()
+    __tinker_tr_rhits[label]++
+    if (__tinker_tr_rhits[label] <= 3) {
+        detail = sprintf("rule %s NR=%d FNR=%d %s", label, nr, fnr, __tinker_tr_compact(rec, 36))
+        __tinker_tr_emit("branch", detail)
+    } else {
+        __tinker_tr_rk = rk
+        __tinker_tr_rn = 1
+    }
+}
+function __tinker_tr_ret(fn, val) {
+    __tinker_tr_emit("ret", sprintf("%s -> %s", fn, __tinker_tr_compact(val, 48)))
+    return val
+}
+""".strip() + "\n"
+
+AWK_TRACE_END = "END { __tinker_tr_flush() }\n"
+
+_AWK_REGEX_PRECEDING_KW = frozenset({
+    "return", "print", "printf", "if", "while", "for", "else", "do", "in", "delete", "getline",
+})
+
+
+def _awk_escape_dq(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+
+
+def _awk_compact(text: str, maxlen: int = 44) -> str:
+    c = re.sub(r"\s+", " ", text).strip()
+    if len(c) > maxlen:
+        return c[: maxlen - 3] + "..."
+    return c
+
+
+def instrument_awk_source(source: str) -> str:
+    """Instrument POSIX/mawk AWK source with succinct semantic execution trace calls.
+
+    Preserves 100% of original semantics, stdout, stderr, exitCode, NR/FNR, and RSTART/RLENGTH:
+    - BEGIN / END block entry
+    - Top-level pattern-action rule matches (with NR, FNR, $0 and loop collapsing)
+    - User-defined function entries and single-line scalar return values
+    - Braced `if (...) {` / `else if (...) {` / `else {` branch entries
+    """
+    n = len(source)
+    insertions: list[tuple[int, str]] = []
+    replacements: list[tuple[int, int, str]] = []
+
+    i = 0
+    line = 1
+    brace_depth = 0
+    paren_depth = 0
+    bracket_depth = 0
+
+    # Track whether the previous token allows '/' to begin a regex literal
+    can_start_regex = True
+    # Accumulate top-level header tokens (between top-level blocks)
+    top_buf: list[str] = []
+    top_start_line = 1
+    current_func: str | None = None
+    func_brace_depth: int | None = None
+
+    # Track recent keyword inside blocks for braced if/else instrumentation
+    pending_branch: tuple[str, int, int] | None = None  # (kind, cond_start, line)
+    pending_branch_paren_start: int | None = None
+    pending_branch_cond: str = ""
+    awaiting_branch_brace: tuple[str, int] | None = None  # (label, line)
+
+    while i < n:
+        ch = source[i]
+
+        # Line comment
+        if ch == "#":
+            j = source.find("\n", i)
+            if j < 0:
+                i = n
+            else:
+                i = j
+            continue
+
+        # Double-quoted string
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if source[j] == "\\" and j + 1 < n:
+                    if source[j + 1] == "\n":
+                        line += 1
+                    j += 2
+                    continue
+                if source[j] == "\n":
+                    line += 1
+                if source[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            tok = source[i:j]
+            if brace_depth == 0:
+                top_buf.append(tok)
+            can_start_regex = False
+            i = j
+            continue
+
+        # Regex literal vs division operator
+        if ch == "/" and can_start_regex:
+            j = i + 1
+            in_class = False
+            while j < n:
+                c = source[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]" and in_class:
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    break
+                elif c == "\n":
+                    line += 1
+                    break
+                j += 1
+            tok = source[i:j]
+            if brace_depth == 0:
+                top_buf.append(tok)
+            can_start_regex = False
+            i = j
+            continue
+
+        # Whitespace
+        if ch in " \t\r\n":
+            if ch == "\n":
+                line += 1
+                if brace_depth == 0 and paren_depth == 0 and bracket_depth == 0:
+                    # Check if previous non-space ended a line continuation or pattern operator
+                    joined = "".join(top_buf).strip()
+                    if joined and not joined.endswith(("\\", ",", "&&", "||", "?", ":", "~", "!~", "(")):
+                        # Bare pattern-only rule or empty; reset only if not a function header
+                        if not re.match(r"^function\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*$", joined):
+                            if not joined in ("BEGIN", "END"):
+                                top_buf.clear()
+                                top_start_line = line
+                can_start_regex = True
+            else:
+                if brace_depth == 0 and top_buf:
+                    top_buf.append(" ")
+            i += 1
+            continue
+
+        # Backslash line continuation
+        if ch == "\\" and i + 1 < n and source[i + 1] == "\n":
+            line += 1
+            i += 2
+            continue
+
+        # Opening brace
+        if ch == "{":
+            if brace_depth == 0:
+                header = _awk_compact("".join(top_buf), 64)
+                top_buf.clear()
+                m_fn = re.match(r"^function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", header)
+                if m_fn:
+                    fn_name = m_fn.group(1)
+                    current_func = fn_name
+                    func_brace_depth = 1
+                    insertions.append((i + 1, f' __tinker_tr_emit("enter", "{_awk_escape_dq(fn_name)}"); '))
+                elif header == "BEGIN":
+                    insertions.append((i + 1, ' __tinker_tr_emit("enter", "BEGIN"); '))
+                elif header == "END":
+                    insertions.append((i + 1, ' __tinker_tr_flush(); __tinker_tr_emit("enter", sprintf("END NR=%d", NR)); '))
+                else:
+                    label = _awk_compact(header, 40) if header else f"L{top_start_line}"
+                    insertions.append((i + 1, f' __tinker_tr_rule("{_awk_escape_dq(label)}", NR, FNR, $0); '))
+            else:
+                if awaiting_branch_brace is not None:
+                    b_label, b_line = awaiting_branch_brace
+                    awaiting_branch_brace = None
+                    insertions.append(
+                        (i + 1, f' __tinker_tr_emit("branch", "{_awk_escape_dq(f"L{b_line}: {b_label}")}"); ')
+                    )
+            brace_depth += 1
+            can_start_regex = True
+            i += 1
+            continue
+
+        if ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+            if func_brace_depth is not None and brace_depth < func_brace_depth:
+                current_func = None
+                func_brace_depth = None
+            awaiting_branch_brace = None
+            can_start_regex = True
+            if brace_depth == 0:
+                top_buf.clear()
+                top_start_line = line
+            i += 1
+            continue
+
+        if ch == "(":
+            if pending_branch is not None and pending_branch_paren_start is None:
+                pending_branch_paren_start = i + 1
+            paren_depth += 1
+            if brace_depth == 0:
+                top_buf.append(ch)
+            can_start_regex = True
+            i += 1
+            continue
+
+        if ch == ")":
+            paren_depth = max(0, paren_depth - 1)
+            if pending_branch is not None and pending_branch_paren_start is not None and paren_depth == pending_branch[1]:
+                b_kind, _, b_line = pending_branch
+                cond_txt = _awk_compact(source[pending_branch_paren_start:i], 42)
+                pending_branch = None
+                pending_branch_paren_start = None
+                awaiting_branch_brace = (f"{b_kind} ({cond_txt})", b_line)
+            if brace_depth == 0:
+                top_buf.append(ch)
+            can_start_regex = False
+            i += 1
+            continue
+
+        if ch == "[":
+            bracket_depth += 1
+            if brace_depth == 0:
+                top_buf.append(ch)
+            can_start_regex = True
+            i += 1
+            continue
+
+        if ch == "]":
+            bracket_depth = max(0, bracket_depth - 1)
+            if brace_depth == 0:
+                top_buf.append(ch)
+            can_start_regex = False
+            i += 1
+            continue
+
+        # Identifiers / keywords
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] == "_"):
+                j += 1
+            word = source[i:j]
+            if brace_depth == 0:
+                if not top_buf:
+                    top_start_line = line
+                top_buf.append(word)
+            else:
+                if word == "if":
+                    pending_branch = ("if", paren_depth, line)
+                    pending_branch_paren_start = None
+                    awaiting_branch_brace = None
+                elif word == "else":
+                    # Peek ahead for `else if` vs `else {`
+                    k = j
+                    while k < n and source[k] in " \t\r\n":
+                        k += 1
+                    if source[k : k + 2] == "if" and (k + 2 >= n or not (source[k + 2].isalnum() or source[k + 2] == "_")):
+                        awaiting_branch_brace = None
+                    elif k < n and source[k] == "{":
+                        awaiting_branch_brace = ("else", line)
+                    else:
+                        awaiting_branch_brace = None
+                elif word == "return" and current_func is not None:
+                    # Safely instrument clean single-line `return <expr>` inside user functions
+                    k = j
+                    while k < n and source[k] in " \t":
+                        k += 1
+                    line_end = source.find("\n", k)
+                    if line_end < 0:
+                        line_end = n
+                    # Find end of expression on this line (stop at top-level ';', '}', or '#')
+                    expr_end = k
+                    ep = 0
+                    eb = 0
+                    in_s = False
+                    while expr_end < line_end:
+                        ec = source[expr_end]
+                        if in_s:
+                            if ec == "\\" and expr_end + 1 < line_end:
+                                expr_end += 2
+                                continue
+                            if ec == '"':
+                                in_s = False
+                            expr_end += 1
+                            continue
+                        if ec == '"':
+                            in_s = True
+                        elif ec == "#":
+                            break
+                        elif ec == "(":
+                            ep += 1
+                        elif ec == ")":
+                            if ep == 0:
+                                break
+                            ep -= 1
+                        elif ec == "[":
+                            eb += 1
+                        elif ec == "]":
+                            if eb == 0:
+                                break
+                            eb -= 1
+                        elif ep == 0 and eb == 0 and ec in ";}":
+                            break
+                        expr_end += 1
+                    expr_raw = source[k:expr_end].strip()
+                    if (
+                        expr_raw
+                        and not in_s
+                        and ep == 0
+                        and eb == 0
+                        and "{" not in expr_raw
+                        and not expr_raw.endswith(("+", "-", "*", "/", "%", "^", "&&", "||", "?", ":", ",", "\\", "="))
+                    ):
+                        prefix = " " if k == j else ""
+                        replacements.append((
+                            k,
+                            expr_end,
+                            f'{prefix}__tinker_tr_ret("{_awk_escape_dq(current_func)}", ({expr_raw}))',
+                        ))
+                        i = expr_end
+                        can_start_regex = False
+                        continue
+                else:
+                    if awaiting_branch_brace is not None:
+                        awaiting_branch_brace = None
+            can_start_regex = word in _AWK_REGEX_PRECEDING_KW
+            i = j
+            continue
+
+        # Numbers
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] == "."):
+                j += 1
+            if brace_depth == 0:
+                if not top_buf:
+                    top_start_line = line
+                top_buf.append(source[i:j])
+            awaiting_branch_brace = None
+            can_start_regex = False
+            i = j
+            continue
+
+        # Operators & punctuation
+        if brace_depth == 0:
+            if ch == ";" and paren_depth == 0 and bracket_depth == 0:
+                top_buf.clear()
+                top_start_line = line
+            else:
+                if not top_buf:
+                    top_start_line = line
+                top_buf.append(ch)
+        else:
+            awaiting_branch_brace = None
+
+        if ch in ";,?!~:=+-*%^&|<>":
+            can_start_regex = True
+        elif ch == "$":
+            can_start_regex = False
+        i += 1
+
+    # Apply replacements and insertions in reverse offset order
+    edits: list[tuple[int, int, str]] = list(replacements)
+    for pos, text in insertions:
+        edits.append((pos, pos, text))
+    edits.sort(key=lambda e: (e[0], e[1]), reverse=True)
+
+    out = source
+    for start, end, text in edits:
+        out = out[:start] + text + out[end:]
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Causal Succinct Trace Renderer
 # ---------------------------------------------------------------------------
 
@@ -1351,6 +2051,9 @@ _FORBIDDEN_TRACE_SUBSTRINGS = (
     "__tinker_trace",
     "__tinker_rt",
     "__tinker_tr_",
+    "__tinker_tcl_tr",
+    "__tinker_tcl_harness",
+    "__tinker_awk_trace",
     "__TinkerHarness",
     "__tinker_perl_harness",
     "Devel::TinkerTrace",
@@ -1451,12 +2154,16 @@ def parse_trace_turns(
 
 
 __all__ = [
+    "AWK_TRACE_END",
+    "AWK_TRACE_LIB",
     "BASH_TRACE_ENV_SCRIPT",
     "CPP_TRACE_HEADER",
     "C_TRACE_HEADER",
     "JAVA_TRACE_HELPER_CLASS",
     "PERL_TRACE_MODULE",
     "RUST_TRACE_MODULE",
+    "TCL_TRACE_MODULE",
+    "instrument_awk_source",
     "instrument_c_source",
     "instrument_cpp_source",
     "instrument_java_source",

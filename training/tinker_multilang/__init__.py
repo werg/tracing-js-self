@@ -1,5 +1,5 @@
 """Multi-language native execution runtime, succinct semantic tracers, and live grading
-for Java, Rust, C, C++20, Bash/Shell, and Perl.
+for Java, Rust, C, C++20, Bash/Shell, Perl, Tcl, and AWK.
 """
 
 from __future__ import annotations
