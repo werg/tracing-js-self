@@ -15,7 +15,7 @@ if _TRAINING_DIR not in sys.path:
     sys.path.insert(0, _TRAINING_DIR)
 
 from tinker_js.adapter import TinkerAdapter
-from tinker_js.runner import expand_handover_sft_examples
+from tinker_js.runner import expand_handover_sft_examples, split_examples, task_metadata
 
 FROZEN_BENCHMARKS = [
     _REPO_ROOT / "runs/realexecbench-v1/benchmark.jsonl",
@@ -53,24 +53,32 @@ def _row_oss_repo(row: dict[str, Any]) -> str | None:
 
 
 def _row_keys(row: dict[str, Any]) -> list[str]:
-    """Exact split-component union-find keys matching runner.py's grouping."""
+    """Exact split-component union-find keys matching runner.py's split_rows()."""
+    task = row.get("task") or {}
+    meta = task_metadata(row)
     keys: list[str] = []
-    fam = row.get("family") or (row.get("task") or {}).get("family")
+    fams: set[str] = set()
+    fam = row.get("family") or task.get("family")
     if isinstance(fam, str) and fam:
-        keys.append(f"fam:{fam}")
-    sh = row.get("sourceHash")
-    if isinstance(sh, str) and sh:
-        keys.append(f"sh:{sh}")
-    for h in row.get("sourceHashes") or []:
-        if isinstance(h, str) and h:
-            keys.append(f"sh:{h}")
-    for a in row.get("ancestors") or []:
-        if isinstance(a, str) and a:
-            keys.append(f"anc:{a}")
-    meta = (row.get("task") or {}).get("metadata") or {}
+        fams.add(fam)
+    for declared in (row.get("ancestors") or [], task.get("ancestors") or [], meta.get("lineage") or []):
+        for name in declared:
+            if isinstance(name, str) and name:
+                fams.add(name)
+    for name in sorted(fams):
+        keys.append(f"family:{name}")
+    hashes: set[str] = set()
+    if isinstance(row.get("sourceHash"), str) and row["sourceHash"]:
+        hashes.add(row["sourceHash"])
+    for declared in (row.get("sourceHashes") or [], task.get("sourceHashes") or [], meta.get("sourceHashes") or []):
+        for h in declared:
+            if isinstance(h, str) and h:
+                hashes.add(h)
+    for h in sorted(hashes):
+        keys.append(f"sourceHash:{h}")
     tpl = meta.get("template")
     if isinstance(tpl, str) and tpl:
-        keys.append(f"tpl:{tpl}")
+        keys.append(f"template:{tpl}")
     return keys or [f"id:{row.get('id', '')}"]
 
 
@@ -321,6 +329,15 @@ def main() -> int:
             fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
         for r in val_rows:
             fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    # Verify both SFT and RL datasets pass runner.split_examples() with zero split-component contradictions
+    sft_tr, sft_va, _ = split_examples(sft_train + val_rows, 17, 0.0, 0.0)
+    rl_tr, rl_va, _ = split_examples(rl_train + val_rows, 17, 0.0, 0.0)
+    print(
+        f"[stage14] runner.split_examples verified: SFT(train={len(sft_tr)}, val={len(sft_va)}) "
+        f"RL(train={len(rl_tr)}, val={len(rl_va)})",
+        flush=True,
+    )
 
     def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         lang_counts = Counter(_row_lang(r) for r in rows)
