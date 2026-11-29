@@ -815,7 +815,7 @@ def run(state, key):
         self.assertFalse(r["grade"]["success"])
         self.assertEqual(r["grade"]["failureCategory"], "mutation-mismatch")
 
-        # 5. alias-mismatch (right values, but return value is a copy instead of ref to /arguments/0)
+        # 5. flat semantic copy & optional arguments pass cleanly without $ref ceremony
         s = create_python_session(prepared)
         tok = run_all_calls(s)
         r = s.step(
@@ -827,8 +827,20 @@ def run(state, key):
             }),
             tok + 5,
         )
-        self.assertFalse(r["grade"]["success"])
-        self.assertEqual(r["grade"]["failureCategory"], "alias-mismatch")
+        self.assertTrue(r["grade"]["success"])
+        self.assertIsNone(r["grade"]["failureCategory"])
+
+        s = create_python_session(prepared)
+        tok = run_all_calls(s)
+        r = s.step(
+            json.dumps({
+                "kind": "return",
+                "value": {"updated": True, "ts": 1700000001.0},
+            }),
+            tok + 5,
+        )
+        self.assertTrue(r["grade"]["success"])
+        self.assertIsNone(r["grade"]["failureCategory"])
 
         # 6. wrong-return
         s = create_python_session(prepared)

@@ -126,18 +126,21 @@ class WorkerIntegrationTests(unittest.TestCase):
         self.assertFalse(result["grade"]["success"])
         self.assertEqual(result["grade"]["reward"], 0)
 
-    def test_input_mutation_and_return_alias_are_part_of_behavior(self):
+    def test_input_mutation_and_flat_semantic_return_are_verified(self):
         task = {"id": "integration-alias", "family": "integration-alias",
                 "source": "function run(state){state.count=state.count+1;return state;}",
                 "entry": "run", "args": [{"count": 4}], "fixture": {"calls": []}}
-        good = action({"type": "complete", "kind": "return",
-                       "arguments": [{"count": 5}], "value": {"$js": "ref", "path": "/arguments/0"}})
-        bad = action({"type": "complete", "kind": "return",
-                      "arguments": [{"count": 5}], "value": {"count": 5}})
-        accepted = rollout(self.bridge, ScriptedModel([good]), task, self.config, 1)
-        rejected = rollout(self.bridge, ScriptedModel([bad]), task, self.config, 1)
-        self.assertTrue(accepted["grade"]["success"])
-        self.assertFalse(rejected["grade"]["success"])
+        good_ref = action({"type": "complete", "kind": "return",
+                           "arguments": [{"count": 5}], "value": {"$js": "ref", "path": "/arguments/0"}})
+        good_flat = action({"type": "complete", "kind": "return",
+                            "arguments": [{"count": 5}], "value": {"count": 5}})
+        good_flat_no_args = action({"kind": "return", "value": {"count": 5}})
+        bad_mut = action({"type": "complete", "kind": "return",
+                          "arguments": [{"count": 4}], "value": {"count": 5}})
+        self.assertTrue(rollout(self.bridge, ScriptedModel([good_ref]), task, self.config, 1)["grade"]["success"])
+        self.assertTrue(rollout(self.bridge, ScriptedModel([good_flat]), task, self.config, 1)["grade"]["success"])
+        self.assertTrue(rollout(self.bridge, ScriptedModel([good_flat_no_args]), task, self.config, 1)["grade"]["success"])
+        self.assertFalse(rollout(self.bridge, ScriptedModel([bad_mut]), task, self.config, 1)["grade"]["success"])
 
     def test_truncated_output_is_charged_and_shorter_verified_completion_wins(self):
         task = {"id": "integration-length", "family": "integration-length",

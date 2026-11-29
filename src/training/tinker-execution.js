@@ -1693,6 +1693,8 @@ export async function auditTeacherConversation(prepared, messages, options = {})
   } finally { session.close(); }
 }
 
+const ARGUMENTS_PROVIDED = Symbol('argumentsProvided');
+
 function validateActionObject(action) {
   demand(plain(action), 'Expected a JSON action object');
   if (action.type === 'call') {
@@ -1715,11 +1717,22 @@ function validateActionObject(action) {
     );
     return {type: 'complete', kind: 'cli', exitCode: action.exitCode, stdout: action.stdout, stderr: action.stderr};
   }
-  if (action.type === 'complete') {
-    const keys = Object.keys(action).sort();
-    const allowed = keys.join(',') === 'arguments,kind,type,value' || keys.join(',') === 'kind,type,value';
-    demand(allowed && ['return', 'throw'].includes(action.kind), 'Invalid completion action');
-    return own(action, 'arguments') ? action : {...action, arguments: []};
+  if ((action.type === 'complete' || !own(action, 'type')) && ['return', 'throw'].includes(action.kind)) {
+    const keys = Object.keys(action).sort().join(',');
+    const allowed = keys === 'arguments,kind,type,value'
+      || keys === 'kind,type,value'
+      || keys === 'arguments,kind,value'
+      || keys === 'kind,value';
+    demand(allowed, 'Invalid completion action');
+    const hasArgs = own(action, 'arguments');
+    const out = {
+      type: 'complete',
+      kind: action.kind,
+      arguments: hasArgs ? action.arguments : [],
+      value: action.value,
+    };
+    Object.defineProperty(out, ARGUMENTS_PROVIDED, {value: hasArgs, enumerable: false});
+    return out;
   }
   throw new TypeError('Unknown action type');
 }
@@ -1759,7 +1772,7 @@ export function parseStudentAction(input) {
   for (const match of fenced) {
     try {
       const parsed = JSON.parse(match[1].trim());
-      if (plain(parsed) && (typeof parsed.type === 'string' || parsed.kind === 'cli')) actionFences.push({match, parsed});
+      if (plain(parsed) && (typeof parsed.type === 'string' || ['cli', 'return', 'throw'].includes(parsed.kind))) actionFences.push({match, parsed});
     } catch { /* Non-JSON prose code block; ignore. */ }
   }
   if (actionFences.length) {
@@ -2264,7 +2277,79 @@ export function canonicalizeHttpRequestArgs(args) {
   return null;
 }
 
-function expectedArgumentsMatch(operation, callArgs, encodedArgs, candidate, isNative) {
+function httpBodiesSemanticallyEqual(actualBody, expectedBody, strictBytes = false) {
+  if (isDeepStrictEqual(actualBody, expectedBody)) return true;
+  if (strictBytes || typeof actualBody !== 'string' || typeof expectedBody !== 'string') return false;
+  const aTrim = actualBody.trim();
+  const bTrim = expectedBody.trim();
+  if (!aTrim || !bTrim) return false;
+  if ((aTrim[0] === '{' || aTrim[0] === '[') && (bTrim[0] === '{' || bTrim[0] === '[')) {
+    try {
+      return isDeepStrictEqual(JSON.parse(aTrim), JSON.parse(bTrim));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function semanticFlatEqual(a, b, seenA = new Set(), seenB = new Set()) {
+  if (Object.is(a, b)) return true;
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (seenA.has(a) || seenB.has(b)) {
+    // Cyclic structure: fall back to canonical graph equality.
+    return isDeepStrictEqual(describeGraph([a]), describeGraph([b]));
+  }
+  if (a instanceof Error || b instanceof Error) {
+    if (!(a instanceof Error && b instanceof Error)) return false;
+    return a.name === b.name && a.message === b.message;
+  }
+  if (a instanceof Date || b instanceof Date) {
+    return a instanceof Date && b instanceof Date && Object.is(a.getTime(), b.getTime());
+  }
+  if (a instanceof RegExp || b instanceof RegExp) {
+    return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+  }
+  if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+    return isDeepStrictEqual(a, b);
+  }
+  if (a instanceof Map || b instanceof Map) {
+    if (!(a instanceof Map && b instanceof Map) || a.size !== b.size) return false;
+    const nextA = new Set(seenA); nextA.add(a);
+    const nextB = new Set(seenB); nextB.add(b);
+    const ea = [...a.entries()], eb = [...b.entries()];
+    return ea.every(([ka, va], i) => semanticFlatEqual(ka, eb[i][0], nextA, nextB) && semanticFlatEqual(va, eb[i][1], nextA, nextB));
+  }
+  if (a instanceof Set || b instanceof Set) {
+    if (!(a instanceof Set && b instanceof Set) || a.size !== b.size) return false;
+    const nextA = new Set(seenA); nextA.add(a);
+    const nextB = new Set(seenB); nextB.add(b);
+    const va = [...a.values()], vb = [...b.values()];
+    return va.every((x, i) => semanticFlatEqual(x, vb[i], nextA, nextB));
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!(Array.isArray(a) && Array.isArray(b)) || a.length !== b.length) return false;
+    const nextA = new Set(seenA); nextA.add(a);
+    const nextB = new Set(seenB); nextB.add(b);
+    for (let i = 0; i < a.length; i++) {
+      if (Object.hasOwn(a, i) !== Object.hasOwn(b, i)) return false;
+      if (!semanticFlatEqual(a[i], b[i], nextA, nextB)) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a).sort();
+  const keysB = Object.keys(b).sort();
+  if (keysA.length !== keysB.length) return false;
+  const nextA = new Set(seenA); nextA.add(a);
+  const nextB = new Set(seenB); nextB.add(b);
+  for (let i = 0; i < keysA.length; i++) {
+    if (keysA[i] !== keysB[i]) return false;
+    if (!semanticFlatEqual(a[keysA[i]], b[keysB[i]], nextA, nextB)) return false;
+  }
+  return true;
+}
+
+function expectedArgumentsMatch(operation, callArgs, encodedArgs, candidate, isNative, strictHttpBodyBytes = false) {
   if (isDeepStrictEqual(encodedArgs, candidate.argumentGraph)) return true;
   const canonOp = canonicalizeOperationName(operation);
   if (canonOp === 'http.request' || canonOp === 'browser.fetch') {
@@ -2274,8 +2359,18 @@ function expectedArgumentsMatch(operation, callArgs, encodedArgs, candidate, isN
     const actualCanon = canonicalizeHttpRequestArgs(callArgs);
     const expectedCanon = canonicalizeHttpRequestArgs(expectedArgs);
     if (actualCanon !== null && expectedCanon !== null) {
-      return isDeepStrictEqual(actualCanon, expectedCanon);
+      return actualCanon.url === expectedCanon.url
+        && actualCanon.method === expectedCanon.method
+        && isDeepStrictEqual(actualCanon.headers, expectedCanon.headers)
+        && httpBodiesSemanticallyEqual(actualCanon.body, expectedCanon.body, strictHttpBodyBytes);
     }
+  }
+  // Fallback: semantic flat value match on non-HTTP external calls (no $ref pointer ceremony).
+  const expectedArgs = candidate.arguments !== undefined
+    ? candidate.arguments
+    : (isNative ? realizeGraph(candidate.argumentGraph) : decodeOwnedGraph(JSON.stringify(candidate.argumentGraph)));
+  if (Array.isArray(callArgs) && Array.isArray(expectedArgs) && callArgs.length === expectedArgs.length) {
+    if (callArgs.every((v, i) => semanticFlatEqual(v, expectedArgs[i]))) return true;
   }
   return false;
 }
@@ -2499,24 +2594,28 @@ export function createTinkerSession(prepared) {
             return {messages: [], done, grade: grade()};
           }
 
-          const result = decodeReadable({arguments: action.arguments, value: action.value});
-          demand(Array.isArray(result.arguments) && result.arguments.length === prepared.args.length, 'Input argument arity changed');
-          const actual = {kind: action.kind, graph: describeGraph([...result.arguments, result.value])};
+          const argsProvided = action[ARGUMENTS_PROVIDED] !== false;
+          const result = decodeReadable({arguments: argsProvided ? action.arguments : [], value: action.value});
+          const expectedRoots = isNative
+            ? realizeGraph(prepared.outcome.graph)
+            : graphRoots(prepared.outcome.graph);
+          const expectedVal = expectedRoots.pop();
+          if (argsProvided) {
+            demand(Array.isArray(result.arguments) && result.arguments.length === prepared.args.length, 'Input argument arity changed');
+          }
           completed = true;
           done = true;
-          const outcomeOk = isDeepStrictEqual(actual, prepared.outcome);
+          const kindOk = action.kind === prepared.outcome.kind;
+          const valueOk = semanticFlatEqual(result.value, expectedVal);
+          const argsOk = !argsProvided || result.arguments.every((a, i) => semanticFlatEqual(a, expectedRoots[i]));
+          const outcomeOk = kindOk && valueOk && argsOk;
           success = outcomeOk && effectsOk && worldStateOk;
           reason = success ? 'verified-complete-execution' : (!outcomeOk || !effectsOk ? 'outcome-mismatch' : 'world-state-mismatch');
           failureCategory = null;
           if (!success) {
-            const expected = graphRoots(prepared.outcome.graph), value = expected.pop();
-            if (actual.kind !== prepared.outcome.kind) failureCategory = 'wrong-completion-kind';
-            else if (!isDeepStrictEqual(describeGraph(result.arguments), describeGraph(expected))) {
-              failureCategory = result.arguments.every((arg, i) => isDeepStrictEqual(describeGraph([arg]), describeGraph([expected[i]]))) ?
-                'alias-mismatch' : 'mutation-mismatch';
-            } else if (!isDeepStrictEqual(describeGraph([result.value]), describeGraph([value])))
-              failureCategory = action.kind === 'throw' ? 'wrong-exception' : 'wrong-return';
-            else if (!isDeepStrictEqual(actual.graph, prepared.outcome.graph)) failureCategory = 'alias-mismatch';
+            if (!kindOk) failureCategory = 'wrong-completion-kind';
+            else if (!argsOk) failureCategory = 'mutation-mismatch';
+            else if (!valueOk) failureCategory = action.kind === 'throw' ? 'wrong-exception' : 'wrong-return';
             else if (!effectsOk) failureCategory = 'effect-mismatch';
             else failureCategory = 'world-state-mismatch';
           }

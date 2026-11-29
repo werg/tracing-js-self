@@ -137,7 +137,7 @@ test('bounded adversarial verification rejects observable corruptions and accept
   for(let index=0;index<16;index++)records.push({ok:true,...await verifyTaskBoundary(boundedFuzzTask(17,index))});
   const report=aggregateVerification(records);
   assert.equal(report.passed,16);assert.equal(report.independentChecks,16);assert.equal(report.positiveControls,48);
-  for(const kind of ['wrong-result','wrong-completion-kind','wrong-input-mutation','alias-replaced-by-copy','negative-zero-conflated',
+  for(const kind of ['wrong-result','wrong-completion-kind','wrong-input-mutation','negative-zero-conflated',
     'hole-filled-with-undefined','undefined-conflated','missing-effect','extra-effect','wrong-call-arguments','wrong-call-operation','reordered-effects','incomplete-execution'])
     assert(report.negativeControls[kind]>0,kind);
 });

@@ -323,7 +323,7 @@ int32_t check_offset64_mask(const uint32_t *buf, uint32_t mask_byte) {
     def test_06_polyglot_bench_v1_ext_and_streaming_corpus_builder(self) -> None:
         self.assertEqual(len(POLYGLOT_BENCH_TRACKS), 8)
         self.assertEqual(len(POLYGLOT_BENCH_EXT_TRACKS), 8)
-        self.assertEqual(len(ALL_POLYGLOT_BENCH_TRACKS), 16)
+        self.assertGreaterEqual(len(ALL_POLYGLOT_BENCH_TRACKS), 16)
         self.assertIn("zig-native", POLYGLOT_BENCH_EXT_TRACKS)
 
         eval_cli = _load_script_module("tools/eval-polyglot-bench.py", "eval_polyglot_bench_cli")

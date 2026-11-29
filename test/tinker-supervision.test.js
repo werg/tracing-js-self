@@ -175,12 +175,13 @@ test('stratified audit is reproducible, covers features and retains reviewable c
   for (const feature of ['scalar', 'mutation', 'alias', 'external']) assert(left.featureCoverage[feature].selected > 0);
 });
 
-test('private failure categories distinguish wrong values, mutations, aliases, exceptions and missing effects', async () => {
+test('private failure categories distinguish wrong values, mutations, exceptions and missing effects while accepting flat semantic copies', async () => {
   const prepared = await prepareTinkerTask(task('function run(box){box.x++;return box;}', {args: [{x: 1}]}));
   const mutate = await createTinkerSession(prepared).step(complete({x: 2}, [{x: 1}]), 10);
   assert.equal(mutate.grade.failureCategory, 'mutation-mismatch');
-  const alias = await createTinkerSession(prepared).step(complete({x: 2}, [{x: 2}]), 10);
-  assert.equal(alias.grade.failureCategory, 'alias-mismatch');
+  const flatCopy = await createTinkerSession(prepared).step(complete({x: 2}, [{x: 2}]), 10);
+  assert.equal(flatCopy.grade.success, true);
+  assert.equal(flatCopy.grade.failureCategory, null);
   const value = await createTinkerSession(prepared).step(complete(4, [{x: 2}]), 10);
   assert.equal(value.grade.failureCategory, 'wrong-return');
   const scalar = await prepareTinkerTask(task('function run(){throw "bad";}'));

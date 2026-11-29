@@ -103,14 +103,40 @@ test('different shorter reasoning succeeds only with complete effects and result
   assert.equal(createTinkerSession(prepared).grade(25).reward, 0);
 });
 
-test('completion grading preserves input mutation and return/input aliasing', async () => {
+test('completion grading validates flat semantic values, optional arguments, input mutations, and semantic JSON HTTP bodies', async () => {
   const prepared = await prepareTinkerTask(task('function run(obj){obj.x++;return obj;}', {args: [{x: 1}]}));
   const wrong = createTinkerSession(prepared);
   assert.equal((await wrong.step(complete({x: 2}, [{x: 1}]), 10)).grade.success, false);
-  const copy = createTinkerSession(prepared);
-  assert.equal((await copy.step(complete({x: 2}, [{x: 2}]), 10)).grade.success, false, 'equal copies are not the returned argument alias');
+  const flatCopy = createTinkerSession(prepared);
+  assert.equal((await flatCopy.step(complete({x: 2}, [{x: 2}]), 10)).grade.success, true, 'flat equal values pass semantically without $ref ceremony');
+  const flatReturnOnly = createTinkerSession(prepared);
+  assert.equal((await flatReturnOnly.step(JSON.stringify({kind: 'return', value: {x: 2}}), 10)).grade.success, true, 'flat return without arguments passes semantically');
   const correct = createTinkerSession(prepared), shared = {x: 2};
   assert.equal((await correct.step(complete(shared, [shared]), 10)).grade.success, true);
+
+  // Semantic JSON HTTP body matching ignores key order & whitespace formatting
+  const httpTask = await prepareTinkerTask(task(
+    'async function run(){const r=await host.httpRequest({method:"POST",url:"https://api.test/items",body:\'{"base": 506, "id": "h-601"}\'});return r.status;}',
+    {
+      executionMode: 'native',
+      fixture: {
+        calls: [{
+          operation: 'http.request',
+          arguments: [{method: 'POST', url: 'https://api.test/items', body: '{"base": 506, "id": "h-601"}'}],
+          result: {status: 201, body: 'ok'},
+        }],
+      },
+    },
+  ));
+  const httpOk = createTinkerSession(httpTask);
+  const obs = await httpOk.step(call('http.request', [{method: 'POST', url: 'https://api.test/items', body: '{"id":"h-601","base":506}'}]), 10);
+  assert.equal(obs.done, false);
+  assert.equal((await httpOk.step(JSON.stringify({kind: 'return', value: 201}), 20)).grade.success, true);
+
+  const httpWrong = createTinkerSession(httpTask);
+  const badObs = await httpWrong.step(call('http.request', [{method: 'POST', url: 'https://api.test/items', body: '{"id":"h-601","base":999}'}]), 10);
+  assert.equal(badObs.done, true);
+  assert.equal(badObs.grade.success, false);
 });
 
 test('exceptional scalars and standard exception values use complete semantic comparison', async () => {

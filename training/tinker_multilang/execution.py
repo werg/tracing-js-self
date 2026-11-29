@@ -38,6 +38,7 @@ from tinker_py.execution import (
     _expected_arguments_match,
     _external_effects_only,
     _initial_prefix_length,
+    _semantic_flat_equal,
 )
 
 from .codebase import (
@@ -7903,20 +7904,26 @@ class MultilangExecutionSession:
                     self._failure_category = "wrong-completion-kind"
                     return {"messages": [], "done": self._done, "grade": self.grade()}
 
-                result = decode_readable({"arguments": action["arguments"], "value": action["value"]})
-                _demand(
-                    isinstance(result["arguments"], list) and len(result["arguments"]) == len(self._prepared["args"]),
-                    "Input argument arity changed",
+                args_provided = "arguments" in action
+                result = decode_readable(
+                    {"arguments": action["arguments"] if args_provided else [], "value": action["value"]}
                 )
-                actual = {
-                    "kind": action["kind"],
-                    "graph": describe_graph([*result["arguments"], result["value"]]),
-                }
                 expected_outcome = self._prepared["outcome"]
-                expected_cmp = {"kind": expected_outcome["kind"], "graph": expected_outcome["graph"]}
+                expected_roots = realize_graph(expected_outcome["graph"])
+                expected_val = expected_roots.pop()
+                if args_provided:
+                    _demand(
+                        isinstance(result["arguments"], list) and len(result["arguments"]) == len(self._prepared["args"]),
+                        "Input argument arity changed",
+                    )
                 self._completed = True
                 self._done = True
-                outcome_ok = actual == expected_cmp
+                kind_ok = action["kind"] == expected_outcome["kind"]
+                value_ok = _semantic_flat_equal(result["value"], expected_val)
+                args_ok = (not args_provided) or all(
+                    _semantic_flat_equal(a, e) for a, e in zip(result["arguments"], expected_roots)
+                )
+                outcome_ok = kind_ok and value_ok and args_ok
                 self._success = outcome_ok and effects_ok and world_state_ok
                 self._reason = (
                     "verified-complete-execution"
@@ -7925,13 +7932,11 @@ class MultilangExecutionSession:
                 )
                 self._failure_category = None
                 if not self._success:
-                    expected_roots = realize_graph(expected_outcome["graph"])
-                    expected_val = expected_roots.pop()
-                    if actual["kind"] != expected_outcome["kind"]:
+                    if not kind_ok:
                         self._failure_category = "wrong-completion-kind"
-                    elif describe_graph(result["arguments"]) != describe_graph(expected_roots):
+                    elif not args_ok:
                         self._failure_category = "mutation-mismatch"
-                    elif describe_graph([result["value"]]) != describe_graph([expected_val]):
+                    elif not value_ok:
                         self._failure_category = "wrong-exception" if action["kind"] == "throw" else "wrong-return"
                     elif not effects_ok:
                         self._failure_category = "effect-mismatch"

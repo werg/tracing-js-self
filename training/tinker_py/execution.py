@@ -11,6 +11,7 @@ import copy
 from functools import lru_cache
 import hashlib
 import json
+import math
 from pathlib import Path
 import posixpath
 import re
@@ -1825,13 +1826,18 @@ def _validate_action_object(action: Any) -> dict[str, Any]:
             "stdout": action["stdout"],
             "stderr": action["stderr"],
         }
-    if action_type == "complete":
+    if (action_type == "complete" or "type" not in action) and action.get("kind") in ("return", "throw"):
         keys = ",".join(sorted(action.keys()))
-        allowed = keys in ("arguments,kind,type,value", "kind,type,value")
-        _demand(allowed and action.get("kind") in ("return", "throw"), "Invalid completion action")
-        if "arguments" not in action:
-            return {**action, "arguments": []}
-        return action
+        allowed = keys in ("arguments,kind,type,value", "kind,type,value", "arguments,kind,value", "kind,value")
+        _demand(allowed, "Invalid completion action")
+        out: dict[str, Any] = {
+            "type": "complete",
+            "kind": action["kind"],
+            "value": action["value"],
+        }
+        if "arguments" in action:
+            out["arguments"] = action["arguments"]
+        return out
     raise TypeError("Unknown action type")
 
 
@@ -1895,7 +1901,7 @@ def parse_student_action(input_val: Any) -> dict[str, Any]:
     for match in fenced:
         try:
             parsed = json.loads(match.group(1).strip())
-            if isinstance(parsed, dict) and (isinstance(parsed.get("type"), str) or parsed.get("kind") == "cli"):
+            if isinstance(parsed, dict) and (isinstance(parsed.get("type"), str) or parsed.get("kind") in ("cli", "return", "throw")):
                 action_fences.append((match, parsed))
         except Exception:
             pass
@@ -2512,21 +2518,100 @@ def canonicalize_http_request_args(args: Any) -> dict[str, Any] | None:
     return None
 
 
+def _http_bodies_semantically_equal(actual_body: Any, expected_body: Any, *, strict_bytes: bool = False) -> bool:
+    if describe_graph([actual_body]) == describe_graph([expected_body]):
+        return True
+    if strict_bytes or not isinstance(actual_body, str) or not isinstance(expected_body, str):
+        return False
+    a_trim = actual_body.strip()
+    b_trim = expected_body.strip()
+    if not a_trim or not b_trim:
+        return False
+    if a_trim[0] in "{[" and b_trim[0] in "{[":
+        try:
+            return json.loads(a_trim) == json.loads(b_trim)
+        except Exception:
+            return False
+    return False
+
+
+def _semantic_flat_equal(
+    a: Any,
+    b: Any,
+    seen_a: frozenset[int] = frozenset(),
+    seen_b: frozenset[int] = frozenset(),
+) -> bool:
+    """Compare two runtime values purely by semantic flat value (no $ref pointer-identity ceremony).
+
+    Falls back to canonical graph equality only if either value is genuinely cyclic.
+    """
+    if a is b:
+        return True
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, float) and isinstance(b, float):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (str, bytes, bytearray)) or isinstance(b, (str, bytes, bytearray)):
+        return type(a) is type(b) and a == b
+    if a is None or b is None:
+        return a is b
+    if isinstance(a, BaseException) or isinstance(b, BaseException):
+        return (
+            isinstance(a, BaseException)
+            and isinstance(b, BaseException)
+            and type(a).__name__ == type(b).__name__
+            and str(a) == str(b)
+        )
+    if id(a) in seen_a or id(b) in seen_b:
+        return describe_graph([a], allow_exceptions=True) == describe_graph([b], allow_exceptions=True)
+    next_a = seen_a | {id(a)}
+    next_b = seen_b | {id(b)}
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_semantic_flat_equal(x, y, next_a, next_b) for x, y in zip(a, b))
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_semantic_flat_equal(x, y, next_a, next_b) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        if len(a) != len(b) or set(a.keys()) != set(b.keys()):
+            return False
+        return all(_semantic_flat_equal(a[k], b[k], next_a, next_b) for k in a)
+    if isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
+        if type(a) is not type(b) or len(a) != len(b):
+            return False
+        return describe_graph([a], allow_exceptions=True) == describe_graph([b], allow_exceptions=True)
+    return describe_graph([a], allow_exceptions=True) == describe_graph([b], allow_exceptions=True)
+
+
 def _expected_arguments_match(
     operation: str,
     call_args: list[Any],
     actual_arg_graph: dict[str, Any],
     candidate: dict[str, Any],
+    *,
+    strict_http_body_bytes: bool = False,
 ) -> bool:
     if actual_arg_graph == candidate["argumentGraph"]:
         return True
     canon_op = canonicalize_operation_name(operation)
+    expected_args = candidate["arguments"] if "arguments" in candidate else realize_graph(candidate["argumentGraph"])
     if canon_op in ("http.request", "browser.fetch"):
-        expected_args = candidate["arguments"] if "arguments" in candidate else realize_graph(candidate["argumentGraph"])
         actual_canon = canonicalize_http_request_args(call_args)
         expected_canon = canonicalize_http_request_args(expected_args)
         if actual_canon is not None and expected_canon is not None:
-            return describe_graph([actual_canon]) == describe_graph([expected_canon])
+            return (
+                actual_canon["url"] == expected_canon["url"]
+                and actual_canon["method"] == expected_canon["method"]
+                and describe_graph([actual_canon["headers"]]) == describe_graph([expected_canon["headers"]])
+                and _http_bodies_semantically_equal(
+                    actual_canon["body"], expected_canon["body"], strict_bytes=strict_http_body_bytes
+                )
+            )
+    if isinstance(call_args, list) and isinstance(expected_args, list) and len(call_args) == len(expected_args):
+        if all(_semantic_flat_equal(a, e) for a, e in zip(call_args, expected_args)):
+            return True
     return False
 
 
@@ -2859,24 +2944,27 @@ class PythonExecutionSession:
                     self._failure_category = "wrong-completion-kind"
                     return {"messages": [], "done": self._done, "grade": self.grade()}
 
-                result = decode_readable({"arguments": action["arguments"], "value": action["value"]})
-                _demand(
-                    isinstance(result["arguments"], list)
-                    and len(result["arguments"]) == len(self._prepared["args"]),
-                    "Input argument arity changed",
+                args_provided = "arguments" in action
+                result = decode_readable(
+                    {"arguments": action["arguments"] if args_provided else [], "value": action["value"]}
                 )
-                actual = {
-                    "kind": action["kind"],
-                    "graph": describe_graph([*result["arguments"], result["value"]]),
-                }
                 expected_outcome = self._prepared["outcome"]
-                expected_outcome_cmp = {
-                    "kind": expected_outcome["kind"],
-                    "graph": expected_outcome["graph"],
-                }
+                expected_roots = realize_graph(expected_outcome["graph"])
+                expected_val = expected_roots.pop()
+                if args_provided:
+                    _demand(
+                        isinstance(result["arguments"], list)
+                        and len(result["arguments"]) == len(self._prepared["args"]),
+                        "Input argument arity changed",
+                    )
                 self._completed = True
                 self._done = True
-                outcome_ok = actual == expected_outcome_cmp
+                kind_ok = action["kind"] == expected_outcome["kind"]
+                value_ok = _semantic_flat_equal(result["value"], expected_val)
+                args_ok = (not args_provided) or all(
+                    _semantic_flat_equal(a, e) for a, e in zip(result["arguments"], expected_roots)
+                )
+                outcome_ok = kind_ok and value_ok and args_ok
                 self._success = outcome_ok and effects_ok and world_state_ok
                 self._reason = (
                     "verified-complete-execution"
@@ -2885,22 +2973,14 @@ class PythonExecutionSession:
                 )
                 self._failure_category = None
                 if not self._success:
-                    expected_roots = realize_graph(expected_outcome["graph"])
-                    expected_val = expected_roots.pop()
-                    if actual["kind"] != expected_outcome["kind"]:
+                    if not kind_ok:
                         self._failure_category = "wrong-completion-kind"
-                    elif describe_graph(result["arguments"]) != describe_graph(expected_roots):
-                        per_arg_equal = all(
-                            describe_graph([a]) == describe_graph([e])
-                            for a, e in zip(result["arguments"], expected_roots)
-                        )
-                        self._failure_category = "alias-mismatch" if per_arg_equal else "mutation-mismatch"
-                    elif describe_graph([result["value"]]) != describe_graph([expected_val]):
+                    elif not args_ok:
+                        self._failure_category = "mutation-mismatch"
+                    elif not value_ok:
                         self._failure_category = (
                             "wrong-exception" if action["kind"] == "throw" else "wrong-return"
                         )
-                    elif actual["graph"] != expected_outcome["graph"]:
-                        self._failure_category = "alias-mismatch"
                     elif not effects_ok:
                         self._failure_category = "effect-mismatch"
                     else:

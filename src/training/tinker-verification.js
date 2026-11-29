@@ -30,13 +30,6 @@ export function adversarialTranscripts(texts) {
   modify('wrong-result',a=>{a.value={unexpected:'incorrect-completion'};});
   modify('wrong-completion-kind',a=>{a.kind=a.kind==='return'?'throw':'return';});
   if(final.arguments?.length)modify('wrong-input-mutation',a=>{a.arguments[0]='incorrect-final-input';});
-  try {
-    const decoded=independentDecode({arguments:final.arguments,value:final.value});
-    if(decoded.value&&typeof decoded.value==='object'){
-      const encoded=encodeReadable({arguments:decoded.arguments,value:structuredClone(decoded.value)});
-      modify('alias-replaced-by-copy',a=>{a.arguments=encoded.arguments;a.value=encoded.value;});
-    }
-  }catch{}
   const zero=changeFirst(final,x=>x&&typeof x==='object'&&x.$js==='-0',()=>0);
   if(zero)add('negative-zero-conflated',[...actions.slice(0,-1),zero]);
   const sparse=changeFirst(final,x=>x&&typeof x==='object'&&x.$js==='array'&&x.length>Object.keys(x.entries??{}).length,
