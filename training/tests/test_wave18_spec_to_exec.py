@@ -19,10 +19,12 @@ from tinker_js.runner import Bridge, DEFAULTS, load_config, rollout
 from tinker_js.spec_to_exec import (
     SPEC_TO_EXEC_SYSTEM_PROMPT,
     audit_family_spec_invariance,
+    audit_spec_naturalness,
     audit_spec_no_source_leakage,
     build_spec_to_exec_opsd_teacher_messages,
     build_spec_to_exec_prompt_messages,
     build_spec_to_exec_row,
+    clean_pseudocode_plan,
     distill_nl_spec_with_inkling,
     extract_nl_spec_deterministic,
     extract_spec_body_from_user_message,
@@ -228,6 +230,50 @@ class TestWave18AstToPseudocode(unittest.TestCase):
         self.assertIn("FOR b in input.bytes():", rs_pc)
         self.assertIn("CALL println!", rs_pc)
         self.assertIn("RETURN acc", rs_pc)
+
+    def test_clean_pseudocode_plan_strips_harness_and_language_type_noise(self) -> None:
+        noisy = (
+            "PROCEDURE main(void):\n"
+            "  SET s = __loadMod()\n"
+            "  DO char req[2048], target_hdr[64]\n"
+            "  SET auto body = host::fs_read_text(\"/in/artifact.txt\").value_or(\"\")\n"
+            "  SET std::string digest = picosha2::hash256(body)\n"
+            "  SET castedSpecs = specs as unknown as Record<keyof S, ValidatorSpec<unknown>>\n"
+            "  DO Host.fsWriteText(\"/out/verify.txt\", digest)\n"
+            "  DO std::cout << digest << \"\\n\"\n"
+        )
+        cleaned = clean_pseudocode_plan(noisy)
+        self.assertNotIn("__loadMod", cleaned)
+        self.assertNotIn("char req[2048]", cleaned)
+        self.assertNotIn("host::", cleaned)
+        self.assertNotIn(".value_or(", cleaned)
+        self.assertNotIn("std::", cleaned)
+        self.assertNotIn("as unknown as", cleaned)
+        self.assertNotIn("Host.fsWriteText", cleaned)
+        self.assertIn('SET body = CALL fs.readText("/in/artifact.txt") or ""', cleaned)
+        self.assertIn('CALL fs.writeText("/out/verify.txt", digest)', cleaned)
+        self.assertIn('PRINT digest + "\\n"', cleaned)
+
+    def test_audit_spec_naturalness_rejects_code_syntax_and_harness_noise(self) -> None:
+        bad_samples = [
+            "Compute `cleanedEnv` from {} as SpecsOutput<S>.",
+            "Compute castedSpecs from specs as unknown as Record<keyof S, ValidatorSpec<unknown>>.",
+            "Compute `s` from __loadMod() and call host::fs_read_text('/in/a.txt').value_or('').",
+            "Read buffer of size_t mlen into const char *method using Host.fsReadText('/x').",
+        ]
+        for bad in bad_samples:
+            res = audit_spec_naturalness(bad)
+            self.assertFalse(res["passed"], msg=f"Should have rejected noisy spec: {bad}")
+
+        good_spec = (
+            "## Goal\n"
+            "Read the UTF-8 artifact from `/in/artifact.txt` using `fs.readText` (defaulting to an empty string if missing), "
+            "compare the first 12 lowercase hex characters of its SHA-256 digest against the `expected_prefix` key from `kv.get`, "
+            "write `MATCH:<digest>` or `MISMATCH:<digest>` to `/out/verify.txt` via `fs.writeText`, persist `last_digest` via `kv.set`, "
+            "and print the exact same line to standard output with exit code 0."
+        )
+        ok = audit_spec_naturalness(good_spec)
+        self.assertTrue(ok["passed"], msg=f"Clean NL spec unexpectedly failed: {ok}")
 
 
 class TestWave18AntiCheatAndSpecInvariance(unittest.TestCase):
@@ -738,6 +784,7 @@ class TestWave18GeneratedArtifactsZeroLeakage(unittest.TestCase):
 
         audit = audit_family_spec_invariance(bench_rows + sft_rows[:200] + rl_val)
         self.assertTrue(audit["passed"], msg=f"Anti-cheat invariance audit failed: {audit}")
+        self.assertEqual(audit["naturalness_failure_count"], 0)
 
 
 if __name__ == "__main__":

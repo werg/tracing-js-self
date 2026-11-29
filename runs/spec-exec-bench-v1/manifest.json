@@ -4,6 +4,7 @@
   "frozen": true,
   "real_oss_only": true,
   "source_corpus": "/home/werg/tracing-js-self/runs/messy-v11-stage13/stage13-oss-only.jsonl",
+  "spec_distiller_model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
   "replay_verification_rate": 1.0,
   "replay_verified_rows": 89,
   "summary": {
@@ -24,6 +25,11 @@
     "by_split": {
       "test": 89
     },
+    "by_spec_source": {
+      "deterministic": 6,
+      "inkling-2-mini": 83
+    },
+    "inkling_distilled_rate": 0.9326,
     "side_effectful_rows": 88,
     "side_effect_rate": 0.9888,
     "docstring_rows": 67,
@@ -31,8 +37,8 @@
     "docstring_and_side_effect_rows": 66,
     "cli_rows": 16,
     "stateful_world_rows": 32,
-    "max_estimated_tokens": 8065,
-    "mean_estimated_tokens": 3997.3
+    "max_estimated_tokens": 8298,
+    "mean_estimated_tokens": 4121.2
   },
   "anti_cheat_audit": {
     "passed": true,
@@ -45,6 +51,8 @@
       "source_hash_spec_mismatches": [],
       "leakage_failures": [],
       "leakage_failure_count": 0,
+      "naturalness_failures": [],
+      "naturalness_failure_count": 0,
       "code_tool_violations": []
     },
     "disjoint_vs_train_val": {

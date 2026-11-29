@@ -633,6 +633,90 @@ def polyglot_to_pseudocode(
     return result
 
 
+_HARNESS_CALL_REWRITES: tuple[tuple[str, str], ...] = (
+    (r"\b(?:host::|host_|host\.|Host\.)fs_?[Rr]ead_?[Tt]ext\b", "fs.readText"),
+    (r"\b(?:host::|host_|host\.|Host\.)fs_?[Ww]rite_?[Tt]ext\b", "fs.writeText"),
+    (r"\b(?:host::|host_|host\.|Host\.)fs_?[Aa]ppend_?[Tt]ext\b", "fs.appendText"),
+    (r"\b(?:host::|host_|host\.|Host\.)fs_?[Ee]xists\b", "fs.exists"),
+    (r"\b(?:host::|host_|host\.|Host\.)fs_?[Rr]eaddir\b", "fs.readdir"),
+    (r"\b(?:host::|host_|host\.|Host\.)fs_?[Uu]nlink\b", "fs.unlink"),
+    (r"\b(?:host::|host_|host\.|Host\.)env_?[Gg]et\b", "env.get"),
+    (r"\b(?:host::|host_|host\.|Host\.)env_?[Hh]as\b", "env.has"),
+    (r"\b(?:host::|host_|host\.|Host\.)kv_?[Gg]et\b", "kv.get"),
+    (r"\b(?:host::|host_|host\.|Host\.)kv_?[Ss]et\b", "kv.set"),
+    (r"\b(?:host::|host_|host\.|Host\.)kv_?[Dd]elete\b", "kv.delete"),
+    (r"\b(?:host::|host_|host\.|Host\.)kv_?[Hh]as\b", "kv.has"),
+    (r"\b(?:host::|host_|host\.|Host\.)http_?[Rr]equest\b", "http.request"),
+    (r"\b(?:host::|host_|host\.|Host\.)log\b", "platform.log"),
+    (r"\bkv_get\b", "kv.get"),
+    (r"\bkv_set\b", "kv.set"),
+    (r"\bfs_read_text\b", "fs.readText"),
+    (r"\bfs_write_text\b", "fs.writeText"),
+    (r"\benv_get\b", "env.get"),
+)
+
+
+def _canonicalize_harness_calls(text: str) -> str:
+    s = str(text or "")
+    for pat, repl in _HARNESS_CALL_REWRITES:
+        s = re.sub(pat, repl, s)
+    return s
+
+
+def clean_pseudocode_plan(pseudocode: str, *, max_chars: int = 3500) -> str:
+    """Strip harness/type boilerplate (`__loadMod`, TS `as ...` casts, C/C++/Java types) into clean algorithmic pseudocode."""
+    cleaned_lines: list[str] = []
+    for raw in str(pseudocode or "").splitlines():
+        if not raw.strip():
+            continue
+        indent = raw[: len(raw) - len(raw.lstrip(" "))]
+        body = raw.strip()
+
+        # Drop pure harness / C buffer-declaration boilerplate
+        if "__loadMod(" in body or "__harvestTarget" in body:
+            continue
+        if re.match(r"^(?:DO|SET)\s+(?:const\s+)?(?:char|unsigned\s+char|struct\s+\w+|int|size_t|uint\d+_t)\s+\*?\w+\s*(?:\[[^\]]*\])?(?:\s*,\s*\*?\w+\s*(?:\[[^\]]*\])?)*$", body):
+            continue
+        if re.match(r"^public\s+class\s+\w+\s*:$", body):
+            continue
+
+        body = _canonicalize_harness_calls(body)
+
+        # Clean TypeScript type casts (`as unknown as ...`, `as Record<...>`, `as Array<...>`, `as string`, etc.)
+        body = re.sub(r"\s+as\s+unknown\s+as\s+[A-Za-z_][\w<>,\s\[\]\|\&\.\?]*", "", body)
+        body = re.sub(r"\s+as\s+(?:Record|Array|Readonly|Partial|SpecsOutput|ValidatorSpec|Map|Set|Promise)<[^>]+>", "", body)
+        body = re.sub(r"\s+as\s+(?:string|number|boolean|any|unknown|const|object|never)\b", "", body)
+
+        # Clean C++/Java/Rust type noise in SET / DO / PROCEDURE
+        body = re.sub(r"\bstd::(?:string|vector|map|unordered_map|optional|size_t)\b", "", body)
+        body = re.sub(r"\bstd::cout\s*<<\s*", "PRINT ", body)
+        body = re.sub(r"\bstd::cerr\s*<<\s*", "PRINT_ERR ", body)
+        body = re.sub(r"\bstd::endl\b", "", body)
+        if body.startswith(("PRINT ", "PRINT_ERR ", "DO PRINT ")):
+            body = re.sub(r"\s*<<\s*", " + ", body)
+        body = re.sub(r"\b([A-Za-z_]\w*)::([A-Za-z_]\w*)", r"\1.\2", body)
+        body = re.sub(r"\bSystem\.out\.println\((.*)\)$", r"PRINT \1", body)
+        body = re.sub(r"\bprintln!\((.*)\)$", r"PRINT \1", body)
+        body = re.sub(r"\.value_or\(([^)]*)\)", r" or \1", body)
+        body = re.sub(r"\b(SET|DO)\s+(?:const\s+)?(?:auto|size_t|int|long|double|float|bool|char\s*\*|char|String|JSONArray|JSONObject|var|let\s+mut|let|final\s+\w+)\s+(\w+)\s*\[\s*\d+\s*\]", r"\1 \2", body)
+        body = re.sub(r"\b(SET|DO)\s+(?:const\s+)?(?:auto|size_t|int|long|double|float|bool|char\s*\*|String|JSONArray|JSONObject|var|let\s+mut|let|final\s+\w+)\s+", r"\1 ", body)
+        body = re.sub(r"\bFOR\s+(?:size_t|int|long|let|var|auto)\s+", "FOR ", body)
+        body = re.sub(r"\bPROCEDURE\s+main\((?:void|String\[\]\s+args|int\s+argc,\s*char\s*\*\*argv)\):", "PROCEDURE main():", body)
+        body = re.sub(r"^DO\s+(fs\.\w+|kv\.\w+|env\.\w+|http\.\w+|platform\.\w+)\(", r"CALL \1(", body)
+        body = re.sub(r"^DO\s+PRINT\b", "PRINT", body)
+        body = re.sub(r"^SET\s+(\w+)\s*=\s*(fs\.\w+|kv\.\w+|env\.\w+|http\.\w+|platform\.\w+)\(", r"SET \1 = CALL \2(", body)
+        body = re.sub(r",\s*sizeof\([^)]*\)\s*(?=\))", "", body)
+        body = re.sub(r"\s{2,}", " ", body).strip()
+
+        if body:
+            cleaned_lines.append(indent + body)
+
+    result = "\n".join(cleaned_lines).strip()
+    if len(result) > max_chars:
+        result = result[: max_chars - 24].rstrip() + "\n... (plan truncated)"
+    return result
+
+
 def source_to_pseudocode(
     source_or_files: str | Mapping[str, Any],
     *,
@@ -648,10 +732,12 @@ def source_to_pseudocode(
         source = str(source_or_files or "")
     lang = str(language or "js").strip().lower()
     if lang in ("py", "python"):
-        return python_ast_to_pseudocode(source, entry=entry, declared_tools=declared_tools, max_chars=max_chars)
-    if lang in ("js", "javascript", "ts", "typescript", "jsx", "tsx"):
-        return js_ts_ast_to_pseudocode(source, language=lang, entry=entry, declared_tools=declared_tools, max_chars=max_chars)
-    return polyglot_to_pseudocode(source, language=lang, entry=entry, declared_tools=declared_tools, max_chars=max_chars)
+        raw = python_ast_to_pseudocode(source, entry=entry, declared_tools=declared_tools, max_chars=max_chars)
+    elif lang in ("js", "javascript", "ts", "typescript", "jsx", "tsx"):
+        raw = js_ts_ast_to_pseudocode(source, language=lang, entry=entry, declared_tools=declared_tools, max_chars=max_chars)
+    else:
+        raw = polyglot_to_pseudocode(source, language=lang, entry=entry, declared_tools=declared_tools, max_chars=max_chars)
+    return clean_pseudocode_plan(raw, max_chars=max_chars)
 
 
 # ---------------------------------------------------------------------------
@@ -828,98 +914,52 @@ def _extract_entry_signature_and_literals(source: str, language: str, entry: str
     }
 
 
-def _pseudocode_to_nl_prose(pseudocode: str, max_steps: int = 24) -> list[str]:
-    """Convert structured pseudocode steps into plain natural-language behavioral prose (no raw code)."""
-    prose_steps: list[str] = []
-    for raw_line in str(pseudocode or "").splitlines():
-        if len(prose_steps) >= max_steps:
+def _pseudocode_to_nl_prose(pseudocode: str, max_steps: int = 12) -> list[str]:
+    """High-level fallback summary of external operations and error/return behavior (NO raw code syntax)."""
+    cleaned_pc = clean_pseudocode_plan(pseudocode)
+    summary_points: list[str] = []
+    seen: set[str] = set()
+    for raw_line in cleaned_pc.splitlines():
+        if len(summary_points) >= max_steps:
             break
         line = raw_line.strip()
-        if not line or line.startswith("..."):
+        if not line:
             continue
-        indent_level = (len(raw_line) - len(raw_line.lstrip(" "))) // 2
-        prefix = "  " * min(indent_level, 3) + "- "
-        # Translate keywords into natural language behavioral rules without raw code syntax
-        if line.startswith(("ASYNC PROCEDURE ", "PROCEDURE ")):
-            sig = re.sub(r"^(?:ASYNC\s+)?PROCEDURE\s+", "", line).rstrip(":")
-            name = sig.split("(")[0].strip()
-            prose_steps.append(f"{prefix}Define the behavior of routine `{name}`.")
-        elif line.startswith("CLASS "):
-            cname = line[6:].split("(")[0].rstrip(":").strip()
-            prose_steps.append(f"{prefix}Use domain structure `{cname}`.")
-        elif line.startswith(("ASYNC METHOD ", "METHOD ")):
-            sig = re.sub(r"^(?:ASYNC\s+)?METHOD\s+", "", line).rstrip(":")
-            name = sig.split("(")[0].strip()
-            prose_steps.append(f"{prefix}Operation `{name}` handles its state transition.")
-        elif line.startswith("IF "):
-            cond = line[3:].rstrip(":").strip()
-            cond = _scrub_syntax_tokens(cond)
-            prose_steps.append(f"{prefix}When {cond}, perform the following branch:")
-        elif line.startswith("ELIF "):
-            cond = line[5:].rstrip(":").strip()
-            cond = _scrub_syntax_tokens(cond)
-            prose_steps.append(f"{prefix}Otherwise, when {cond}:")
-        elif line == "ELSE:":
-            prose_steps.append(f"{prefix}Otherwise:")
-        elif line.startswith(("ASYNC FOR ", "FOR ")):
-            loop = re.sub(r"^(?:ASYNC\s+)?FOR\s+", "", line).rstrip(":").strip()
-            loop = _scrub_syntax_tokens(loop)
-            prose_steps.append(f"{prefix}Iterate over {loop}:")
-        elif line.startswith("WHILE "):
-            cond = _scrub_syntax_tokens(line[6:].rstrip(":").strip())
-            prose_steps.append(f"{prefix}Repeat while {cond}:")
-        elif line.startswith("TRY:"):
-            prose_steps.append(f"{prefix}Attempt the guarded operation:")
-        elif line.startswith("CATCH"):
-            clause = _scrub_syntax_tokens(line[5:].rstrip(":").strip())
-            prose_steps.append(f"{prefix}If an error occurs ({clause or 'exception'}), handle it:")
-        elif line.startswith("CALL "):
-            call = _scrub_syntax_tokens(line[5:].strip())
-            prose_steps.append(f"{prefix}Invoke external operation {call}.")
-        elif line.startswith("SET ") and "= CALL " in line:
-            lhs, rhs = line[4:].split("= CALL ", 1)
-            prose_steps.append(
-                f"{prefix}Store the result of external call {_scrub_syntax_tokens(rhs)} in `{lhs.strip()}`."
-            )
-        elif line.startswith("SET "):
-            lhs, _, rhs = line[4:].partition("=")
-            prose_steps.append(f"{prefix}Compute `{lhs.strip()}` from {_scrub_syntax_tokens(rhs)}.")
-        elif line.startswith("UPDATE "):
-            prose_steps.append(f"{prefix}Update state: {_scrub_syntax_tokens(line[7:].strip())}.")
-        elif line.startswith("RETURN "):
-            prose_steps.append(f"{prefix}Return {_scrub_syntax_tokens(line[7:].strip())}.")
-        elif line == "RETURN":
-            prose_steps.append(f"{prefix}Return immediately.")
+        m_call = re.search(r"\b(fs\.\w+|kv\.\w+|env\.\w+|http\.\w+|platform\.\w+|browser\.\w+|dom\.\w+|db\.\w+|sql\.\w+)\b", line)
+        if m_call:
+            op = m_call.group(1)
+            lits = re.findall(r"['\"]([^'\"]{1,80})['\"]", line)
+            detail = f" targeting {', '.join(f'`{x}`' for x in lits[:3])}" if lits else ""
+            bullet = f"- Invoke `{op}`{detail} in the required causal sequence."
+            if bullet not in seen:
+                seen.add(bullet)
+                summary_points.append(bullet)
         elif line.startswith(("RAISE ", "THROW ")):
-            prose_steps.append(f"{prefix}Raise error: {_scrub_syntax_tokens(line.split(' ', 1)[1].strip())}.")
-    return prose_steps
-
-
-def _scrub_syntax_tokens(text: str) -> str:
-    """Rewrite code-like punctuation into plain English prose to avoid source-code leakage."""
-    s = str(text or "").strip()
-    s = s.replace("===", " equals ").replace("!==", " does not equal ")
-    s = s.replace("==", " equals ").replace("!=", " does not equal ")
-    s = s.replace("&&", " and ").replace("||", " or ")
-    s = s.replace("=>", " maps to ").replace("->", " to ")
-    s = s.replace(";", "")
-    s = re.sub(r"\s+", " ", s).strip()
-    return _compact_inline(s, 110)
+            lits = re.findall(r"['\"]([^'\"]{1,80})['\"]", line)
+            msg = f" with message `{lits[0]}`" if lits else ""
+            bullet = f"- Validate preconditions and raise an appropriate error{msg} when invalid."
+            if bullet not in seen:
+                seen.add(bullet)
+                summary_points.append(bullet)
+    if not summary_points:
+        summary_points.append("- Process the supplied inputs according to the documented contract and return the exact semantic result.")
+    return summary_points
 
 
 def _scrub_code_from_spec(spec_text: str, source_text: str) -> str:
-    """Remove any accidentally introduced code fences or verbatim multi-line code blocks."""
-    # Remove any fenced code blocks
-    cleaned = re.sub(r"```[a-zA-Z0-9_+-]*\n[\s\S]*?```", "", spec_text)
+    """Clean fenced code blocks, harness call names, and raw declarations from a candidate NL spec."""
+    cleaned = re.sub(r"```[a-zA-Z0-9_+-]*\n[\s\S]*?```", "", str(spec_text or ""))
+    # Strip any accidentally leaked special tokens
+    cleaned = re.sub(r"<\|[a-z_]+\|>", "", cleaned)
+    cleaned = _canonicalize_harness_calls(cleaned)
     source_lines = {
-        ln.strip() for ln in str(source_text or "").splitlines()
+        ln.strip() for ln in _strip_doc_comments_from_source(source_text).splitlines()
         if len(ln.strip()) >= 40
     }
     out_lines: list[str] = []
     for ln in cleaned.splitlines():
         stripped = ln.strip()
-        # Reject raw def/function/class/fn declarations
-        if re.match(r"^(?:async\s+)?(?:def|function|fn|class|export\s+function|public\s+static)\s+\w+\s*[\(\{]", stripped):
+        if re.match(r"^(?:async\s+)?(?:def|function|fn|class|export\s+function|public\s+static|public\s+class)\s+\w+\s*[\(\{]", stripped):
             continue
         if stripped in source_lines and any(tok in stripped for tok in ("{", "}", "=>", ";", "def ", "function ")):
             continue
@@ -929,6 +969,18 @@ def _scrub_code_from_spec(spec_text: str, source_text: str) -> str:
     return result
 
 
+def _read_tinker_api_key() -> str | None:
+    env_key = os.environ.get("TINKER_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    key_path = Path.home() / "tinker"
+    if key_path.is_file():
+        key = key_path.read_text(encoding="utf-8").strip()
+        if key:
+            return key
+    return None
+
+
 def extract_nl_spec_deterministic(
     task: Mapping[str, Any],
     declared_tools: Sequence[Mapping[str, Any]] | Sequence[str],
@@ -936,10 +988,10 @@ def extract_nl_spec_deterministic(
     language: str | None = None,
     pseudocode: str | None = None,
 ) -> str:
-    """Deterministically build a credible Natural Language Task Specification from source + tools ONLY.
+    """Clean fallback Natural Language Task Specification from source + docstrings + tools ONLY.
 
     HARD ANTI-CHEAT: NEVER reads `args`, `argv`, `stdin`, `initialWorld`, `expectedFinalWorld`,
-    `fixture`, or `outcome`. Two tasks sharing `(family, sourceHash)` produce the byte-identical spec.
+    `fixture`, or `outcome`. Never emits raw TypeScript/C/C++/Java syntax or robotic AST dumps.
     """
     lang = language or normalize_language(task)
     source = extract_source_text(task)
@@ -969,19 +1021,18 @@ def extract_nl_spec_deterministic(
         pseudocode = source_to_pseudocode(source, language=lang, entry=entry, declared_tools=tool_names, max_chars=2400)
 
     sections: list[str] = []
+    origin_hint = f" from open-source project `{repo}`" if repo else ""
     if exec_kind == "cli":
-        origin_hint = f" from open-source project `{repo}`" if repo else ""
         sections.append(
-            f"Execute the command-line task `{entry}`{origin_hint} (originally implemented in {lang.upper()}) "
-            "and produce the exact exit code, standard output, standard error, and required side effects."
+            f"Execute the command-line task `{entry}`{origin_hint}, perform all required external side effects "
+            "in causal order, and emit the exact exit code, standard output, and standard error."
         )
     else:
         param_desc = ", ".join(f"`{p}`" for p in sig_info["params"]) if sig_info["params"] else "the supplied positional arguments"
-        origin_hint = f" from open-source project `{repo}`" if repo else ""
         sections.append(
-            f"Execute the behavior of `{entry}`{origin_hint} (originally implemented in {lang.upper()}) "
-            f"taking parameters ({param_desc}), performing all required external side effects in causal order, "
-            "and returning the exact semantic result (or raising the exact error)."
+            f"Execute the behavior of `{entry}`{origin_hint} with parameters ({param_desc}), perform all "
+            "required external side effects in causal order, and return the exact semantic result "
+            "(or raise the exact error)."
         )
 
     if docstrings:
@@ -997,74 +1048,106 @@ def extract_nl_spec_deterministic(
 
     resource_notes: list[str] = []
     if sig_info["env_keys"]:
-        resource_notes.append("- Environment keys referenced: " + ", ".join(f"`{k}`" for k in sig_info["env_keys"]))
+        resource_notes.append("- Environment variables: " + ", ".join(f"`{k}`" for k in sig_info["env_keys"]))
     if sig_info["paths"]:
-        resource_notes.append("- Filesystem paths referenced: " + ", ".join(f"`{p}`" for p in sig_info["paths"]))
+        resource_notes.append("- Filesystem paths: " + ", ".join(f"`{p}`" for p in sig_info["paths"]))
     if sig_info["kv_keys"]:
-        resource_notes.append("- Key-value store keys referenced: " + ", ".join(f"`{k}`" for k in sig_info["kv_keys"]))
+        resource_notes.append("- Key-value store keys: " + ", ".join(f"`{k}`" for k in sig_info["kv_keys"]))
     if sig_info["urls"]:
-        resource_notes.append("- HTTP endpoints referenced: " + ", ".join(f"`{u}`" for u in sig_info["urls"]))
+        resource_notes.append("- HTTP endpoints: " + ", ".join(f"`{u}`" for u in sig_info["urls"]))
     if sig_info["error_types"]:
-        resource_notes.append("- Error types that may be thrown: " + ", ".join(f"`{e}`" for e in sig_info["error_types"]))
+        resource_notes.append("- Error types that may be raised: " + ", ".join(f"`{e}`" for e in sig_info["error_types"]))
     if resource_notes:
-        sections.append("#### Contract Details & Resources\n" + "\n".join(resource_notes))
+        sections.append("#### Resources & Error Contracts\n" + "\n".join(resource_notes))
 
-    nl_steps = _pseudocode_to_nl_prose(pseudocode, max_steps=20)
+    nl_steps = _pseudocode_to_nl_prose(pseudocode, max_steps=12)
     if nl_steps:
-        sections.append("#### Behavioral Requirements\n" + "\n".join(nl_steps))
+        sections.append("#### Behavioral Summary\n" + "\n".join(nl_steps))
 
     raw_spec = "\n\n".join(sections)
     return _scrub_code_from_spec(raw_spec, source)
 
 
-def _read_tinker_api_key() -> str | None:
-    env_key = os.environ.get("TINKER_API_KEY", "").strip()
-    if env_key:
-        return env_key
-    key_path = Path.home() / "tinker"
-    if key_path.is_file():
-        key = key_path.read_text(encoding="utf-8").strip()
-        if key:
-            return key
-    return None
+DISTILL_SYSTEM_PROMPT = (
+    "You are a senior software architect writing a crisp, self-contained Natural Language Task Specification "
+    "(like an engineering ticket) so an autonomous execution agent can execute the task accurately WITHOUT "
+    "ever seeing the source code.\n\n"
+    "Rules you MUST obey strictly:\n"
+    "1. Base the specification ONLY on the provided source code, upstream docstrings, and declared tools. "
+    "NEVER invent sample test inputs or fabricate concrete fixture answers.\n"
+    "2. Make the task 100% unambiguously solvable from the specification alone:\n"
+    "   - Concise 1-2 sentence Goal.\n"
+    "   - Inputs: explain every parameter or CLI argument in plain English.\n"
+    "   - External Operations & Contracts: specify EVERY required external tool call using ONLY the canonical "
+    "declared tool names (`fs.readText`, `fs.writeText`, `env.get`, `kv.get`, `kv.set`, `http.request`, "
+    "`platform.log`, etc.), in causal order, including exact constant file paths, env var names, KV key "
+    "templates/prefixes, HTTP URLs/methods/headers/JSON body fields, and log message formats.\n"
+    "   - Business Logic, Parsing & Edge Cases: clear prose bullet points covering every branch, default value, "
+    "fallback, sorting/formatting rule, truncation/substring length, and exact error/exception names and messages.\n"
+    "   - Output / Completion Contract: exact return value structure (JSON keys, types, ordering) or CLI "
+    "exit code / stdout / stderr format.\n"
+    "3. ZERO raw source code or language-specific syntax:\n"
+    "   - NO fenced code blocks (no triple backticks) and NO function/class definitions.\n"
+    "   - NO TypeScript type casts or generics (`as unknown as`, `Record<...>`, `keyof`, `SpecsOutput<...>`).\n"
+    "   - NO C/C++/Java/Rust low-level syntax (`size_t`, `std::`, `host::`, `char *`, `sizeof`, `value_or`, "
+    "`struct `, `uint32_t`, `String[] args`, `public class`, `===`, `!==`).\n"
+    "   - NO internal harness helper names (`__loadMod`, `__harvestTarget`, `host_fs_*`, `host.fs_*`, `Host.*`).\n"
+    "   - NO robotic line-by-line AST dumps (`Compute x from ...`).\n"
+    "4. Keep the specification tight and well-structured (150-450 words, plain markdown headings & bullet points)."
+)
 
 
-def _default_inkling_sampler(prompt: str, *, model: str = DEFAULT_DISTILL_MODEL) -> str:
+_SHARED_INKLING_ADAPTER: Any = None
+_SHARED_INKLING_LOCK = None
+
+
+def get_shared_inkling_adapter(model: str = DEFAULT_DISTILL_MODEL) -> Any:
+    """Return a lazily initialized, thread-safe shared TinkerAdapter for Inkling-2-Mini distillation."""
+    global _SHARED_INKLING_ADAPTER, _SHARED_INKLING_LOCK
+    import threading
+    if _SHARED_INKLING_LOCK is None:
+        _SHARED_INKLING_LOCK = threading.Lock()
+    with _SHARED_INKLING_LOCK:
+        if _SHARED_INKLING_ADAPTER is None or getattr(_SHARED_INKLING_ADAPTER, "model", None) != model:
+            api_key = _read_tinker_api_key()
+            if not api_key:
+                raise RuntimeError("TINKER_API_KEY not found in environment or ~/tinker")
+            os.environ["TINKER_API_KEY"] = api_key
+            from .adapter import TinkerAdapter
+            adapter = TinkerAdapter({
+                "model": model,
+                "effort": 0.25,
+                "max_tokens": 1536,
+                "temperature": 0.2,
+            })
+            adapter.create_sampling_client()
+            _SHARED_INKLING_ADAPTER = adapter
+        return _SHARED_INKLING_ADAPTER
+
+
+def _default_inkling_sampler(
+    prompt: str,
+    *,
+    model: str = DEFAULT_DISTILL_MODEL,
+    adapter: Any = None,
+    seed: int = 17,
+) -> str:
     """Sample a concise NL behavioral spec from `thinkingmachines/Inkling-2-Mini:peft:65536:free`.
 
     Never prints or logs API keys. Raises RuntimeError if Tinker SDK or API key is unavailable.
     """
-    api_key = _read_tinker_api_key()
-    if not api_key:
-        raise RuntimeError("TINKER_API_KEY not found in environment or ~/tinker")
-    os.environ["TINKER_API_KEY"] = api_key
-    import tinker  # type: ignore[import-not-found]
-
-    service_client = tinker.ServiceClient()
-    client = service_client.create_sampling_client(base_model=model)
-    renderer = client.get_tokenizer() if hasattr(client, "get_tokenizer") else None
-    # Use Tinker SDK renderer if available via tinker_cookbook / service_client
-    from .adapter import TinkerAdapter
-
-    adapter = TinkerAdapter({"model": model, "effort": 0.0, "max_tokens": 1024, "temperature": 0.2})
-    sample = adapter.sample(
+    active_adapter = adapter or get_shared_inkling_adapter(model=model)
+    sample = active_adapter.sample(
         [
-            {
-                "role": "system",
-                "content": (
-                    "You write concise, self-contained natural-language software specifications. "
-                    "NEVER include raw source code, fenced code blocks, or function definitions. "
-                    "Describe exact external tool calls, constant keys/paths/URLs, branching rules, "
-                    "error conditions, and output shapes in clear prose so an engineer can execute the task "
-                    "from the specification alone."
-                ),
-            },
+            {"role": "system", "content": DISTILL_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
-        max_tokens=1024,
+        max_tokens=1536,
         temperature=0.2,
-        seed=17,
+        seed=seed,
     )
+    if not sample.get("complete", True):
+        return ""
     return str(sample.get("text") or "").strip()
 
 
@@ -1077,17 +1160,19 @@ def distill_nl_spec_with_inkling(
     language: str | None = None,
     pseudocode: str | None = None,
     sampler: Callable[[str], str] | None = None,
+    adapter: Any = None,
     cache: dict[str, dict[str, str]] | None = None,
     model: str = DEFAULT_DISTILL_MODEL,
+    max_attempts: int = 3,
 ) -> tuple[str, str]:
-    """Optional offline family-shared spec distiller using Inkling-2-Mini.
+    """Offline family-shared spec distiller using `thinkingmachines/Inkling-2-Mini:peft:65536:free`.
 
     HARD ANTI-CHEAT INVARIANT:
     - Keyed strictly by `(family, sourceHash)` so counterfactual variants share the byte-identical spec.
     - Receives ONLY source code + entry + declared tools + docstrings (NEVER `args`, `argv`,
       `stdin`, `initialWorld`, `fixture` responses, or execution outcomes).
-    - Output is audited by `audit_spec_no_source_leakage`; falls back to deterministic NL spec on
-      any error or leakage violation.
+    - Output is audited by `audit_spec_naturalness` (zero source leakage + zero code/harness syntax);
+      retries with violation feedback before falling back to deterministic NL spec.
     """
     lang = language or normalize_language(task)
     source = extract_source_text(task)
@@ -1097,47 +1182,75 @@ def distill_nl_spec_with_inkling(
 
     if cache is not None and cache_key in cache:
         cached = cache[cache_key]
-        return cached["spec"], cached.get("specSource", "cached")
+        cached_spec = str(cached.get("spec") or "")
+        if cached_spec and audit_spec_naturalness(cached_spec, source, language=lang)["passed"]:
+            return cached_spec, cached.get("specSource", "inkling-2-mini")
 
     # Build strict anti-cheat distillation input: ONLY source + entry + declared tools + docstrings.
-    tool_names: list[str] = []
+    tool_lines: list[str] = []
     for t in declared_tools or []:
         if isinstance(t, str) and t not in CODE_BROWSE_TOOLS:
-            tool_names.append(t)
+            tool_lines.append(f"- {t}")
         elif isinstance(t, Mapping):
             fn = t.get("function") if isinstance(t.get("function"), Mapping) else t
             name = str(fn.get("name") or "")
             if name and name not in CODE_BROWSE_TOOLS:
-                tool_names.append(name)
+                desc = _compact_inline(str(fn.get("description") or ""), 120)
+                tool_lines.append(f"- {name}: {desc}" if desc else f"- {name}")
 
-    entry = str(task.get("entry") or "main")
+    meta = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
+    entry = str(task.get("entry") or meta.get("upstreamSymbol") or "main")
+    exec_kind = str(task.get("executionKind") or "call").strip().lower()
+    repo = str(meta.get("repo") or meta.get("repository") or meta.get("package") or "").strip()
     docstrings = extract_real_docstrings(source, language=lang, entry=entry)
-    clipped_src = _clip_middle(source, 8000)
+    clipped_src = _clip_middle(source, 9000)
 
-    distill_prompt = (
-        f"Language: {lang}\n"
+    base_prompt = (
+        f"Source language (for your reading only; do NOT expose language-specific syntax in the spec): {lang}\n"
+        f"Execution kind: {exec_kind}\n"
         f"Entrypoint: {entry}\n"
-        f"Declared tools: {', '.join(tool_names) if tool_names else '(none)'}\n"
-        + (f"Existing docstrings:\n{chr(10).join(docstrings[:2])}\n\n" if docstrings else "\n")
-        + "Write a self-contained natural-language behavioral specification (prose & bullet points only; "
-        "NO fenced code blocks, NO raw source lines, NO function definitions) describing what this program "
-        "computes, exact constant paths/URLs/env/KV keys, branching & error rules, and return/CLI output shape:\n\n"
+        + (f"Upstream OSS project: {repo}\n" if repo else "")
+        + "Declared external tools available to the executor:\n"
+        + ("\n".join(tool_lines) if tool_lines else "- (none: pure computation)")
+        + "\n\n"
+        + (f"Upstream documentation:\n{chr(10).join(docstrings[:2])}\n\n" if docstrings else "")
+        + "Implementation to specify (write a clean, unambiguous Natural Language Task Specification "
+        "in plain English prose and bullets — NO code blocks, NO raw syntax, NO harness wrappers, "
+        "exact paths/keys/URLs/error messages/output schema):\n\n"
         + clipped_src
     )
 
     spec_text: str | None = None
     spec_source = "deterministic"
-    active_sampler = sampler or (lambda p: _default_inkling_sampler(p, model=model))
-    try:
-        candidate = str(active_sampler(distill_prompt) or "").strip()
-        if candidate and len(candidate) >= 40:
-            candidate = _scrub_code_from_spec(candidate, source)
-            audit = audit_spec_no_source_leakage(candidate, source, language=lang)
-            if audit["passed"] and len(candidate) >= 40:
+    last_violations: list[str] = []
+
+    for attempt in range(max(1, max_attempts)):
+        prompt = base_prompt
+        if last_violations:
+            prompt = (
+                base_prompt
+                + "\n\nCRITICAL CORRECTION: Your previous draft failed our natural-language audit with: "
+                + ", ".join(last_violations[:6])
+                + ". Rewrite cleanly in plain English without any of those code/type/harness tokens or code fences."
+            )
+        try:
+            if sampler is not None:
+                raw_out = str(sampler(prompt) or "").strip()
+            else:
+                raw_out = _default_inkling_sampler(
+                    prompt, model=model, adapter=adapter, seed=17 + attempt * 101
+                )
+            candidate = _scrub_code_from_spec(raw_out, source)
+            audit = audit_spec_naturalness(candidate, source, language=lang)
+            if audit["passed"]:
                 spec_text = candidate
                 spec_source = "inkling-2-mini"
-    except Exception:
-        spec_text = None
+                break
+            last_violations = list(audit["violations"])
+        except Exception:
+            if sampler is not None:
+                break
+            continue
 
     if not spec_text:
         spec_text = extract_nl_spec_deterministic(task, declared_tools, language=lang, pseudocode=pseudocode)
@@ -1207,6 +1320,63 @@ def audit_spec_no_source_leakage(
     return {"passed": len(violations) == 0, "violations": violations}
 
 
+_NATURALNESS_FORBIDDEN_PATTERNS: tuple[tuple[str, str], ...] = (
+    # TypeScript type casts & generic syntax
+    ("ts_cast_unknown", r"\bas\s+unknown\s+as\b"),
+    ("ts_generic_type", r"\b(?:Record|SpecsOutput|ValidatorSpec|Readonly|Partial)<[^>]+>"),
+    ("ts_keyof", r"\bkeyof\s+[A-Za-z_]\w*"),
+    # C/C++/Rust/Java raw low-level syntax
+    ("c_size_t", r"\bsize_t\b"),
+    ("cpp_std_namespace", r"\bstd::"),
+    ("cpp_host_namespace", r"\bhost::"),
+    ("c_fixed_int_type", r"\bu?int(?:8|16|32|64)_t\b"),
+    ("c_const_char_ptr", r"\bconst\s+char\s*\*"),
+    ("c_char_array_decl", r"\bchar\s+\w+\s*\[\s*\d+\s*\]"),
+    ("c_sizeof", r"\bsizeof\s*\("),
+    ("cpp_value_or", r"\.value_or\s*\("),
+    ("c_struct_decl", r"\bstruct\s+[a-zA-Z_]\w*\s+\w+"),
+    ("cpp_auto_decl", r"\bauto\s+\w+\s*="),
+    ("java_public_class", r"\bpublic\s+class\b"),
+    ("java_main_args", r"\bString\s*\[\s*\]\s*args\b"),
+    # Internal harness wrapper symbols
+    ("harness_loadmod", r"\b__loadMod\b"),
+    ("harness_harvest_target", r"\b__harvestTarget\b"),
+    ("harness_host_underscore", r"\bhost_(?:fs|kv|env|http|log)_\w+\b"),
+    ("harness_host_dot", r"\bhost\.(?:fs_|kv_|env_|http_)\w+\b"),
+    ("harness_java_host", r"\bHost\.(?:fs|kv|env|http|log)\w*\b"),
+    # Robotic AST paraphrase dumps & raw strict-equality operators
+    ("ast_dump_compute", r"Compute\s+`[^`]+`\s+from\s+"),
+    ("ast_dump_routine", r"Define the behavior of routine\s+`"),
+    ("ast_dump_store_call", r"Store the result of external call\s+"),
+    ("raw_strict_eq", r"===|!=="),
+    # Leaked special tokens
+    ("leaked_special_token", r"<\|(?:content_thinking|message_model|end_message)\|>"),
+)
+
+
+def audit_spec_naturalness(
+    spec_body: str,
+    source_text: str = "",
+    *,
+    language: str = "",
+) -> dict[str, Any]:
+    """Automated NL-Spec Naturalness & No-Code-Syntax Audit.
+
+    Checks both zero source-code leakage AND absence of raw TypeScript/C/C++/Java/Rust
+    type syntax, internal harness wrappers (`__loadMod`, `host::`, `Host.`), and robotic
+    AST variable-assignment dumps.
+    """
+    text = str(spec_body or "").strip()
+    leak = audit_spec_no_source_leakage(text, source_text, language=language)
+    violations: list[str] = list(leak["violations"])
+    if len(text) < 50:
+        violations.append("spec_too_short")
+    for label, pattern in _NATURALNESS_FORBIDDEN_PATTERNS:
+        if re.search(pattern, text):
+            violations.append(label)
+    return {"passed": len(violations) == 0, "violations": violations}
+
+
 def extract_spec_body_from_user_message(user_content: str) -> str:
     """Extract the `### Task Specification` body from a `spec_to_exec` user message."""
     text = str(user_content or "")
@@ -1231,6 +1401,7 @@ def audit_family_spec_invariance(rows: Sequence[Mapping[str, Any]]) -> dict[str,
     by_family: dict[str, set[str]] = {}
     by_source_hash: dict[str, set[str]] = {}
     leakage_failures: list[dict[str, Any]] = []
+    naturalness_failures: list[dict[str, Any]] = []
     tool_violations: list[str] = []
 
     for row in rows:
@@ -1249,14 +1420,18 @@ def audit_family_spec_invariance(rows: Sequence[Mapping[str, Any]]) -> dict[str,
 
         # Check zero source code leakage in entire student prompt
         source_text = extract_source_text(row.get("task") or {})
+        lang = normalize_language(row)
         student_text = "\n\n".join(
             str(m.get("content") or "")
             for m in prefix
             if m.get("role") in ("system", "user")
         )
-        leak = audit_spec_no_source_leakage(student_text, source_text, language=normalize_language(row))
+        leak = audit_spec_no_source_leakage(student_text, source_text, language=lang)
         if not leak["passed"]:
             leakage_failures.append({"id": row_id, "violations": leak["violations"]})
+        nat = audit_spec_naturalness(spec_body, source_text, language=lang)
+        if not nat["passed"]:
+            naturalness_failures.append({"id": row_id, "violations": nat["violations"]})
 
         # Check zero code-browsing tools declared
         for m in prefix:
@@ -1277,6 +1452,7 @@ def audit_family_spec_invariance(rows: Sequence[Mapping[str, Any]]) -> dict[str,
         len(family_mismatches) == 0
         and len(source_hash_mismatches) == 0
         and len(leakage_failures) == 0
+        and len(naturalness_failures) == 0
         and len(tool_violations) == 0
     )
     return {
@@ -1288,6 +1464,8 @@ def audit_family_spec_invariance(rows: Sequence[Mapping[str, Any]]) -> dict[str,
         "source_hash_spec_mismatches": source_hash_mismatches,
         "leakage_failures": leakage_failures[:20],
         "leakage_failure_count": len(leakage_failures),
+        "naturalness_failures": naturalness_failures[:20],
+        "naturalness_failure_count": len(naturalness_failures),
         "code_tool_violations": tool_violations[:20],
     }
 
@@ -1622,6 +1800,8 @@ def build_spec_to_exec_row(
             declared_tools=filtered_tool_names,
             max_chars=max_pseudocode_chars,
         )
+    else:
+        pseudocode = clean_pseudocode_plan(pseudocode, max_chars=max_pseudocode_chars)
     if spec_body is None:
         spec_body = extract_nl_spec_deterministic(
             orig_task,
@@ -1632,12 +1812,13 @@ def build_spec_to_exec_row(
 
     prompt_prefix = build_spec_to_exec_prompt_messages(spec_body, orig_task, filtered_tools)
 
-    # Audit zero source-code leakage on student prompt!
+    # Audit zero source-code leakage AND NL naturalness on student prompt!
     student_prompt_text = "\n\n".join(
         str(m.get("content") or "") for m in prompt_prefix if m.get("role") in ("system", "user")
     )
     leak_audit = audit_spec_no_source_leakage(student_prompt_text, source_text, language=lang)
-    if not leak_audit["passed"]:
+    nat_audit = audit_spec_naturalness(spec_body, source_text, language=lang)
+    if not leak_audit["passed"] or not nat_audit["passed"]:
         return None
 
     # Walk original conversation after initial prompt, stripping code-browsing turns cleanly.
