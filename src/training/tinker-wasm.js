@@ -1096,26 +1096,23 @@ function tokenizeCompactExpr(src) {
     if (/\s/.test(src[i])) { i++; continue; }
     // Multi-char operators first
     const rest = src.slice(i);
-    const opMatch = rest.match(/^(<=64s|<=64u|>=64s|>=64u|>>64s|>>64u|<<64|==64|!=64|<64s|<64u|>64s|>64u|\/64s|\/64u|%64s|%64u|\+64|-64|\*64|&64|\|64|\^64|<=f32|>=f32|==f32|!=f32|<f32|>f32|\+f32|-f32|\*f32|\/f32|<=f64|>=f64|==f64|!=f64|<f64|>f64|\+f64|-f64|\*f64|\/f64|<=s|<=u|>=s|>=u|>>s|>>u|<<|==|!=|<s|<u|>s|>u|\/s|\/u|%s|%u)/);
+    // Disambiguate unary negative number literal (-64, -123, -0.0f64, -inff64) BEFORE binary operators
+    // so `-64` in `p2 + -64` is never mislexed as binary i64.sub (`-64`).
+    const prev = tokens[tokens.length - 1];
+    const isUnaryPos = !prev || prev.kind === 'op' || prev.kind === '(' || prev.kind === '[' || prev.kind === ',';
+    if (isUnaryPos && src[i] === '-') {
+      const numMatch = rest.match(/^-(?:inf(?:f32|f64)|nan(?:f32|f64)|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:f32|f64|L)?)/);
+      if (numMatch) { tokens.push({kind: 'lit', text: numMatch[0]}); i += numMatch[0].length; continue; }
+    }
+    // Note: i64 arithmetic operators (+64, -64, *64, &64, |64, ^64) are always followed by whitespace in compact-ir;
+    // guarding with `(?!])` avoids mislexing memory offsets like `m.i32[L2+64]` as binary `+64`.
+    const opMatch = rest.match(/^(<=64s|<=64u|>=64s|>=64u|>>64s|>>64u|<<64|==64|!=64|<64s|<64u|>64s|>64u|\/64s|\/64u|%64s|%64u|(?:\+64|-64|\*64|&64|\|64|\^64)(?!])|<=f32|>=f32|==f32|!=f32|<f32|>f32|\+f32|-f32|\*f32|\/f32|<=f64|>=f64|==f64|!=f64|<f64|>f64|\+f64|-f64|\*f64|\/f64|<=s|<=u|>=s|>=u|>>s|>>u|<<|==|!=|<s|<u|>s|>u|\/s|\/u|%s|%u)/);
     if (opMatch) {
-      // Disambiguate unary negative number literal (-123, -0.0f64, -inf64) from binary minus
-      const prev = tokens[tokens.length - 1];
-      const isUnaryPos = !prev || prev.kind === 'op' || prev.kind === '(' || prev.kind === '[' || prev.kind === ',';
-      if (isUnaryPos && opMatch[1] === '-') {
-        const numMatch = rest.match(/^-(?:inf(?:f32|f64)|nan(?:f32|f64)|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:f32|f64|L)?)/);
-        if (numMatch) { tokens.push({kind: 'lit', text: numMatch[0]}); i += numMatch[0].length; continue; }
-      }
       tokens.push({kind: 'op', text: opMatch[1]});
       i += opMatch[1].length;
       continue;
     }
     if ('+-*&|^'.includes(src[i])) {
-      const prev = tokens[tokens.length - 1];
-      const isUnaryPos = !prev || prev.kind === 'op' || prev.kind === '(' || prev.kind === '[' || prev.kind === ',';
-      if (src[i] === '-' && isUnaryPos) {
-        const numMatch = rest.match(/^-(?:inf(?:f32|f64)|nan(?:f32|f64)|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:f32|f64|L)?)/);
-        if (numMatch) { tokens.push({kind: 'lit', text: numMatch[0]}); i += numMatch[0].length; continue; }
-      }
       tokens.push({kind: 'op', text: src[i]});
       i++;
       continue;

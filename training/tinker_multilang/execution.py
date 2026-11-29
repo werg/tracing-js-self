@@ -66,6 +66,7 @@ from .tracers import (
     PERL_TRACE_MODULE,
     RUST_TRACE_MODULE,
     TCL_TRACE_MODULE,
+    ZIG_TRACE_HELPER,
     extract_jq_trace_and_stderr,
     instrument_awk_source,
     instrument_c_source,
@@ -73,11 +74,12 @@ from .tracers import (
     instrument_java_source,
     instrument_jq_source,
     instrument_rust_source,
+    instrument_zig_source,
     parse_bash_raw_trace_to_jsonl,
     parse_trace_turns,
 )
 
-MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq")
+MULTILANG_LANGUAGES = ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig")
 TINKER_MULTILANG_EXECUTION_SCHEMA = "readable-multilang-execution/1"
 
 _LANG_LABELS = {
@@ -91,6 +93,7 @@ _LANG_LABELS = {
     "awk": "AWK",
     "lua": "Lua",
     "jq": "jq",
+    "zig": "Zig",
 }
 _LANG_FENCES = {
     "java": "java",
@@ -103,6 +106,7 @@ _LANG_FENCES = {
     "awk": "awk",
     "lua": "lua",
     "jq": "jq",
+    "zig": "zig",
 }
 
 
@@ -208,6 +212,16 @@ _LUA_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bhost[.:]http_(?:get|request)\s*\("), "http.request"),
 ]
 
+_ZIG_HOST_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bhost\.(?:envGet|env_get)\s*\("), "env.get"),
+    (re.compile(r"\bhost\.(?:fsReadText|fs_read_text)\s*\("), "fs.readText"),
+    (re.compile(r"\bhost\.(?:fsWriteText|fs_write_text)\s*\("), "fs.writeText"),
+    (re.compile(r"\bhost\.(?:fsExists|fs_exists)\s*\("), "fs.exists"),
+    (re.compile(r"\bhost\.(?:kvGet|kvGetInt|kv_get|kv_get_int)\s*\("), "kv.get"),
+    (re.compile(r"\bhost\.(?:kvSet|kvSetInt|kv_set|kv_set_int)\s*\("), "kv.set"),
+    (re.compile(r"\bhost\.(?:httpGet|httpRequest|http_get|http_request)\s*\("), "http.request"),
+]
+
 
 def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
     if language in ("bash", "awk", "jq"):
@@ -227,7 +241,11 @@ def _scan_multilang_source_tools(source: str, language: str) -> list[str]:
                     else (
                         _TCL_HOST_PATTERNS
                         if language == "tcl"
-                        else (_LUA_HOST_PATTERNS if language == "lua" else _C_HOST_PATTERNS)
+                        else (
+                            _LUA_HOST_PATTERNS
+                            if language == "lua"
+                            else (_ZIG_HOST_PATTERNS if language == "zig" else _C_HOST_PATTERNS)
+                        )
                     )
                 )
             )
@@ -286,7 +304,11 @@ def _build_multilang_system_prompt(
                             else (
                                 'Uncaught Lua error(...) calls use {"name":"LuaError","message":"..."}.'
                                 if language == "lua"
-                                else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                                else (
+                                    'Error union returns use {"name":"ZigError","message":"..."}.'
+                                    if language == "zig"
+                                    else 'Runtime aborts/signals use {"name":"SIGABRT","message":"..."}.'
+                                )
                             )
                         )
                     )
@@ -352,6 +374,13 @@ def _build_multilang_system_prompt(
                 "host.fs_write_text(p,t)->fs.writeText([p,t]), host.fs_exists(p)->fs.exists([p]), "
                 "host.kv_get(k)->kv.get([k]), host.kv_set(k,v)->kv.set([k,v]), "
                 'host.http_request(m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
+            )
+        elif language == "zig":
+            extra.append(
+                "- Host I/O mappings: host.envGet(alloc,k)->env.get([k]), host.fsReadText(alloc,p)->fs.readText([p]), "
+                "host.fsWriteText(p,t)->fs.writeText([p,t]), host.fsExists(p)->fs.exists([p]), "
+                "host.kvGet/kvGetInt(...,k)->kv.get([k]), host.kvSet/kvSetInt(k,v)->kv.set([k,v]), "
+                'host.httpRequest(alloc,m,u,b)->http.request([{"method":m,"url":u,"body"?:b}]).'
             )
         else:
             extra.append(
@@ -5652,6 +5681,698 @@ def _execute_jq_native(
         return first_res
 
 
+# ---------------------------------------------------------------------------
+# Zig 0.14.0 Compilation, Host RPC Module, Comptime Driver & Native Runner
+# ---------------------------------------------------------------------------
+
+_ZIG_BIN_CACHE_LOCK = threading.Lock()
+_ZIG_CACHE_ROOT = Path("/tmp/tinker-zig-cache")
+_ZIG_MAX_CACHED_BINS = 64
+
+
+def _resolve_zig_bin() -> str:
+    found = shutil.which("zig")
+    if found:
+        return found
+    local_bin = Path("/home/werg/.local/bin/zig")
+    if local_bin.is_file():
+        return str(local_bin)
+    raise RuntimeError("zig binary not found in PATH or /home/werg/.local/bin/zig")
+
+
+def _build_zig_host_module(*, instrumented: bool) -> str:
+    trace_imp = 'const __tinker_zig_trace = @import("__tinker_zig_trace");\n' if instrumented else ""
+    trace_flush = "    __tinker_zig_trace.flush();\n" if instrumented else ""
+    return (
+        'const std = @import("std");\n'
+        + trace_imp
+        + r"""
+pub const HttpResponse = struct {
+    status: i64,
+    body: []const u8,
+};
+
+fn getFd(comptime name: []const u8) !std.posix.fd_t {
+    const raw = std.posix.getenv(name) orelse return error.MissingHostFd;
+    return try std.fmt.parseInt(std.posix.fd_t, raw, 10);
+}
+
+fn rpcCall(alloc: std.mem.Allocator, op: []const u8, args_json: []const u8) !std.json.Value {
+"""
+        + trace_flush
+        + r"""    const wfd = try getFd("TINKER_HOST_REQ_FD");
+    const rfd = try getFd("TINKER_HOST_RESP_FD");
+    const wfile = std.fs.File{ .handle = wfd };
+    const rfile = std.fs.File{ .handle = rfd };
+
+    var req_buf = std.ArrayList(u8).init(alloc);
+    const w = req_buf.writer();
+    try w.writeAll("{\"op\":");
+    try std.json.stringify(op, .{}, w);
+    try w.writeAll(",\"args\":");
+    try w.writeAll(args_json);
+    try w.writeAll("}\n");
+    try wfile.writeAll(req_buf.items);
+
+    const line = try rfile.reader().readUntilDelimiterAlloc(alloc, '\n', 4 * 1024 * 1024);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, line, .{});
+    const obj = parsed.value.object;
+    if (obj.get("status")) |st| {
+        if (st == .string and std.mem.eql(u8, st.string, "throw")) {
+            return error.HostError;
+        }
+    }
+    return obj.get("value") orelse std.json.Value.null;
+}
+
+pub fn envGet(alloc: std.mem.Allocator, key: []const u8) !?[]const u8 {
+    var abuf = std.ArrayList(u8).init(alloc);
+    try abuf.writer().writeByte('[');
+    try std.json.stringify(key, .{}, abuf.writer());
+    try abuf.writer().writeByte(']');
+    const val = try rpcCall(alloc, "env.get", abuf.items);
+    return switch (val) {
+        .null => null,
+        .string => |s| try alloc.dupe(u8, s),
+        else => error.InvalidHostResponse,
+    };
+}
+
+pub fn fsReadText(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var abuf = std.ArrayList(u8).init(alloc);
+    try abuf.writer().writeByte('[');
+    try std.json.stringify(path, .{}, abuf.writer());
+    try abuf.writer().writeByte(']');
+    const val = try rpcCall(alloc, "fs.readText", abuf.items);
+    return switch (val) {
+        .string => |s| try alloc.dupe(u8, s),
+        else => error.InvalidHostResponse,
+    };
+}
+
+pub fn fsWriteText(path: []const u8, text: []const u8) !void {
+    var stack_buf: [65536]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
+    var abuf = std.ArrayList(u8).init(alloc);
+    const w = abuf.writer();
+    try w.writeByte('[');
+    try std.json.stringify(path, .{}, w);
+    try w.writeByte(',');
+    try std.json.stringify(text, .{}, w);
+    try w.writeByte(']');
+    _ = try rpcCall(alloc, "fs.writeText", abuf.items);
+}
+
+pub fn fsExists(path: []const u8) !bool {
+    var stack_buf: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
+    var abuf = std.ArrayList(u8).init(alloc);
+    try abuf.writer().writeByte('[');
+    try std.json.stringify(path, .{}, abuf.writer());
+    try abuf.writer().writeByte(']');
+    const val = try rpcCall(alloc, "fs.exists", abuf.items);
+    return switch (val) {
+        .bool => |b| b,
+        else => false,
+    };
+}
+
+pub fn kvGet(alloc: std.mem.Allocator, key: []const u8) !?[]const u8 {
+    var abuf = std.ArrayList(u8).init(alloc);
+    try abuf.writer().writeByte('[');
+    try std.json.stringify(key, .{}, abuf.writer());
+    try abuf.writer().writeByte(']');
+    const val = try rpcCall(alloc, "kv.get", abuf.items);
+    return switch (val) {
+        .null => null,
+        .string => |s| try alloc.dupe(u8, s),
+        .integer => |n| try std.fmt.allocPrint(alloc, "{d}", .{n}),
+        .bool => |b| try alloc.dupe(u8, if (b) "true" else "false"),
+        else => error.InvalidHostResponse,
+    };
+}
+
+pub fn kvGetInt(key: []const u8) !?i64 {
+    var stack_buf: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
+    var abuf = std.ArrayList(u8).init(alloc);
+    try abuf.writer().writeByte('[');
+    try std.json.stringify(key, .{}, abuf.writer());
+    try abuf.writer().writeByte(']');
+    const val = try rpcCall(alloc, "kv.get", abuf.items);
+    return switch (val) {
+        .null => null,
+        .integer => |n| n,
+        .string => |s| try std.fmt.parseInt(i64, s, 10),
+        else => error.InvalidHostResponse,
+    };
+}
+
+pub fn kvSet(key: []const u8, val: []const u8) !void {
+    var stack_buf: [65536]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
+    var abuf = std.ArrayList(u8).init(alloc);
+    const w = abuf.writer();
+    try w.writeByte('[');
+    try std.json.stringify(key, .{}, w);
+    try w.writeByte(',');
+    try std.json.stringify(val, .{}, w);
+    try w.writeByte(']');
+    _ = try rpcCall(alloc, "kv.set", abuf.items);
+}
+
+pub fn kvSetInt(key: []const u8, val: i64) !void {
+    var stack_buf: [16384]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const alloc = fba.allocator();
+    var abuf = std.ArrayList(u8).init(alloc);
+    const w = abuf.writer();
+    try w.writeByte('[');
+    try std.json.stringify(key, .{}, w);
+    try w.print(",{d}]", .{val});
+    _ = try rpcCall(alloc, "kv.set", abuf.items);
+}
+
+pub fn httpRequest(alloc: std.mem.Allocator, method: []const u8, url: []const u8, body: ?[]const u8) !HttpResponse {
+    var abuf = std.ArrayList(u8).init(alloc);
+    const w = abuf.writer();
+    try w.writeAll("[{\"method\":");
+    try std.json.stringify(method, .{}, w);
+    try w.writeAll(",\"url\":");
+    try std.json.stringify(url, .{}, w);
+    if (body) |b| {
+        try w.writeAll(",\"body\":");
+        try std.json.stringify(b, .{}, w);
+    }
+    try w.writeAll("}]");
+    const val = try rpcCall(alloc, "http.request", abuf.items);
+    const obj = val.object;
+    const status_val = obj.get("status") orelse return error.InvalidHostResponse;
+    const body_val = obj.get("body");
+    const body_str = if (body_val) |bv| (if (bv == .string) try alloc.dupe(u8, bv.string) else "") else "";
+    return HttpResponse{
+        .status = status_val.integer,
+        .body = body_str,
+    };
+}
+
+pub fn httpGet(alloc: std.mem.Allocator, url: []const u8) !HttpResponse {
+    return httpRequest(alloc, "GET", url, null);
+}
+
+pub const env_get = envGet;
+pub const fs_read_text = fsReadText;
+pub const fs_write_text = fsWriteText;
+pub const fs_exists = fsExists;
+pub const kv_get = kvGet;
+pub const kv_get_int = kvGetInt;
+pub const kv_set = kvSet;
+pub const kv_set_int = kvSetInt;
+pub const http_request = httpRequest;
+pub const http_get = httpGet;
+"""
+    )
+
+
+def _build_zig_function_driver(entry: str, *, instrumented: bool) -> str:
+    trace_imp = 'const __tinker_zig_trace = @import("__tinker_zig_trace");\n' if instrumented else ""
+    trace_flush = "    __tinker_zig_trace.flush();\n" if instrumented else ""
+    return (
+        'const std = @import("std");\n'
+        'const user = @import("user_entry");\n'
+        + trace_imp
+        + r"""
+fn fromJson(comptime T: type, alloc: std.mem.Allocator, val: std.json.Value) !T {
+    const info = @typeInfo(T);
+    switch (info) {
+        .int => {
+            return switch (val) {
+                .integer => |n| @intCast(n),
+                .float => |f| @intFromFloat(f),
+                else => error.InvalidType,
+            };
+        },
+        .float => {
+            return switch (val) {
+                .float => |f| @floatCast(f),
+                .integer => |n| @floatFromInt(n),
+                else => error.InvalidType,
+            };
+        },
+        .bool => return switch (val) {
+            .bool => |b| b,
+            else => error.InvalidType,
+        },
+        .optional => |opt| {
+            if (val == .null) return null;
+            return try fromJson(opt.child, alloc, val);
+        },
+        .@"enum" => {
+            if (val != .string) return error.InvalidType;
+            return std.meta.stringToEnum(T, val.string) orelse error.InvalidEnumTag;
+        },
+        .array => |arr| {
+            var out: T = undefined;
+            if (arr.child == u8 and val == .string and val.string.len == arr.len) {
+                @memcpy(&out, val.string);
+                return out;
+            }
+            const items = val.array.items;
+            if (items.len != arr.len) return error.InvalidArrayLen;
+            for (items, 0..) |item, i| {
+                out[i] = try fromJson(arr.child, alloc, item);
+            }
+            return out;
+        },
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                if (ptr.child == u8 and val == .string) {
+                    return try alloc.dupe(u8, val.string);
+                }
+                const items = val.array.items;
+                var out = try alloc.alloc(ptr.child, items.len);
+                for (items, 0..) |item, i| {
+                    out[i] = try fromJson(ptr.child, alloc, item);
+                }
+                return out;
+            }
+            @compileError("Unsupported pointer param type: " ++ @typeName(T));
+        },
+        .@"struct" => |st| {
+            if (val != .object) return error.InvalidType;
+            var out: T = undefined;
+            inline for (st.fields) |f| {
+                if (val.object.get(f.name)) |fv| {
+                    @field(out, f.name) = try fromJson(f.type, alloc, fv);
+                } else if (f.default_value_ptr) |dp| {
+                    const typed: *const f.type = @ptrCast(@alignCast(dp));
+                    @field(out, f.name) = typed.*;
+                } else {
+                    return error.MissingField;
+                }
+            }
+            return out;
+        },
+        else => @compileError("Unsupported param type: " ++ @typeName(T)),
+    }
+}
+
+fn writeJsonVal(writer: anytype, val: anytype) !void {
+    const T = @TypeOf(val);
+    const info = @typeInfo(T);
+    switch (info) {
+        .void => try writer.writeAll("null"),
+        .bool => try writer.writeAll(if (val) "true" else "false"),
+        .int, .comptime_int => try writer.print("{d}", .{val}),
+        .float, .comptime_float => try std.json.stringify(val, .{}, writer),
+        .optional => {
+            if (val) |inner| {
+                try writeJsonVal(writer, inner);
+            } else {
+                try writer.writeAll("null");
+            }
+        },
+        .@"enum" => try std.json.stringify(@tagName(val), .{}, writer),
+        .pointer => |ptr| {
+            if (ptr.size == .slice) {
+                if (ptr.child == u8) {
+                    try std.json.stringify(val, .{}, writer);
+                    return;
+                }
+                try writer.writeByte('[');
+                for (val, 0..) |item, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    try writeJsonVal(writer, item);
+                }
+                try writer.writeByte(']');
+                return;
+            }
+            try std.json.stringify(val, .{}, writer);
+        },
+        .array => {
+            try writer.writeByte('[');
+            for (val, 0..) |item, i| {
+                if (i > 0) try writer.writeByte(',');
+                try writeJsonVal(writer, item);
+            }
+            try writer.writeByte(']');
+        },
+        .@"struct" => |st| {
+            if (st.is_tuple) {
+                try writer.writeByte('[');
+                inline for (st.fields, 0..) |f, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    try writeJsonVal(writer, @field(val, f.name));
+                }
+                try writer.writeByte(']');
+            } else {
+                try writer.writeByte('{');
+                inline for (st.fields, 0..) |f, i| {
+                    if (i > 0) try writer.writeByte(',');
+                    try std.json.stringify(f.name, .{}, writer);
+                    try writer.writeByte(':');
+                    try writeJsonVal(writer, @field(val, f.name));
+                }
+                try writer.writeByte('}');
+            }
+        },
+        .@"union" => |un| {
+            if (un.tag_type != null) {
+                switch (val) {
+                    inline else => |payload, tag| {
+                        try writer.writeAll("{\"tag\":");
+                        try std.json.stringify(@tagName(tag), .{}, writer);
+                        if (@TypeOf(payload) != void) {
+                            try writer.writeAll(",\"value\":");
+                            try writeJsonVal(writer, payload);
+                        }
+                        try writer.writeByte('}');
+                    },
+                }
+            } else {
+                try writer.writeAll("null");
+            }
+        },
+        else => try std.json.stringify(val, .{}, writer),
+    }
+}
+
+pub fn main() !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const args_path = std.posix.getenv("TINKER_ARGS_FILE") orelse return error.MissingArgsFile;
+    const res_path = std.posix.getenv("TINKER_RESULT_FILE") orelse return error.MissingResultFile;
+
+    const raw_args = try std.fs.cwd().readFileAlloc(alloc, args_path, 4 * 1024 * 1024);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_args, .{});
+    const arr = parsed.value.array.items;
+
+"""
+        + f"    const entry_fn = user.{entry};\n"
+        + r"""    const FnInfo = @typeInfo(@TypeOf(entry_fn)).@"fn";
+    const ArgsTuple = std.meta.ArgsTuple(@TypeOf(entry_fn));
+    const has_alloc_first = comptime (FnInfo.params.len > 0 and FnInfo.params[0].type.? == std.mem.Allocator);
+    var call_args: ArgsTuple = undefined;
+    inline for (FnInfo.params, 0..) |p, idx| {
+        const PType = p.type.?;
+        if (has_alloc_first and idx == 0) {
+            call_args[0] = alloc;
+        } else {
+            const json_idx = if (has_alloc_first) idx - 1 else idx;
+            call_args[idx] = try fromJson(PType, alloc, arr[json_idx]);
+        }
+    }
+
+    var out_buf = std.ArrayList(u8).init(alloc);
+    const w = out_buf.writer();
+
+    const RetT = FnInfo.return_type.?;
+    const ret_info = @typeInfo(RetT);
+    if (ret_info == .error_union) {
+        if (@call(.auto, entry_fn, call_args)) |val| {
+"""
+        + trace_flush
+        + r"""            try w.writeAll("{\"kind\":\"return\",\"arguments\":[");
+            var arg_out_idx: usize = 0;
+            inline for (FnInfo.params, 0..) |_, idx| {
+                if (!(has_alloc_first and idx == 0)) {
+                    if (arg_out_idx > 0) try w.writeByte(',');
+                    try writeJsonVal(w, call_args[idx]);
+                    arg_out_idx += 1;
+                }
+            }
+            try w.writeAll("],\"value\":");
+            try writeJsonVal(w, val);
+            try w.writeByte('}');
+        } else |err| {
+"""
+        + trace_flush
+        + r"""            try w.writeAll("{\"kind\":\"throw\",\"arguments\":[");
+            var arg_out_idx: usize = 0;
+            inline for (FnInfo.params, 0..) |_, idx| {
+                if (!(has_alloc_first and idx == 0)) {
+                    if (arg_out_idx > 0) try w.writeByte(',');
+                    try writeJsonVal(w, call_args[idx]);
+                    arg_out_idx += 1;
+                }
+            }
+            try w.writeAll("],\"value\":{\"name\":\"ZigError\",\"message\":");
+            try std.json.stringify(@errorName(err), .{}, w);
+            try w.writeAll("}}");
+        }
+    } else {
+        const val = @call(.auto, entry_fn, call_args);
+"""
+        + trace_flush
+        + r"""        try w.writeAll("{\"kind\":\"return\",\"arguments\":[");
+        var arg_out_idx: usize = 0;
+        inline for (FnInfo.params, 0..) |_, idx| {
+            if (!(has_alloc_first and idx == 0)) {
+                if (arg_out_idx > 0) try w.writeByte(',');
+                try writeJsonVal(w, call_args[idx]);
+                arg_out_idx += 1;
+            }
+        }
+        try w.writeAll("],\"value\":");
+        try writeJsonVal(w, val);
+        try w.writeByte('}');
+    }
+
+    var rf = try std.fs.cwd().createFile(res_path, .{});
+    defer rf.close();
+    try rf.writeAll(out_buf.items);
+}
+"""
+    )
+
+
+def _prune_zig_bin_cache(bins_dir: Path) -> None:
+    try:
+        entries = sorted(
+            (p for p in bins_dir.iterdir() if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        while len(entries) > _ZIG_MAX_CACHED_BINS:
+            victim = entries.pop(0)
+            victim.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _execute_zig_native(
+    prepared: dict[str, Any],
+    *,
+    instrument: bool,
+    runs: int = 2,
+) -> dict[str, Any]:
+    zig_bin = _resolve_zig_bin()
+    timeout_s = max(10.0, prepared["timeoutMs"] / 1000.0)
+    exec_kind = prepared["executionKind"]
+    multifile = is_multifile_task(prepared)
+
+    local_cache = _ZIG_CACHE_ROOT / "local"
+    global_cache = _ZIG_CACHE_ROOT / "global"
+    bins_cache = _ZIG_CACHE_ROOT / "bins"
+    local_cache.mkdir(parents=True, exist_ok=True)
+    global_cache.mkdir(parents=True, exist_ok=True)
+    bins_cache.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="tinker-zig-") as td:
+        build_dir = Path(td)
+        src_texts: list[str] = []
+        file_map: dict[str, str] = {}
+        if multifile:
+            entry_rel = prepared["entryFile"]
+            for rel, content in sorted(prepared["files"].items()):
+                src_texts.append(content)
+                if rel != entry_rel:
+                    mod_pref = Path(rel).stem
+                    out_src = (
+                        instrument_zig_source(content, module_prefix=mod_pref)
+                        if (instrument and rel.endswith(".zig"))
+                        else content
+                    )
+                    file_map[rel] = out_src
+            entry_src = prepared["files"][entry_rel]
+        else:
+            entry_rel = "main.zig"
+            entry_src = prepared["source"]
+            src_texts.append(entry_src)
+
+        needs_host = _uses_host_rpc(src_texts, "zig")
+        inst_entry = instrument_zig_source(entry_src) if instrument else entry_src
+        if exec_kind == "cli" and instrument and "__tinker_zig_trace" in inst_entry:
+            inst_entry = re.sub(
+                r"(\bpub\s+fn\s+main\s*\([^)]*\)[^{]*\{)",
+                r"\1 defer __tinker_zig_trace.flush();",
+                inst_entry,
+                count=1,
+            )
+        file_map[entry_rel] = inst_entry
+
+        cache_payload: dict[str, Any] = {
+            "files": file_map,
+            "entry_rel": entry_rel,
+            "entry": prepared["entry"],
+            "exec_kind": exec_kind,
+            "instrument": instrument,
+            "needs_host": needs_host,
+        }
+        bin_key = _sha256(cache_payload)
+        cached_bin = bins_cache / f"zig_{bin_key[:24]}"
+
+        with _ZIG_BIN_CACHE_LOCK:
+            if not cached_bin.is_file():
+                for rel, content in file_map.items():
+                    p = build_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+
+                entry_path = build_dir / entry_rel
+                trace_path = build_dir / "__tinker_zig_trace.zig"
+                if instrument:
+                    trace_path.write_text(ZIG_TRACE_HELPER, encoding="utf-8")
+
+                host_src = _build_zig_host_module(instrumented=instrument) if needs_host else None
+                host_path = build_dir / "host.zig"
+                if host_src is not None:
+                    host_path.write_text(host_src, encoding="utf-8")
+                    # Also mirror host.zig next to entry_path if entry_path is in a subdirectory
+                    if entry_path.parent != build_dir and not (entry_path.parent / "host.zig").exists():
+                        (entry_path.parent / "host.zig").write_text(host_src, encoding="utf-8")
+
+                tmp_out_bin = build_dir / "prog"
+                comp_cmd: list[str] = [
+                    zig_bin,
+                    "build-exe",
+                    "-O",
+                    "Debug",
+                    f"-femit-bin={tmp_out_bin}",
+                ]
+                if exec_kind == "function":
+                    driver_path = build_dir / "__tinker_zig_driver.zig"
+                    driver_path.write_text(
+                        _build_zig_function_driver(prepared["entry"], instrumented=instrument),
+                        encoding="utf-8",
+                    )
+                    comp_cmd.extend(["--dep", "user_entry"])
+                    if instrument:
+                        comp_cmd.extend(["--dep", "__tinker_zig_trace"])
+                    comp_cmd.append(f"-Mroot={driver_path}")
+                    # user_entry module deps
+                    if instrument:
+                        comp_cmd.extend(["--dep", "__tinker_zig_trace"])
+                    if needs_host:
+                        comp_cmd.extend(["--dep", "host"])
+                    comp_cmd.append(f"-Muser_entry={entry_path}")
+                else:
+                    if instrument:
+                        comp_cmd.extend(["--dep", "__tinker_zig_trace"])
+                    if needs_host:
+                        comp_cmd.extend(["--dep", "host"])
+                    comp_cmd.append(f"-Mroot={entry_path}")
+
+                if needs_host:
+                    if instrument:
+                        comp_cmd.extend(["--dep", "__tinker_zig_trace"])
+                    comp_cmd.append(f"-Mhost={host_path}")
+                if instrument:
+                    comp_cmd.append(f"-M__tinker_zig_trace={trace_path}")
+
+                comp_env = dict(os.environ)
+                comp_env["ZIG_LOCAL_CACHE_DIR"] = str(local_cache)
+                comp_env["ZIG_GLOBAL_CACHE_DIR"] = str(global_cache)
+                comp = subprocess.run(
+                    comp_cmd,
+                    cwd=str(build_dir),
+                    env=comp_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(45.0, timeout_s),
+                    check=False,
+                )
+                if comp.returncode != 0:
+                    raise RuntimeError(f"zig build-exe failed (instrument={instrument}):\n{comp.stderr[:2500]}")
+                tmp_cached = bins_cache / f".tmp_{bin_key[:24]}_{os.getpid()}"
+                shutil.copy2(tmp_out_bin, tmp_cached)
+                tmp_cached.replace(cached_bin)
+                _prune_zig_bin_cache(bins_cache)
+
+        bin_path = cached_bin
+        first_res: dict[str, Any] | None = None
+        for run_idx in range(runs):
+            trace_file = (build_dir / f"trace_{run_idx}.jsonl") if instrument else None
+            if trace_file is not None and trace_file.exists():
+                trace_file.unlink()
+            args_file = build_dir / f"args_{run_idx}.json"
+            result_file = build_dir / f"result_{run_idx}.json"
+            extra_env: dict[str, str] = {}
+            if trace_file is not None:
+                extra_env["__TINKER_TRACE_FILE"] = str(trace_file)
+                extra_env["TINKER_TRACE_FILE"] = str(trace_file)
+            if exec_kind == "function":
+                args_file.write_text(_json_compact(prepared["task"]["args"]), encoding="utf-8")
+                extra_env["TINKER_ARGS_FILE"] = str(args_file)
+                extra_env["TINKER_RESULT_FILE"] = str(result_file)
+
+            broker = _HostRpcBroker(
+                world_mode=prepared["worldMode"],
+                initial_world=prepared.get("initialWorld"),
+                fixture_calls=prepared["fixture"]["calls"],
+                trace_file=trace_file,
+            )
+            cmd = [str(bin_path)]
+            if exec_kind == "cli":
+                cmd.extend(prepared.get("argv") or [])
+            proc = _run_binary_with_rpc(
+                cmd,
+                cwd=build_dir,
+                stdin_text=prepared.get("stdin", "") if exec_kind == "cli" else "",
+                timeout_s=timeout_s,
+                extra_env=extra_env,
+                broker=broker,
+            )
+            if exec_kind == "cli":
+                outcome: dict[str, Any] = {
+                    "kind": "cli",
+                    "exitCode": int(proc.returncode),
+                    "stdout": proc.stdout,
+                    "stderr": proc.stderr,
+                }
+            else:
+                if proc.returncode != 0 or not result_file.exists():
+                    raise RuntimeError(f"Zig harness failed (rc={proc.returncode}): {proc.stderr[:1500]}")
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                out_args = decode_readable(parsed["arguments"])
+                out_val = decode_readable(parsed["value"])
+                outcome = {
+                    "kind": parsed["kind"],
+                    "graph": describe_graph([*out_args, out_val]),
+                }
+            raw_trace = trace_file.read_text(encoding="utf-8") if (trace_file and trace_file.exists()) else ""
+            cur = {
+                "outcome": outcome,
+                "effects": broker.effects,
+                "recordedCalls": broker.recorded_calls,
+                "finalWorld": broker.snapshot(),
+                "rawTrace": raw_trace,
+            }
+            if first_res is None:
+                first_res = cur
+            else:
+                _demand(cur["outcome"] == first_res["outcome"], "Non-deterministic Zig outcome across 2x runs")
+                _demand(cur["effects"] == first_res["effects"], "Non-deterministic Zig effects across 2x runs")
+                _demand(cur["finalWorld"] == first_res["finalWorld"], "Non-deterministic Zig world across 2x runs")
+        assert first_res is not None
+        return first_res
+
+
 def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2) -> dict[str, Any]:
     lang = prepared["language"]
     if lang == "java":
@@ -5674,6 +6395,8 @@ def _execute_native(prepared: dict[str, Any], *, instrument: bool, runs: int = 2
         return _execute_lua_native(prepared, instrument=instrument, runs=runs)
     if lang == "jq":
         return _execute_jq_native(prepared, instrument=instrument, runs=runs)
+    if lang == "zig":
+        return _execute_zig_native(prepared, instrument=instrument, runs=runs)
     raise ValueError(f"Unsupported language: {lang!r}")
 
 

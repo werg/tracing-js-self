@@ -14,6 +14,7 @@ if _TRAINING_DIR not in sys.path:
     sys.path.insert(0, _TRAINING_DIR)
 
 from tinker_js.polyglot_bench import (  # noqa: E402
+    ALL_POLYGLOT_BENCH_TRACKS,
     POLYGLOT_BENCH_TRACKS,
     compare_polyglot_bench_runs,
     evaluate_polyglot_bench,
@@ -21,14 +22,28 @@ from tinker_js.polyglot_bench import (  # noqa: E402
 from tinker_js.runner import atomic_json  # noqa: E402
 
 
-def _parse_tracks(raw: str) -> list[str] | None:
+def _parse_tracks(raw: str, benchmark_path: Path | None = None) -> list[str] | None:
     text = raw.strip()
     if not text or text.lower() == "all":
         return None
     parts = [p.strip() for p in text.split(",") if p.strip()]
-    unknown = [p for p in parts if p not in POLYGLOT_BENCH_TRACKS]
+    valid: set[str] = set(ALL_POLYGLOT_BENCH_TRACKS)
+    if benchmark_path is not None and benchmark_path.is_file():
+        try:
+            with benchmark_path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    tr = obj.get("track") or (obj.get("metadata") or {}).get("track")
+                    if isinstance(tr, str) and tr:
+                        valid.add(tr)
+        except Exception:
+            pass
+    unknown = [p for p in parts if p not in valid]
     if unknown:
-        raise ValueError(f"Unknown tracks {unknown}; valid tracks: {list(POLYGLOT_BENCH_TRACKS)}")
+        raise ValueError(f"Unknown tracks {unknown}; valid tracks: {sorted(valid)}")
     return parts
 
 
@@ -81,7 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "run":
-        tracks = _parse_tracks(args.tracks)
+        tracks = _parse_tracks(args.tracks, args.benchmark)
         summary = evaluate_polyglot_bench(
             benchmark_path=args.benchmark,
             output_dir=args.output_dir,

@@ -56,13 +56,19 @@ def _scan_tokens(source: str, language: str) -> list[tuple[str, int, int]]:
             while i < n and source[i] != "\n":
                 i += 1
             continue
-        # Block comment
-        if ch == "/" and nxt == "*":
+        # Block comment (not in Zig)
+        if language != "zig" and ch == "/" and nxt == "*":
             i += 2
             while i < n:
                 if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
                     i += 2
                     break
+                i += 1
+            continue
+        # Zig multiline string literal \\...
+        if language == "zig" and ch == "\\" and nxt == "\\":
+            i += 2
+            while i < n and source[i] != "\n":
                 i += 1
             continue
         # Rust raw string r"...", r#"..."#, br#"..."#
@@ -2621,6 +2627,309 @@ def extract_jq_trace_and_stderr(raw_stderr: str) -> tuple[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Zig 0.14.0 Semantic Block & Error-Union Tracer (`__TINKER_TRACE_FILE`)
+# ---------------------------------------------------------------------------
+
+ZIG_TRACE_HELPER = r"""
+const std = @import("std");
+
+const MAX_EVENTS: usize = 2500;
+var event_count: usize = 0;
+var last_loop_buf: [160]u8 = undefined;
+var last_loop_len: usize = 0;
+var last_loop_count: usize = 0;
+
+fn getTracePath() ?[]const u8 {
+    if (std.posix.getenv("__TINKER_TRACE_FILE")) |p| {
+        if (p.len > 0) return p;
+    }
+    if (std.posix.getenv("TINKER_TRACE_FILE")) |p| {
+        if (p.len > 0) return p;
+    }
+    return null;
+}
+
+fn appendEscaped(buf: []u8, pos: *usize, s: []const u8) void {
+    for (s) |c| {
+        if (pos.* + 2 >= buf.len) break;
+        switch (c) {
+            '\\' => {
+                buf[pos.*] = '\\';
+                buf[pos.* + 1] = '\\';
+                pos.* += 2;
+            },
+            '"' => {
+                buf[pos.*] = '\\';
+                buf[pos.* + 1] = '"';
+                pos.* += 2;
+            },
+            '\n' => {
+                buf[pos.*] = '\\';
+                buf[pos.* + 1] = 'n';
+                pos.* += 2;
+            },
+            '\r' => {
+                buf[pos.*] = '\\';
+                buf[pos.* + 1] = 'r';
+                pos.* += 2;
+            },
+            '\t' => {
+                buf[pos.*] = '\\';
+                buf[pos.* + 1] = 't';
+                pos.* += 2;
+            },
+            else => {
+                buf[pos.*] = if (c < 0x20) ' ' else c;
+                pos.* += 1;
+            },
+        }
+    }
+}
+
+fn writeRawLine(line: []const u8) void {
+    const path = getTracePath() orelse return;
+    var file = std.fs.cwd().createFile(path, .{ .truncate = false }) catch return;
+    defer file.close();
+    file.seekFromEnd(0) catch return;
+    file.writeAll(line) catch {};
+}
+
+fn flushLoop() void {
+    if (last_loop_count == 0) return;
+    const saved_len = last_loop_len;
+    const saved_count = last_loop_count;
+    last_loop_len = 0;
+    last_loop_count = 0;
+    if (event_count >= MAX_EVENTS) return;
+    event_count += 1;
+    var out: [512]u8 = undefined;
+    var pos: usize = 0;
+    const prefix = "{\"ev\":\"loop\",\"msg\":\"";
+    @memcpy(out[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+    appendEscaped(&out, &pos, last_loop_buf[0..saved_len]);
+    const mid = "\",\"count\":";
+    if (pos + mid.len + 24 < out.len) {
+        @memcpy(out[pos .. pos + mid.len], mid);
+        pos += mid.len;
+        const num_str = std.fmt.bufPrint(out[pos..], "{d}}}\n", .{saved_count}) catch return;
+        pos += num_str.len;
+        writeRawLine(out[0..pos]);
+    }
+}
+
+pub fn flush() void {
+    if (@inComptime()) return;
+    flushLoop();
+}
+
+pub fn ev(kind: []const u8, msg: []const u8) void {
+    if (@inComptime()) return;
+    flushLoop();
+    if (event_count >= MAX_EVENTS) return;
+    event_count += 1;
+    var out: [640]u8 = undefined;
+    var pos: usize = 0;
+    const p1 = "{\"ev\":\"";
+    @memcpy(out[pos .. pos + p1.len], p1);
+    pos += p1.len;
+    appendEscaped(&out, &pos, kind);
+    const p2 = "\",\"msg\":\"";
+    if (pos + p2.len + 8 >= out.len) return;
+    @memcpy(out[pos .. pos + p2.len], p2);
+    pos += p2.len;
+    appendEscaped(&out, &pos, msg);
+    const p3 = "\"}\n";
+    if (pos + p3.len > out.len) return;
+    @memcpy(out[pos .. pos + p3.len], p3);
+    pos += p3.len;
+    writeRawLine(out[0..pos]);
+}
+
+pub fn enter(name: []const u8) void {
+    if (@inComptime()) return;
+    ev("enter", name);
+}
+
+pub fn branch(msg: []const u8) void {
+    if (@inComptime()) return;
+    ev("branch", msg);
+}
+
+pub fn errCatch(msg: []const u8) void {
+    if (@inComptime()) return;
+    ev("catch", msg);
+}
+
+pub fn errDefer(msg: []const u8) void {
+    if (@inComptime()) return;
+    ev("finally", msg);
+}
+
+pub fn loopIter(hdr: []const u8) void {
+    if (@inComptime()) return;
+    const clen = @min(hdr.len, last_loop_buf.len);
+    if (last_loop_count > 0 and last_loop_len == clen and std.mem.eql(u8, last_loop_buf[0..last_loop_len], hdr[0..clen])) {
+        last_loop_count += 1;
+        return;
+    }
+    flushLoop();
+    @memcpy(last_loop_buf[0..clen], hdr[0..clen]);
+    last_loop_len = clen;
+    last_loop_count = 1;
+}
+""".strip() + "\n"
+
+ZIG_TRACE_MODULE = ZIG_TRACE_HELPER
+
+_ZIG_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_ZIG_TYPE_DECL_RE = re.compile(r"\b(?:struct|enum|union|error|opaque)\b")
+_ZIG_RET_TYPE_RE = re.compile(r"\)\s*(?:callconv\s*\([^)]*\)\s*)?type\s*$")
+
+
+def instrument_zig_source(source: str, *, module_prefix: str = "") -> str:
+    """Instrument Zig source with deterministic, comptime-safe semantic trace hooks.
+
+    Every trace hook guards on `if (@inComptime()) return;` so comptime evaluation
+    remains 100% pure while runtime execution records function entries, branches,
+    optionals/error-union catches, errdefers, switch prongs, and collapsed loops
+    to `__TINKER_TRACE_FILE` (leaving stdout, stderr, and exitCode 100% pristine).
+    """
+    tokens = _scan_tokens(source, "zig")
+    insertions: list[tuple[int, str]] = []
+    prev_delim = -1
+    fn_depth_stack: list[int] = []
+    comptime_depth_stack: list[int] = []
+    brace_depth = 0
+
+    for kind, start, end in tokens:
+        if kind == "brace_open":
+            hdr = _header_before_brace(source, start, prev_delim)
+            trimmed = hdr.strip()
+            in_fn = len(fn_depth_stack) > 0
+            in_comptime = len(comptime_depth_stack) > 0
+
+            # Skip anonymous struct/tuple literals `.{`, comptime blocks, test blocks
+            if trimmed.endswith("."):
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            if re.search(r"(?:^|\b)comptime\s*$", trimmed):
+                brace_depth += 1
+                comptime_depth_stack.append(brace_depth)
+                prev_delim = start
+                continue
+
+            if in_comptime:
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # Check for function body `fn name(...) RetType {`
+            # (Allow functions inside top-level OR inside structs/unions/enums, so check regardless of in_fn)
+            m_fn = _ZIG_FN_RE.search(trimmed)
+            if m_fn and not _ZIG_TYPE_DECL_RE.search(trimmed[: m_fn.start()]) and not _ZIG_RET_TYPE_RE.search(trimmed):
+                # Also make sure this `{` isn't a struct/type literal after `=`
+                tail_after_fn = trimmed[m_fn.start() :]
+                if not re.search(r"=\s*[^=]*$", tail_after_fn):
+                    fn_name = m_fn.group(1)
+                    label = f"{module_prefix}.{fn_name}" if module_prefix else fn_name
+                    insertions.append((end, f' __tinker_zig_trace.enter("{_c_escape(label)}");'))
+                    brace_depth += 1
+                    fn_depth_stack.append(brace_depth)
+                    prev_delim = start
+                    continue
+
+            if not in_fn:
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # Skip type definitions (`struct {`, `enum {`, `union {`, `error {`) and `switch (...) {`
+            if re.search(r"(?:^|\b)(?:packed\s+|extern\s+)?(?:struct|enum|union|error|opaque)(?:\s*\([^)]*\))?\s*$", trimmed):
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            if re.search(r"(?:^|\b)switch\s*\([^)]*\)\s*$", trimmed):
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # Inside a runtime function body:
+            # 1. Switch prong block: `<pat> => {` or `<pat> => lbl: {`
+            m_prong = re.search(r"^(.*?)=>\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?$", trimmed, re.DOTALL)
+            if m_prong:
+                pat_raw = m_prong.group(1).strip()
+                pat_line = pat_raw.split("\n")[-1].strip().lstrip(",").strip()
+                if pat_line and not pat_line.endswith(")") and not pat_line.endswith("switch"):
+                    pat = _compact_ws(pat_line, 64)
+                    insertions.append((end, f' __tinker_zig_trace.branch("switch {_c_escape(pat)}");'))
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # 2. `errdefer {` or `errdefer |err| {`
+            if re.search(r"(?:^|\b)errdefer(?:\s*\|[^|]+\|)?\s*$", trimmed):
+                insertions.append((end, ' __tinker_zig_trace.errDefer("errdefer");'))
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # 3. `catch {` or `catch |err| {` or `catch |err| lbl: {`
+            m_catch = re.search(r"(?:^|\b)catch(?:\s*\|([^|]+)\|)?\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*:\s*)?$", trimmed)
+            if m_catch:
+                cap = _compact_ws(m_catch.group(1), 32) if m_catch.group(1) else "err"
+                insertions.append((end, f' __tinker_zig_trace.errCatch("catch {_c_escape(cap)}");'))
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # 4. `else {` or `else |err| {`
+            if re.search(r"(?:^|\b)else(?:\s*\|[^|]+\|)?\s*$", trimmed):
+                insertions.append((end, ' __tinker_zig_trace.branch("else");'))
+                brace_depth += 1
+                prev_delim = start
+                continue
+
+            # 5. `if (...) ... {`, `while (...) ... {`, `for (...) |...| {`
+            # Strip trailing optional label `lbl:` or payload capture `|...|` and continue expr `: (...)`
+            m_ctrl = re.search(
+                r"(?:^|[=;({\n,:]|\belse\b)\s*(?:inline\s+)?(if|while|for)\s*\((.+)$",
+                trimmed,
+                re.DOTALL,
+            )
+            if m_ctrl:
+                kw = m_ctrl.group(1)
+                rest = m_ctrl.group(2)
+                # Ensure this isn't a struct literal inside a condition like `if (x == Foo{`
+                if not re.search(r"[A-Za-z0-9_\]\.]\s*$", rest.rstrip()) or re.search(r"(?:\)|\||\)\s*\|[^|]+\|)\s*$", rest.rstrip()):
+                    cond = _compact_ws(rest, 72)
+                    if kw == "if":
+                        insertions.append((end, f' __tinker_zig_trace.branch("if {_c_escape(cond)} -> true");'))
+                    else:
+                        insertions.append((end, f' __tinker_zig_trace.loopIter("{kw} {_c_escape(cond)}");'))
+
+            brace_depth += 1
+            prev_delim = start
+        elif kind == "brace_close":
+            if comptime_depth_stack and brace_depth == comptime_depth_stack[-1]:
+                comptime_depth_stack.pop()
+            if fn_depth_stack and brace_depth == fn_depth_stack[-1]:
+                fn_depth_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            prev_delim = start
+        elif kind == "semi":
+            prev_delim = start
+
+    if not insertions:
+        return source
+    body = _apply_insertions(source, insertions)
+    return 'const __tinker_zig_trace = @import("__tinker_zig_trace");\n' + body
+
+
+# ---------------------------------------------------------------------------
 # Causal Succinct Trace Renderer
 # ---------------------------------------------------------------------------
 
@@ -2634,8 +2943,10 @@ _FORBIDDEN_TRACE_SUBSTRINGS = (
     "__tinker_awk_trace",
     "__tinker_lua_",
     "__tinker_jq_",
+    "__tinker_zig_",
     "__tinker_pv",
     "__TINKER_JQ_TR__",
+    "__TINKER_TRACE_FILE",
     "__TinkerHarness",
     "__tinker_perl_harness",
     "Devel::TinkerTrace",
@@ -2750,6 +3061,8 @@ __all__ = [
     "PERL_TRACE_MODULE",
     "RUST_TRACE_MODULE",
     "TCL_TRACE_MODULE",
+    "ZIG_TRACE_HELPER",
+    "ZIG_TRACE_MODULE",
     "extract_jq_trace_and_stderr",
     "instrument_awk_source",
     "instrument_c_source",
@@ -2757,6 +3070,7 @@ __all__ = [
     "instrument_java_source",
     "instrument_jq_source",
     "instrument_rust_source",
+    "instrument_zig_source",
     "parse_bash_raw_trace_to_jsonl",
     "parse_trace_turns",
 ]

@@ -46,6 +46,18 @@ POLYGLOT_BENCH_TRACKS: tuple[str, ...] = (
     "large-repo-code-search",
     "context-handover",
 )
+POLYGLOT_BENCH_EXT_VERSION = "polyglot-bench-v1-ext"
+POLYGLOT_BENCH_EXT_TRACKS: tuple[str, ...] = (
+    "cpp-native",
+    "bash-shell",
+    "perl-native",
+    "tcl-native",
+    "awk-native",
+    "lua-native",
+    "jq-functional",
+    "zig-native",
+)
+ALL_POLYGLOT_BENCH_TRACKS: tuple[str, ...] = POLYGLOT_BENCH_TRACKS + POLYGLOT_BENCH_EXT_TRACKS
 
 DEFAULT_STAGE12_CORPUS = Path("/home/werg/tracing-js-self/runs/messy-v10-stage12/stage12-polyglot-merged.jsonl")
 DEFAULT_REALEXECBENCH_PATH = Path("/home/werg/tracing-js-self/runs/realexecbench-v1/benchmark.jsonl")
@@ -722,8 +734,8 @@ def summarize_polyglot_bench_records(
         by_track_raw[str(r.get("track") or "unknown")].append(r)
         by_lang_raw[str(r.get("language") or "unknown")].append(r)
 
-    ordered_tracks = [t for t in POLYGLOT_BENCH_TRACKS if t in by_track_raw] + sorted(
-        t for t in by_track_raw if t not in POLYGLOT_BENCH_TRACKS
+    ordered_tracks = [t for t in ALL_POLYGLOT_BENCH_TRACKS if t in by_track_raw] + sorted(
+        t for t in by_track_raw if t not in ALL_POLYGLOT_BENCH_TRACKS
     )
     by_track = {t: _summarize_slice(by_track_raw[t]) for t in ordered_tracks}
     by_language = {lang: _summarize_slice(by_lang_raw[lang]) for lang in sorted(by_lang_raw)}
@@ -1150,8 +1162,18 @@ def compare_polyglot_bench_runs(
         overall_paired = _paired_slice(
             baseline["records"], run["records"], bootstrap_samples=bootstrap_samples, seed=seed
         )
+        all_run_tracks = [
+            t for t in ALL_POLYGLOT_BENCH_TRACKS
+            if any(r.get("track") == t for r in baseline["records"]) or any(r.get("track") == t for r in run["records"])
+        ] + sorted(
+            {
+                str(r.get("track"))
+                for r in (*baseline["records"], *run["records"])
+                if r.get("track") and str(r.get("track")) not in ALL_POLYGLOT_BENCH_TRACKS
+            }
+        )
         per_track_paired: dict[str, Any] = {}
-        for track in POLYGLOT_BENCH_TRACKS:
+        for track in all_run_tracks:
             b_sub = [r for r in baseline["records"] if r.get("track") == track]
             c_sub = [r for r in run["records"] if r.get("track") == track]
             if b_sub and c_sub:
@@ -1200,9 +1222,16 @@ def compare_polyglot_bench_runs(
     lines.append("")
 
     present_tracks = [
-        t for t in POLYGLOT_BENCH_TRACKS
+        t for t in ALL_POLYGLOT_BENCH_TRACKS
         if any(t in (r["summary"].get("by_track") or {}) for r in runs)
-    ]
+    ] + sorted(
+        {
+            t
+            for r in runs
+            for t in (r["summary"].get("by_track") or {})
+            if t not in ALL_POLYGLOT_BENCH_TRACKS
+        }
+    )
     if present_tracks:
         lines.append("## Per-Track Task Accuracy & Tokens/Success")
         lines.append("")

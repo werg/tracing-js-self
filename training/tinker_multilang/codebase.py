@@ -334,6 +334,11 @@ _LUA_REQUIRE_RE = re.compile(
 _LUA_WORD_RE = re.compile(r"\b(?:function|if|for|while|repeat|until|end)\b")
 _JQ_DEF_RE = re.compile(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:")
 _JQ_IMPORT_RE = re.compile(r'^\s*(include|import)\s+"([^"]+)"(?:\s+as\s+([A-Za-z_$][A-Za-z0-9_]*))?\s*;')
+_ZIG_FN_RE = re.compile(r"^\s*(?:pub\s+)?(?:inline\s+|export\s+|extern\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_ZIG_TYPE_CONST_RE = re.compile(
+    r"^\s*(?:pub\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:(?:packed|extern)\s+)?(struct|enum|union|error)\b"
+)
+_ZIG_IMPORT_RE = re.compile(r'@import\s*\(\s*"([^"]+)"\s*\)')
 
 
 def _find_lua_end_line(clean_lines: list[str], start_idx: int) -> int:
@@ -394,13 +399,15 @@ def _find_jq_def_end_line(clean_lines: list[str], start_idx: int) -> int:
 
 
 def _detect_lang_from_path(path: str, language: str | None = None) -> str:
-    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq"):
+    if language in ("java", "rust", "c", "cpp", "bash", "perl", "tcl", "awk", "lua", "jq", "zig"):
         return language
     lower = path.lower()
     if lower.endswith(".java"):
         return "java"
     if lower.endswith(".rs"):
         return "rust"
+    if lower.endswith(".zig"):
+        return "zig"
     if lower.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")):
         return "cpp"
     if lower.endswith(".awk"):
@@ -631,6 +638,33 @@ def index_multilang_file(source: str, path: str = "", language: str = "") -> MLF
                 if name not in seen_names:
                     seen_names.add(name)
                     symbols.append(MLFileSymbol(name=name, kind="def", start_line=lineno, end_line=end_line))
+        elif lang == "zig":
+            if _ZIG_IMPORT_RE.search(raw_lines[idx]):
+                header_ranges.append((lineno, lineno))
+            if brace_depth == 0:
+                m_zt = _ZIG_TYPE_CONST_RE.match(clean)
+                if m_zt:
+                    name, kind = m_zt.group(1), m_zt.group(2)
+                    end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean or not stripped.endswith(";") else lineno
+                    if name not in seen_names:
+                        seen_names.add(name)
+                        symbols.append(MLFileSymbol(name=name, kind=kind, start_line=lineno, end_line=end_line))
+                else:
+                    m_zfn = _ZIG_FN_RE.match(clean)
+                    if m_zfn:
+                        name = m_zfn.group(1)
+                        end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean or (idx + 1 < len(clean_lines) and "{" in clean_lines[idx + 1]) else lineno
+                        if name not in seen_names:
+                            seen_names.add(name)
+                            symbols.append(MLFileSymbol(name=name, kind="fn", start_line=lineno, end_line=end_line))
+            elif brace_depth == 1:
+                m_zfn = _ZIG_FN_RE.match(clean)
+                if m_zfn:
+                    name = m_zfn.group(1)
+                    end_line = _find_matching_brace_line(clean_lines, idx) if "{" in clean or (idx + 1 < len(clean_lines) and "{" in clean_lines[idx + 1]) else lineno
+                    if name not in seen_names:
+                        seen_names.add(name)
+                        symbols.append(MLFileSymbol(name=name, kind="fn", start_line=lineno, end_line=end_line))
         else:
             if stripped.startswith("#include"):
                 header_ranges.append((lineno, lineno))
@@ -902,6 +936,21 @@ def build_multilang_imports(files: dict[str, str], source: str, rel_path: str, l
                     _resolve_repo_include(files, rel_path, jq_path)
                     or _resolve_repo_include(files, rel_path, f"lib/{jq_path}")
                     or _resolve_repo_include(files, rel_path, f"{tgt}/{tgt}.jq")
+                )
+                rec = {"line": lineno, "raw": s, "target": tgt}
+                if resolved:
+                    rec["resolved_path"] = resolved
+                imports.append(rec)
+        elif lang == "zig":
+            for m_zimp in _ZIG_IMPORT_RE.finditer(s):
+                tgt = m_zimp.group(1)
+                if tgt in ("std", "builtin", "root", "host", "host.zig"):
+                    continue
+                zig_path = tgt if tgt.endswith(".zig") else f"{tgt}.zig"
+                resolved = (
+                    _resolve_repo_include(files, rel_path, zig_path)
+                    or _resolve_repo_include(files, rel_path, f"src/{zig_path}")
+                    or _resolve_repo_include(files, rel_path, f"lib/{zig_path}")
                 )
                 rec = {"line": lineno, "raw": s, "target": tgt}
                 if resolved:
