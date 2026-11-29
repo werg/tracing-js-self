@@ -6,14 +6,15 @@ Streams all input shards line-by-line (never materializes the 1 GB corpus in RAM
   2. runs/wave13a-tcl-awk/wave13a-tcl-awk.jsonl               (244 rows)
   3. runs/wave13b-targeted-bottlenecks/wave13b-targeted-bottlenecks.jsonl (144 rows)
   4. runs/wave13c-wasm-lua-jq/wave13c-wasm-lua-jq.jsonl       (362 rows)
-  5. runs/wave14-zig-osswasm/wave14-zig-osswasm.jsonl         (~206 rows)
+  5. runs/wave14-zig-osswasm/wave14-zig-osswasm.jsonl         (206 rows)
+  6. runs/wave15-deep-oss-fullstack/wave15-deep-oss-fullstack.jsonl (192 rows)
 
 Audits strict 5-axis zero-leakage against ALL 3 frozen held-out benchmarks:
   - runs/realexecbench-v1/benchmark.jsonl
   - runs/polyglot-bench-v1/benchmark.jsonl
   - runs/polyglot-bench-v1-ext/benchmark.jsonl
 
-Also checks 0 duplicate task IDs and 0 duplicate taskHashes across the entire ~11,147-row corpus.
+Also checks 0 duplicate task IDs and 0 duplicate taskHashes across the entire ~11,339-row corpus.
 Use `--audit-only` to run the full streaming audit without writing the ~1 GB merged output file.
 """
 
@@ -57,6 +58,7 @@ def default_input_shards() -> list[tuple[str, Path]]:
         ("wave13b-targeted-bottlenecks", _resolve_existing("wave13b-targeted-bottlenecks/wave13b-targeted-bottlenecks.jsonl")),
         ("wave13c-wasm-lua-jq", _resolve_existing("wave13c-wasm-lua-jq/wave13c-wasm-lua-jq.jsonl")),
         ("wave14-zig-osswasm", _resolve_existing("wave14-zig-osswasm/wave14-zig-osswasm.jsonl")),
+        ("wave15-deep-oss-fullstack", _resolve_existing("wave15-deep-oss-fullstack/wave15-deep-oss-fullstack.jsonl")),
     ]
 
 
