@@ -581,6 +581,7 @@ def likelihood_advantages(
     opsd_log_ratio_sum = 0.0
     opsd_log_ratio_tokens = 0
     valid_set = set(valid_indices)
+    opsd_center_deltas = bool(config.get("opsd_center_deltas", False))
     if opsd_coef > 0:
         for index, record in enumerate(records):
             sample0 = (record.get("samples") or [None])[0]
@@ -598,16 +599,15 @@ def likelihood_advantages(
             if not gate_pass:
                 continue
             base_adv = advantages[index]
-            tok_deltas: list[float] = []
-            tok_adv: list[float] = []
+            clipped_diffs: list[float] = []
             for s_lp, t_lp in zip(s_lps, t_lps):
                 diff = float(t_lp) - float(s_lp)
-                clipped = max(-opsd_clip, min(opsd_clip, diff))
-                delta = opsd_coef * clipped
-                tok_deltas.append(delta)
-                tok_adv.append(base_adv + delta)
+                clipped_diffs.append(max(-opsd_clip, min(opsd_clip, diff)))
                 opsd_log_ratio_sum += diff
                 opsd_log_ratio_tokens += 1
+            center = statistics.fmean(clipped_diffs) if (opsd_center_deltas and clipped_diffs) else 0.0
+            tok_deltas = [opsd_coef * (c - center) for c in clipped_diffs]
+            tok_adv = [base_adv + delta for delta in tok_deltas]
             opsd_token_deltas[index] = tok_deltas
             token_advantages[index] = tok_adv
             opsd_active_rollouts += 1
@@ -691,6 +691,7 @@ DIFFICULTY_SAMPLING_DEFAULTS: dict[str, Any] = {
     "handover_boost": 1.0,
     "cli_stateful_boost": 1.0,
     "spec_to_exec_boost": 1.0,
+    "max_weight": 8.0,
 }
 
 
@@ -734,6 +735,11 @@ def difficulty_weight(row: dict, config: dict, state: dict) -> float:
               and last_mean_tok is not None
               and last_mean_tok <= float(ds["easy_token_threshold"])):
             weight *= float(ds["easy_weight"])
+    raw_max_weight = ds.get("max_weight")
+    if raw_max_weight is not None:
+        max_w = float(raw_max_weight)
+        if math.isfinite(max_w) and max_w > 0:
+            weight = min(weight, max_w)
     return max(weight, 1e-12)
 
 

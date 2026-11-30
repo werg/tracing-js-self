@@ -97,9 +97,11 @@ DEFAULTS: dict[str, Any] = {
     "opsd_max_trace_chars": 12000,
     "opsd_teacher": "self",
     "opsd_norm_mode": "trajectory",
+    "opsd_center_deltas": False,
     "rl_group_temperature_spread": 0.0,
     "multiturn_rollout_fraction": 0.0,
     "multiturn_opsd_on_failure": False,
+    "multiturn_failure_anchor_weight": None,
     "handover_pressure_tokens": None,
     "handover_continuation_opsd": False,
     "enable_handover_on_long_tasks": False,
@@ -122,6 +124,9 @@ DEFAULTS: dict[str, Any] = {
     "prompt_style": "standard",
     "rl_prompts_per_step": 1,
     "rl_token_normalization": "none",
+    "rl_max_length_scale": 4.0,
+    "rl_min_length_scale": 0.25,
+    "rl_length_norm_floor_tokens": 64,
     "rollout_concurrency": 1,
     "lr_schedule": "constant",
     "lr_warmup_fraction": 0.0,
@@ -317,9 +322,26 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
             raise ValueError(f"{name} must be a positive integer")
     for name in ("checkpoint_every_update", "enforce_turn_budget",
                  "compress_only_accurate_groups", "multiturn_opsd_on_failure",
-                 "handover_continuation_opsd", "enable_handover_on_long_tasks"):
+                 "handover_continuation_opsd", "enable_handover_on_long_tasks",
+                 "opsd_center_deltas"):
         if not isinstance(config[name], bool):
             raise ValueError(f"{name} must be a boolean")
+    if config["multiturn_failure_anchor_weight"] is not None:
+        val = config["multiturn_failure_anchor_weight"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+            raise ValueError("multiturn_failure_anchor_weight must be null or finite and nonnegative")
+    if config["rl_max_length_scale"] is not None:
+        val = config["rl_max_length_scale"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 1.0:
+            raise ValueError("rl_max_length_scale must be null or >= 1.0")
+    if config["rl_min_length_scale"] is not None:
+        val = config["rl_min_length_scale"]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or not 0.0 < val <= 1.0:
+            raise ValueError("rl_min_length_scale must be null or in (0, 1]")
+    if (isinstance(config["rl_length_norm_floor_tokens"], bool)
+            or not isinstance(config["rl_length_norm_floor_tokens"], int)
+            or config["rl_length_norm_floor_tokens"] <= 0):
+        raise ValueError("rl_length_norm_floor_tokens must be a positive integer")
     pressure_toks = config.get("handover_pressure_tokens")
     if pressure_toks is not None and (isinstance(pressure_toks, bool) or not isinstance(pressure_toks, int) or pressure_toks <= 0):
         raise ValueError("handover_pressure_tokens must be null or a positive integer")
@@ -461,6 +483,10 @@ def load_config(path: Path | None = None, overrides: dict | None = None) -> dict
         value = ds[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError(f"difficulty_sampling.{name} must be finite and positive")
+    if ds.get("max_weight") is not None:
+        mw = ds["max_weight"]
+        if isinstance(mw, bool) or not isinstance(mw, (int, float)) or not math.isfinite(mw) or mw <= 0:
+            raise ValueError("difficulty_sampling.max_weight must be null or finite and positive")
     for name in ("hard_ll_threshold", "easy_ll_threshold"):
         value = ds[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -2741,17 +2767,23 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                             turn_target = turns[k]
                     if turn_target is None:
                         continue
-                    eff_anchor = (
-                        float(raw_tool_anchor)
-                        if (turn_target.get("is_tool_call") and raw_tool_anchor is not None)
-                        else base_anchor
-                    )
+                    raw_mt_fail_anchor = config.get("multiturn_failure_anchor_weight")
+                    if raw_mt_fail_anchor is not None:
+                        eff_anchor = float(raw_mt_fail_anchor)
+                    else:
+                        eff_anchor = (
+                            float(raw_tool_anchor)
+                            if (turn_target.get("is_tool_call") and raw_tool_anchor is not None)
+                            else base_anchor
+                        )
                     fail_kwargs: dict[str, Any] = {
                         "opsd_coef": float(config.get("opsd_coef", 0.0)),
                         "opsd_clip": float(config.get("opsd_clip", 5.0)),
                         "teacher_scorer": teacher_scorer,
                         "anchor_weight": eff_anchor,
                     }
+                    if bool(config.get("opsd_center_deltas", False)) and _accepts_kwarg(adapter.score_rollout_turn_failure, "opsd_center_deltas"):
+                        fail_kwargs["opsd_center_deltas"] = True
                     if row_is_spec and _accepts_kwarg(adapter.score_rollout_turn_failure, "task"):
                         fail_kwargs["task"] = row["task"]
                     credit = adapter.score_rollout_turn_failure(
@@ -2818,14 +2850,19 @@ def train_rl(bridge: Any, adapter: Any, rows: list[dict], config: dict, output_d
                     pre_prefix = pre_msgs[:-1] if (pre_msgs and pre_msgs[-1].get("role") == "assistant") else pre_msgs
                     if not pre_prefix:
                         continue
+                    ho_kwargs: dict[str, Any] = {
+                        "opsd_coef": float(config.get("opsd_coef", 0.0)),
+                        "opsd_clip": float(config.get("opsd_clip", 5.0)),
+                        "teacher_scorer": teacher_scorer,
+                        "full_trace_text": gold_pre_trace,
+                    }
+                    if bool(config.get("opsd_center_deltas", False)) and _accepts_kwarg(adapter.score_handover_opsd, "opsd_center_deltas"):
+                        ho_kwargs["opsd_center_deltas"] = True
                     ho_credit = adapter.score_handover_opsd(
                         h_sample,
                         pre_prefix,
                         remaining_gold,
-                        opsd_coef=float(config.get("opsd_coef", 0.0)),
-                        opsd_clip=float(config.get("opsd_clip", 5.0)),
-                        teacher_scorer=teacher_scorer,
-                        full_trace_text=gold_pre_trace,
+                        **ho_kwargs,
                     )
                     ho_deltas = ho_credit.get("opsd_token_deltas")
                     if ho_deltas is not None and int(ho_credit.get("opsd_tokens_scored", 0) or 0) > 0:

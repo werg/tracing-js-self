@@ -411,6 +411,23 @@ class TinkerAdapter:
         self.rl_token_normalization = self.config.get("rl_token_normalization", "none")
         if self.rl_token_normalization not in {"none", "trajectory"}:
             raise ValueError("rl_token_normalization must be none or trajectory")
+        raw_max_scale = self.config.get("rl_max_length_scale", 4.0)
+        if raw_max_scale is None:
+            self.rl_max_length_scale = None
+        else:
+            self.rl_max_length_scale = _finite(raw_max_scale, "rl_max_length_scale")
+            if self.rl_max_length_scale < 1.0:
+                raise ValueError("rl_max_length_scale must be >= 1.0 or None")
+        raw_min_scale = self.config.get("rl_min_length_scale", 0.25)
+        if raw_min_scale is None:
+            self.rl_min_length_scale = None
+        else:
+            self.rl_min_length_scale = _finite(raw_min_scale, "rl_min_length_scale")
+            if not 0.0 < self.rl_min_length_scale <= 1.0:
+                raise ValueError("rl_min_length_scale must be in (0, 1] or None")
+        self.rl_length_norm_floor_tokens = _positive_int(
+            self.config.get("rl_length_norm_floor_tokens", 64), "rl_length_norm_floor_tokens"
+        )
         self.opsd_norm_mode = self.config.get("opsd_norm_mode", "trajectory")
         if self.opsd_norm_mode not in {"trajectory", "sqrt", "none"}:
             raise ValueError("opsd_norm_mode must be trajectory, sqrt, or none")
@@ -1031,6 +1048,7 @@ class TinkerAdapter:
         teacher_scorer=None,
         anchor_weight: float = 0.0,
         task: Mapping[str, Any] | None = None,
+        opsd_center_deltas: bool = False,
     ) -> dict[str, Any]:
         """Score a failing rollout turn's thinking under C3_user_front or Privileged Hidden-Source OPSD."""
         if sample.get("provenance_error"):
@@ -1139,12 +1157,16 @@ class TinkerAdapter:
                         raise AdapterError("Multiturn teacher scoring returned misaligned log probabilities")
                     t_lps = [_finite(v, "teacher thinking logprob") for v in t_values[-len(z_tokens):]]
                     opsd_token_deltas = [0.0] * len(token_ids)
-                    for offset, (s_lp, t_lp) in enumerate(zip(z_s_lps, t_lps)):
+                    clipped_diffs: list[float] = []
+                    for s_lp, t_lp in zip(z_s_lps, t_lps):
                         diff = float(t_lp) - float(s_lp)
                         clipped = max(-opsd_clip, min(opsd_clip, diff))
-                        opsd_token_deltas[think_start + offset] = opsd_coef * clipped
+                        clipped_diffs.append(clipped)
                         log_ratio_sum += diff
                         opsd_tokens_scored += 1
+                    center = statistics.fmean(clipped_diffs) if (opsd_center_deltas and clipped_diffs) else 0.0
+                    for offset, clipped in enumerate(clipped_diffs):
+                        opsd_token_deltas[think_start + offset] = opsd_coef * (clipped - center)
 
         anchor_sample: dict[str, Any] | None = None
         target_tokens = [int(t) for t in (turn_target.get("target_action_tokens") or [])]
@@ -1289,6 +1311,7 @@ class TinkerAdapter:
         opsd_clip: float = 5.0,
         teacher_scorer=None,
         full_trace_text: str | None = None,
+        opsd_center_deltas: bool = False,
     ) -> dict[str, Any]:
         """Distill privileged continuation-oracle teacher logprobs onto a student's `context.handover` call tokens."""
         if handover_sample.get("provenance_error") or opsd_coef <= 0:
@@ -1347,13 +1370,14 @@ class TinkerAdapter:
         if len(t_values) != len(t_full):
             raise AdapterError("Handover OPSD teacher scoring returned misaligned log probabilities")
         t_lps = [_finite(v, "handover OPSD teacher logprob") for v in t_values[-len(token_ids) :]]
-        opsd_token_deltas: list[float] = []
+        clipped_diffs: list[float] = []
         log_ratio_sum = 0.0
         for s_lp, t_lp in zip(raw_logprobs, t_lps):
             diff = float(t_lp) - float(s_lp)
-            clipped = max(-opsd_clip, min(opsd_clip, diff))
-            opsd_token_deltas.append(opsd_coef * clipped)
+            clipped_diffs.append(max(-opsd_clip, min(opsd_clip, diff)))
             log_ratio_sum += diff
+        center = statistics.fmean(clipped_diffs) if (opsd_center_deltas and clipped_diffs) else 0.0
+        opsd_token_deltas = [opsd_coef * (c - center) for c in clipped_diffs]
         return {
             "opsd_token_deltas": opsd_token_deltas,
             "opsd_tokens_scored": len(opsd_token_deltas),
@@ -1822,11 +1846,15 @@ class TinkerAdapter:
         for trajectory, traj_len in zip(trajectories, traj_lengths):
             is_anchor_traj = bool(trajectory.get("is_anchor"))
             raw_advantage = _finite(trajectory["advantage"], "advantage")
-            scale = (
-                (mean_traj_len / traj_len)
-                if (not is_anchor_traj and self.rl_token_normalization == "trajectory" and traj_len > 0)
-                else 1.0
-            )
+            if not is_anchor_traj and self.rl_token_normalization == "trajectory" and traj_len > 0:
+                denom_len = max(float(traj_len), float(self.rl_length_norm_floor_tokens))
+                scale = mean_traj_len / denom_len
+                if self.rl_max_length_scale is not None:
+                    scale = min(scale, self.rl_max_length_scale)
+                if self.rl_min_length_scale is not None:
+                    scale = max(scale, self.rl_min_length_scale)
+            else:
+                scale = 1.0
             advantage = raw_advantage * scale
             if not is_anchor_traj and self.rl_token_normalization == "trajectory" and traj_len > 0:
                 if self.opsd_norm_mode == "trajectory":

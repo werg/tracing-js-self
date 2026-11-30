@@ -57,6 +57,7 @@ CPP_HTTP_CLIENT_CPP = r"""#include "http_client.hpp"
 #include <arpa/inet.h>
 #include <cstdio>
 #include <cstring>
+#include <netdb.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -87,16 +88,24 @@ HttpResp http_request(
     int port = 80;
     parse_host_port(base_url, host, port);
 
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return out;
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1 ||
-        connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        close(fd);
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    std::string port_str = std::to_string(port);
+    if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
         return out;
     }
+    int fd = -1;
+    for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return out;
 
     std::ostringstream req;
     req << method << " " << path << " HTTP/1.1\r\n"
