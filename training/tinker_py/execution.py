@@ -2537,6 +2537,93 @@ def canonicalize_http_request_args(args: Any) -> dict[str, Any] | None:
     return None
 
 
+_DEFAULT_TRANSPORT_CONTENT_TYPES: frozenset[str] = frozenset({
+    "application/x-www-form-urlencoded",
+    "text/plain",
+})
+
+
+def _normalize_content_type_media_type(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    media_type = value.split(";", 1)[0].strip().lower()
+    return media_type or None
+
+
+def _is_default_transport_content_type(value: Any) -> bool:
+    media = _normalize_content_type_media_type(value)
+    return media is not None and media in _DEFAULT_TRANSPORT_CONTENT_TYPES
+
+
+def _http_body_is_present(body: Any) -> bool:
+    if body is None or body == "":
+        return False
+    if isinstance(body, (str, bytes, bytearray)):
+        return len(body) > 0
+    return True
+
+
+def _normalize_header_entries(headers: Any) -> dict[str, Any] | None:
+    if not isinstance(headers, dict):
+        return None
+    out: dict[str, Any] = {}
+    for k, v in headers.items():
+        if not isinstance(k, str):
+            return None
+        lk = k.strip().lower()
+        if not lk or lk in out:
+            return None
+        out[lk] = v.strip() if isinstance(v, str) else v
+    return out
+
+
+def _http_headers_semantically_equal(
+    actual_headers: Any,
+    expected_headers: Any,
+    *,
+    has_body: bool = False,
+) -> bool:
+    if describe_graph([actual_headers]) == describe_graph([expected_headers]):
+        return True
+    actual_map = _normalize_header_entries(actual_headers)
+    expected_map = _normalize_header_entries(expected_headers)
+    if actual_map is None or expected_map is None:
+        return False
+
+    for key, actual_val in actual_map.items():
+        if key == "content-type":
+            continue
+        if key not in expected_map:
+            return False
+        expected_val = expected_map[key]
+        if isinstance(actual_val, str) and isinstance(expected_val, str):
+            a_cmp = actual_val.lower() if key == "accept" else actual_val
+            e_cmp = expected_val.lower() if key == "accept" else expected_val
+            if a_cmp != e_cmp:
+                return False
+        elif describe_graph([actual_val]) != describe_graph([expected_val]):
+            return False
+    for key in expected_map:
+        if key == "content-type":
+            continue
+        if key not in actual_map:
+            return False
+
+    actual_has_ct = "content-type" in actual_map
+    expected_has_ct = "content-type" in expected_map
+    if not actual_has_ct and not expected_has_ct:
+        return True
+    if actual_has_ct and expected_has_ct:
+        actual_media = _normalize_content_type_media_type(actual_map["content-type"])
+        expected_media = _normalize_content_type_media_type(expected_map["content-type"])
+        if actual_media is not None and expected_media is not None:
+            return actual_media == expected_media
+        return describe_graph([actual_map["content-type"]]) == describe_graph([expected_map["content-type"]])
+    if not actual_has_ct and expected_has_ct:
+        return bool(has_body) and _is_default_transport_content_type(expected_map["content-type"])
+    return False
+
+
 def _http_bodies_semantically_equal(actual_body: Any, expected_body: Any, *, strict_bytes: bool = False) -> bool:
     if describe_graph([actual_body]) == describe_graph([expected_body]):
         return True
@@ -2623,9 +2710,13 @@ def _expected_arguments_match(
             return (
                 actual_canon["url"] == expected_canon["url"]
                 and actual_canon["method"] == expected_canon["method"]
-                and describe_graph([actual_canon["headers"]]) == describe_graph([expected_canon["headers"]])
                 and _http_bodies_semantically_equal(
                     actual_canon["body"], expected_canon["body"], strict_bytes=strict_http_body_bytes
+                )
+                and _http_headers_semantically_equal(
+                    actual_canon["headers"],
+                    expected_canon["headers"],
+                    has_body=_http_body_is_present(expected_canon["body"]),
                 )
             )
     if isinstance(call_args, list) and isinstance(expected_args, list) and len(call_args) == len(expected_args):

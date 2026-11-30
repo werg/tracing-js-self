@@ -8,7 +8,7 @@ import {encodeReadable, decodeReadable, prepareTinkerTask, exportTinkerExample,
   parseStudentAction, normalizedSourceHash,
   assistantVisibleText, assistantThinkingText, isCommutativeReadCall,
   coalesceParallelToolMessages,
-  canonicalizeOperationName, canonicalizeHttpRequestArgs, BUILTIN_OPERATIONS} from '../src/training/tinker-execution.js';
+  canonicalizeOperationName, canonicalizeHttpRequestArgs, httpHeadersSemanticallyEqual, BUILTIN_OPERATIONS} from '../src/training/tinker-execution.js';
 import {describeGraph, realizeGraph} from '../src/training/graph.js';
 import {auditCausalPrefixPair} from '../src/training/tinker-supervision.js';
 import {hardEffectfulTasks, hardEffectfulTemplates} from '../src/training/tinker-hard-effectful.js';
@@ -1822,4 +1822,19 @@ test('batchParallelReads coalesces independent reads safely and preserves causal
   ]);
   assert.equal(dep.parallelTurns, 0);
   assert.equal(dep.turnsAfter, 3);
+});
+
+test('httpHeadersSemanticallyEqual allows omitted transport-default content-type on body requests while strictly enforcing all other headers', async () => {
+  assert.equal(httpHeadersSemanticallyEqual({}, {'content-type': 'application/x-www-form-urlencoded'}, true), true);
+  assert.equal(httpHeadersSemanticallyEqual({}, {'content-type': 'text/plain'}, true), true);
+  assert.equal(httpHeadersSemanticallyEqual({}, {'content-type': 'text/plain; charset=utf-8'}, true), true);
+  assert.equal(httpHeadersSemanticallyEqual({Authorization: 'Bearer tok'}, {authorization: 'Bearer tok', 'content-type': 'text/plain'}, true), true);
+  assert.equal(httpHeadersSemanticallyEqual({'Content-Type': 'Application/JSON', 'X-Tag': 'v1'}, {'content-type': 'application/json; charset=utf-8', 'x-tag': 'v1'}, true), true);
+
+  assert.equal(httpHeadersSemanticallyEqual({}, {'content-type': 'application/x-www-form-urlencoded'}, false), false);
+  assert.equal(httpHeadersSemanticallyEqual({}, {'content-type': 'application/json'}, true), false);
+  assert.equal(httpHeadersSemanticallyEqual({'content-type': 'application/json'}, {'content-type': 'text/plain'}, true), false);
+  assert.equal(httpHeadersSemanticallyEqual({}, {authorization: 'Bearer tok', 'content-type': 'text/plain'}, true), false);
+  assert.equal(httpHeadersSemanticallyEqual({'x-a': '1'}, {'x-a': '1', cookie: 'sid=1'}, true), false);
+  assert.equal(httpHeadersSemanticallyEqual({'content-type': 'application/json'}, {}, true), false);
 });

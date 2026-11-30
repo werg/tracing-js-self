@@ -2305,6 +2305,80 @@ export function canonicalizeHttpRequestArgs(args) {
   return null;
 }
 
+const DEFAULT_TRANSPORT_CONTENT_TYPES = new Set([
+  'application/x-www-form-urlencoded',
+  'text/plain',
+]);
+
+function normalizeContentTypeMediaType(value) {
+  if (typeof value !== 'string') return null;
+  const mediaType = value.split(';')[0].trim().toLowerCase();
+  return mediaType || null;
+}
+
+function isDefaultTransportContentType(value) {
+  const media = normalizeContentTypeMediaType(value);
+  return media !== null && DEFAULT_TRANSPORT_CONTENT_TYPES.has(media);
+}
+
+function httpBodyIsPresent(body) {
+  if (body === null || body === undefined || body === '') return false;
+  if (typeof body === 'string') return body.length > 0;
+  if (ArrayBuffer.isView(body)) return body.byteLength > 0;
+  return true;
+}
+
+function normalizeHeaderEntries(headers) {
+  if (!plain(headers)) return null;
+  const out = new Map();
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = String(k).trim().toLowerCase();
+    if (!lk || out.has(lk)) return null;
+    out.set(lk, typeof v === 'string' ? v.trim() : v);
+  }
+  return out;
+}
+
+export function httpHeadersSemanticallyEqual(actualHeaders, expectedHeaders, hasBody = false) {
+  if (isDeepStrictEqual(actualHeaders, expectedHeaders)) return true;
+  const actualMap = normalizeHeaderEntries(actualHeaders);
+  const expectedMap = normalizeHeaderEntries(expectedHeaders);
+  if (actualMap === null || expectedMap === null) return false;
+
+  for (const [key, actualVal] of actualMap.entries()) {
+    if (key === 'content-type') continue;
+    if (!expectedMap.has(key)) return false;
+    const expectedVal = expectedMap.get(key);
+    if (typeof actualVal === 'string' && typeof expectedVal === 'string') {
+      const aCmp = key === 'accept' ? actualVal.toLowerCase() : actualVal;
+      const eCmp = key === 'accept' ? expectedVal.toLowerCase() : expectedVal;
+      if (aCmp !== eCmp) return false;
+    } else if (!isDeepStrictEqual(actualVal, expectedVal)) {
+      return false;
+    }
+  }
+  for (const key of expectedMap.keys()) {
+    if (key === 'content-type') continue;
+    if (!actualMap.has(key)) return false;
+  }
+
+  const actualHasCt = actualMap.has('content-type');
+  const expectedHasCt = expectedMap.has('content-type');
+  if (!actualHasCt && !expectedHasCt) return true;
+  if (actualHasCt && expectedHasCt) {
+    const actualMedia = normalizeContentTypeMediaType(actualMap.get('content-type'));
+    const expectedMedia = normalizeContentTypeMediaType(expectedMap.get('content-type'));
+    if (actualMedia !== null && expectedMedia !== null) {
+      return actualMedia === expectedMedia;
+    }
+    return isDeepStrictEqual(actualMap.get('content-type'), expectedMap.get('content-type'));
+  }
+  if (!actualHasCt && expectedHasCt) {
+    return Boolean(hasBody) && isDefaultTransportContentType(expectedMap.get('content-type'));
+  }
+  return false;
+}
+
 function httpBodiesSemanticallyEqual(actualBody, expectedBody, strictBytes = false) {
   if (isDeepStrictEqual(actualBody, expectedBody)) return true;
   if (strictBytes || typeof actualBody !== 'string' || typeof expectedBody !== 'string') return false;
@@ -2389,8 +2463,12 @@ function expectedArgumentsMatch(operation, callArgs, encodedArgs, candidate, isN
     if (actualCanon !== null && expectedCanon !== null) {
       return actualCanon.url === expectedCanon.url
         && actualCanon.method === expectedCanon.method
-        && isDeepStrictEqual(actualCanon.headers, expectedCanon.headers)
-        && httpBodiesSemanticallyEqual(actualCanon.body, expectedCanon.body, strictHttpBodyBytes);
+        && httpBodiesSemanticallyEqual(actualCanon.body, expectedCanon.body, strictHttpBodyBytes)
+        && httpHeadersSemanticallyEqual(
+          actualCanon.headers,
+          expectedCanon.headers,
+          httpBodyIsPresent(expectedCanon.body),
+        );
     }
   }
   // Fallback: semantic flat value match on non-HTTP external calls (no $ref pointer ceremony).
