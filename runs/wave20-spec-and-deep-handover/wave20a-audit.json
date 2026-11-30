@@ -1,0 +1,154 @@
+{
+  "schema": "wave20a-wave19-spec-to-exec-audit/v1",
+  "passed": true,
+  "family_spec_invariance": {
+    "passed": true,
+    "rows_audited": 258,
+    "unique_families": 62,
+    "unique_source_hashes": 70,
+    "family_spec_mismatches": [],
+    "source_hash_spec_mismatches": [],
+    "leakage_failures": [],
+    "leakage_failure_count": 0,
+    "naturalness_failures": [],
+    "naturalness_failure_count": 0,
+    "code_tool_violations": []
+  },
+  "naturalness_and_source_leakage": {
+    "passed": true,
+    "rows_audited": 258,
+    "naturalness_failure_count": 0,
+    "naturalness_failures": [],
+    "source_leakage_failure_count": 0,
+    "source_leakage_failures": []
+  },
+  "scripted_tool_hygiene": {
+    "passed": true,
+    "rows_audited": 258,
+    "ut_wrapper_count": 0,
+    "ut_violations": [],
+    "unused_scripted_tool_decl_count": 0,
+    "unused_scripted_tool_decls": [],
+    "dangling_scripted_fs_exists_count": 0,
+    "dangling_scripted_fs_exists": [],
+    "code_tool_violation_count": 0,
+    "code_tool_violations": []
+  },
+  "zero_leakage_vs_7_benchmarks": {
+    "passed": true,
+    "benchmarks_checked": 7,
+    "missing_benchmarks": [],
+    "candidate_counts": {
+      "id": 516,
+      "family": 62,
+      "sourceHash": 70,
+      "taskHash": 258,
+      "split_component": 129,
+      "oss_repo": 62
+    },
+    "by_benchmark": {
+      "realexecbench-v1": {
+        "rows": 256,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "polyglot-bench-v1": {
+        "rows": 160,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "polyglot-bench-v1-ext": {
+        "rows": 80,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "polyglot-bench-v1-fp": {
+        "rows": 20,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "real-polyglot-bench-v2": {
+        "rows": 150,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "spec-exec-bench-v1": {
+        "rows": 89,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "spec-exec-bench-v2": {
+        "rows": 208,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      }
+    }
+  },
+  "replay_stats": {
+    "ok": 258
+  },
+  "replay_failures": [],
+  "build_skips": {},
+  "preflight_65k": {
+    "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    "max_context_tokens": 65536,
+    "input_rows": 258,
+    "passed_rows": 258,
+    "dropped_rows": 0,
+    "pass_rate": 1.0,
+    "max_total_tokens": 6517,
+    "mean_total_tokens": 4465.7,
+    "max_prompt_tokens": 2527,
+    "mean_prompt_tokens": 1984.8,
+    "dropped_samples": []
+  }
+}

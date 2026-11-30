@@ -1,0 +1,117 @@
+{
+  "schema": "wave20b-deep-oss-handover-audit/v1",
+  "passed": true,
+  "zero_leakage_vs_7_benchmarks": {
+    "passed": true,
+    "benchmarks_checked": 7,
+    "missing_benchmarks": [],
+    "candidate_counts": {
+      "id": 96,
+      "family": 24,
+      "sourceHash": 32,
+      "taskHash": 96,
+      "split_component": 48,
+      "oss_repo": 24
+    },
+    "by_benchmark": {
+      "realexecbench-v1": {
+        "rows": 256,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "polyglot-bench-v1": {
+        "rows": 160,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "polyglot-bench-v1-ext": {
+        "rows": 80,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "polyglot-bench-v1-fp": {
+        "rows": 20,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "real-polyglot-bench-v2": {
+        "rows": 150,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "spec-exec-bench-v1": {
+        "rows": 89,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      },
+      "spec-exec-bench-v2": {
+        "rows": 208,
+        "clean": true,
+        "overlaps": {
+          "id": 0,
+          "family": 0,
+          "sourceHash": 0,
+          "taskHash": 0,
+          "split_component": 0,
+          "oss_repo": 0
+        }
+      }
+    }
+  },
+  "preflight_65k": {
+    "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    "max_context_tokens": 65536,
+    "input_rows": 96,
+    "passed_rows": 96,
+    "dropped_rows": 0,
+    "pass_rate": 1.0,
+    "total_expanded_sft_segments": 176,
+    "max_segment_tokens": 19080,
+    "mean_segment_tokens": 10531.4,
+    "dropped_samples": []
+  },
+  "divergent_causal_pairs": 48,
+  "handover_rows_with_segments": 64
+}
