@@ -142,6 +142,9 @@ def is_real_oss_row(row: Mapping[str, Any]) -> bool:
     if not origin or origin == "unknown":
         has_oss_marker = bool(
             meta.get("real_oss") is True
+            or meta.get("realOss") is True
+            or meta.get("oss_repo")
+            or meta.get("oss_url")
             or meta.get("repo")
             or meta.get("repository")
             or meta.get("package")
@@ -158,30 +161,190 @@ def is_real_oss_row(row: Mapping[str, Any]) -> bool:
     return True
 
 
+def _is_vendor_file_path(fname: str, content: str) -> bool:
+    low = str(fname or "").lower()
+    if any(seg in low for seg in ("vendor/", "/vendor/", "node_modules/", "third_party/", "org/")):
+        return True
+    if low.startswith("lib/") and len(content) > 6000:
+        return True
+    return False
+
+
 def extract_source_text(task: Mapping[str, Any], *, prefer_entry_file: bool = True) -> str:
-    """Return primary source code text for a single-file or multi-file task."""
+    """Return primary source code text for a single-file, multi-file, or SQL task."""
+    files_map = task.get("files")
     src = task.get("source")
-    if isinstance(src, str) and src.strip():
+    if isinstance(files_map, Mapping) and len(files_map) > 1:
+        files = files_map
+    elif isinstance(src, str) and src.strip():
         return src
-    if isinstance(src, Mapping):
+    elif isinstance(src, Mapping):
         files = src
-    elif isinstance(task.get("files"), Mapping):
-        files = task["files"]
+    elif isinstance(files_map, Mapping):
+        files = files_map
     else:
+        query = task.get("query")
+        if isinstance(query, str) and query.strip():
+            return query.strip()
         return ""
     entry_file = task.get("entryFile")
     parts: list[str] = []
     if prefer_entry_file and isinstance(entry_file, str) and entry_file in files:
         content = files[entry_file]
         if isinstance(content, str) and content.strip():
-            parts.append(content)
+            parts.append(f"// file: {entry_file}\n{content}" if len(files) > 1 else content)
+    non_vendor: list[str] = []
+    vendor: list[str] = []
     for fname in sorted(files.keys()):
         if prefer_entry_file and fname == entry_file:
             continue
         content = files[fname]
-        if isinstance(content, str) and content.strip():
-            parts.append(f"// file: {fname}\n{content}" if len(files) > 1 else content)
+        if not isinstance(content, str) or not content.strip():
+            continue
+        if _is_vendor_file_path(fname, content):
+            vendor.append(fname)
+        else:
+            non_vendor.append(fname)
+    for fname in non_vendor + vendor:
+        content = files[fname]
+        parts.append(f"// file: {fname}\n{content}" if len(files) > 1 else content)
     return "\n\n".join(parts)
+
+
+def extract_distill_source_text(task: Mapping[str, Any], *, max_chars: int = 9500) -> str:
+    """Return source text for offline NL spec distillation (entry + app files first, SQL DDL + query, NEVER fixture rows)."""
+    lang = normalize_language(task)
+    if lang == "sql":
+        parts: list[str] = []
+        schema = str(task.get("schema") or "").strip()
+        query = str(task.get("query") or "").strip()
+        world_mode = str(task.get("worldMode") or "readonly").strip().lower()
+        ordered = bool(task.get("ordered", True))
+        parts.append(f"SQL worldMode: {world_mode} (ordered={ordered})")
+        if schema:
+            parts.append(f"Database Schema (DDL):\n{schema}")
+        if query:
+            parts.append(f"SQL Query / Transaction:\n{query}")
+        return "\n\n".join(parts)
+
+    files_map = task.get("files")
+    if isinstance(files_map, Mapping) and len(files_map) > 1:
+        entry_file = task.get("entryFile")
+        app_parts: list[str] = []
+        vendor_names: list[str] = []
+        if isinstance(entry_file, str) and entry_file in files_map:
+            content = files_map[entry_file]
+            if isinstance(content, str) and content.strip():
+                app_parts.append(f"// file: {entry_file}\n{content}")
+        for fname in sorted(files_map.keys()):
+            if fname == entry_file:
+                continue
+            content = files_map[fname]
+            if not isinstance(content, str) or not content.strip():
+                continue
+            if _is_vendor_file_path(fname, content):
+                vendor_names.append(fname)
+            else:
+                app_parts.append(f"// file: {fname}\n{content}")
+        if app_parts:
+            combined = "\n\n".join(app_parts)
+            if vendor_names:
+                combined += f"\n\n// Vendored OSS library files available: {', '.join(vendor_names[:12])}"
+            if len(combined) <= max_chars:
+                return combined
+            return combined[: max_chars - 36].rstrip() + "\n... (remaining source omitted) ..."
+
+    full = extract_source_text(task, prefer_entry_file=True)
+    if len(full) <= max_chars:
+        return full
+    return _clip_middle(full, max_chars)
+
+
+_IMPORT_ENV_TRAPS: frozenset[str] = frozenset({
+    "WCWIDTH_PYTHON",
+    "FALCON_CUSTOM_HTTP_METHODS",
+    "FALCON_DECORATE_ON_REQUEST",
+    "PYRSISTENT_NO_C_EXTENSION",
+})
+
+
+def is_unfair_spec_to_exec_wrapper(row: Mapping[str, Any]) -> bool:
+    """Return True if a row is a harvested unit-test wrapper or has un-inferrable import-time env traps."""
+    task = row.get("task") if isinstance(row.get("task"), Mapping) else {}
+    rid = str(row.get("id") or task.get("id") or "")
+    fam = str(row.get("family") or task.get("family") or "")
+    if "-ut-" in rid or ":ut:" in fam or "-ut-" in fam:
+        return True
+    src = extract_source_text(task)
+    if "def run(pos_args, kw_args):" in src or "def run(pos_args,kw_args):" in src:
+        return True
+    # Check for hidden library-import env.get traps on non-stateful rows
+    if str(task.get("worldMode") or "").strip().lower() != "stateful":
+        calls = (task.get("fixture") or {}).get("calls") or []
+        for c in calls:
+            if not isinstance(c, Mapping):
+                continue
+            op = str(c.get("operation") or c.get("name") or "")
+            args = c.get("arguments") or c.get("args") or []
+            if op == "env.get" and args and str(args[0]) in _IMPORT_ENV_TRAPS:
+                return True
+        for msg in row.get("messages") or []:
+            if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+                continue
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+                if str(fn.get("name") or "") == "env.get":
+                    raw_args = fn.get("arguments")
+                    if isinstance(raw_args, str) and any(k in raw_args for k in _IMPORT_ENV_TRAPS):
+                        return True
+    return False
+
+
+def _collect_used_external_ops(
+    task: Mapping[str, Any],
+    messages: Sequence[Mapping[str, Any]] | None = None,
+) -> set[str]:
+    """Collect the set of non-code-browsing external tool names actually used by a task/conversation."""
+    used: set[str] = set()
+    calls = (task.get("fixture") or {}).get("calls") or []
+    for c in calls:
+        if isinstance(c, Mapping):
+            op = str(c.get("operation") or c.get("name") or "").strip()
+            if op and op not in CODE_BROWSE_TOOLS:
+                used.add(op)
+    for msg in messages or []:
+        if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), Mapping) else tc
+            op = str(fn.get("name") or "").strip()
+            if op and op not in CODE_BROWSE_TOOLS:
+                used.add(op)
+    return used
+
+
+def prune_scripted_tool_declarations(
+    tool_declarations: Sequence[Mapping[str, Any]],
+    task: Mapping[str, Any],
+    messages: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """On non-stateful scripted tasks, keep ONLY declared tools actually invoked by the task.
+
+    Stateful tasks (`worldMode == "stateful"`) natively answer read probes such as `fs.exists`
+    live via `StatefulVirtualWorld`, so their full filtered tool set is preserved.
+    """
+    filtered = filter_spec_to_exec_tools(tool_declarations)
+    if str(task.get("worldMode") or "").strip().lower() == "stateful":
+        return filtered
+    used_ops = _collect_used_external_ops(task, messages)
+    if not used_ops:
+        return []
+    return [
+        t for t in filtered
+        if str((t.get("function") if isinstance(t.get("function"), Mapping) else t).get("name") or "") in used_ops
+    ]
 
 
 def is_spec_to_exec_row(row_or_task: Mapping[str, Any] | None) -> bool:
@@ -530,7 +693,30 @@ def polyglot_to_pseudocode(
     declared_tools: Sequence[str] | None = None,
     max_chars: int = 3500,
 ) -> str:
-    """Lexical block-structure pseudocode translator for C/C++/Java/Rust/WASM/polyglot fallback."""
+    """Lexical block-structure pseudocode translator for C/C++/Java/Rust/WASM/SQL/polyglot fallback."""
+    lang_low = str(language or "").strip().lower()
+    if lang_low == "sql":
+        stmts = [s.strip() for s in str(source or "").split(";") if s.strip()]
+        sql_lines: list[str] = ["PROCEDURE execute_sql_task():"]
+        has_dml = False
+        for idx, stmt in enumerate(stmts, 1):
+            compact = _compact_inline(stmt, 120)
+            upper = compact.upper()
+            if upper.startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER")):
+                has_dml = True
+                kind = upper.split()[0]
+                sql_lines.append(f"  STEP {idx} ({kind} mutation): apply data change on target table")
+            elif upper.startswith(("WITH", "SELECT")):
+                sql_lines.append(f"  STEP {idx} (QUERY): scan/join referenced tables, filter rows, aggregate/rank, and sort output")
+            else:
+                sql_lines.append(f"  STEP {idx}: execute database statement")
+        if has_dml:
+            sql_lines.append("  RETURN {columns, rows, mutatedTables}")
+        else:
+            sql_lines.append("  RETURN {columns, rows}")
+        res = "\n".join(sql_lines)
+        return res[:max_chars]
+
     tools = set(declared_tools or [])
     max_lines = max(24, min(180, max_chars // 28))
     lines: list[str] = []
@@ -1116,8 +1302,8 @@ def get_shared_inkling_adapter(model: str = DEFAULT_DISTILL_MODEL) -> Any:
             from .adapter import TinkerAdapter
             adapter = TinkerAdapter({
                 "model": model,
-                "effort": 0.25,
-                "max_tokens": 1536,
+                "effort": 0.2,
+                "max_tokens": 6144,
                 "temperature": 0.2,
             })
             adapter.create_sampling_client()
@@ -1142,7 +1328,7 @@ def _default_inkling_sampler(
             {"role": "system", "content": DISTILL_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
         ],
-        max_tokens=1536,
+        max_tokens=6144,
         temperature=0.2,
         seed=seed,
     )
@@ -1201,15 +1387,33 @@ def distill_nl_spec_with_inkling(
     meta = task.get("metadata") if isinstance(task.get("metadata"), Mapping) else {}
     entry = str(task.get("entry") or meta.get("upstreamSymbol") or "main")
     exec_kind = str(task.get("executionKind") or "call").strip().lower()
-    repo = str(meta.get("repo") or meta.get("repository") or meta.get("package") or "").strip()
+    repo = str(meta.get("oss_repo") or meta.get("repo") or meta.get("repository") or meta.get("package") or "").strip()
     docstrings = extract_real_docstrings(source, language=lang, entry=entry)
-    clipped_src = _clip_middle(source, 9000)
+    distill_src = extract_distill_source_text(task, max_chars=9500)
+    clipped_src = distill_src
+
+    sql_hint = ""
+    if lang == "sql":
+        wm = str(task.get("worldMode") or "readonly").strip().lower()
+        sql_hint = (
+            "SQL Output Contract note: Do NOT include raw SQL statements or CREATE TABLE blocks in the spec. "
+            "Describe every table, join condition, filter predicate, calculation, window/ranking rule, grouping, "
+            "tie-breaker ordering, exact output column names/aliases, and (for stateful DML) every row mutation "
+            f"in plain English. World mode is `{wm}`.\n"
+        )
+    elif lang == "wasm":
+        sql_hint = (
+            "WASM Note: Focus concisely on the exported entrypoint function's behavior, exact host calls "
+            "(`env.get`, `kv.get`, `kv.set`) with exact string keys/values, high-level algorithm, and exact "
+            "integer/scalar return value. Do NOT mention WASM stack opcodes, memory offsets, or `i32`/`i64` types.\n"
+        )
 
     base_prompt = (
         f"Source language (for your reading only; do NOT expose language-specific syntax in the spec): {lang}\n"
         f"Execution kind: {exec_kind}\n"
         f"Entrypoint: {entry}\n"
         + (f"Upstream OSS project: {repo}\n" if repo else "")
+        + sql_hint
         + "Declared external tools available to the executor:\n"
         + ("\n".join(tool_lines) if tool_lines else "- (none: pure computation)")
         + "\n\n"
@@ -1283,7 +1487,7 @@ def audit_spec_no_source_leakage(
 
     # 1. Check for source-language code fences (allow ```json ONLY for structured inputs/world if any, never source langs)
     code_fence_re = re.compile(
-        r"```(?:python|py|javascript|js|typescript|ts|jsx|tsx|c|cpp|c\+\+|java|rust|rs|wat|wasm|go|bash|sh|perl|lua|zig)\b",
+        r"```(?:python|py|javascript|js|typescript|ts|jsx|tsx|c|cpp|c\+\+|java|rust|rs|wat|wasm|wasm-ir|go|bash|sh|perl|lua|zig|haskell|hs|racket|rkt|tcl|awk|jq|sql)\b",
         re.IGNORECASE,
     )
     if code_fence_re.search(prompt):
@@ -1384,8 +1588,8 @@ def extract_spec_body_from_user_message(user_content: str) -> str:
     if idx < 0:
         return ""
     rest = text[idx + len(SPEC_SECTION_HEADER) :].lstrip("\n")
-    # Ends before next top-level `### ` section (e.g. `### Entry & Inputs` or `### CLI Invocation`)
-    m = re.search(r"\n### (?:Entry & Inputs|CLI Invocation|Initial World State)\b", rest)
+    # Ends before next top-level `### ` section (e.g. `### Entry & Inputs`, `### CLI Invocation`, or `### Database Inputs`)
+    m = re.search(r"\n### (?:Entry & Inputs|CLI Invocation|Initial World State|Database Inputs)\b", rest)
     return (rest[: m.start()] if m else rest).strip()
 
 
@@ -1620,7 +1824,30 @@ def build_spec_to_exec_user_prompt(spec_body: str, task: Mapping[str, Any]) -> s
     """Build the NL-spec-only student user prompt (ZERO source code!)."""
     sections: list[str] = [f"{SPEC_SECTION_HEADER}\n{spec_body.strip()}"]
 
+    lang = normalize_language(task)
     exec_kind = str(task.get("executionKind") or "call").strip().lower()
+    world_mode = str(task.get("worldMode") or "").strip().lower()
+
+    if lang == "sql":
+        ordered = bool(task.get("ordered", True))
+        if world_mode == "stateful":
+            contract = (
+                'Return `{"kind":"return","value":{"columns":[...],"rows":[...],"mutatedTables":{...}}}` '
+                "(include every modified table's full post-transaction `{columns, rows}` under `mutatedTables`)."
+            )
+        else:
+            contract = 'Return `{"kind":"return","value":{"columns":[...],"rows":[...]}}`.'
+        db_lines: list[str] = [
+            f"- Mode: `{'stateful-dml' if world_mode == 'stateful' else 'readonly-query'}` (row order {'strict' if ordered else 'unordered'})",
+            f"- Completion contract: {contract}",
+        ]
+        init_tables = task.get("initialTables")
+        if isinstance(init_tables, Mapping) and init_tables:
+            db_lines.append("- Initial tables (JSON):")
+            db_lines.append(f"```json\n{_format_json_compact(init_tables)}\n```")
+        sections.append("### Database Inputs\n" + "\n".join(db_lines))
+        return "\n\n".join(sections)
+
     if exec_kind == "cli":
         cli_lines = [
             f"- Command argv: `{_format_json_compact(task.get('argv', []))}`",
@@ -1641,7 +1868,6 @@ def build_spec_to_exec_user_prompt(spec_body: str, task: Mapping[str, Any]) -> s
             f"- Arguments (JSON array): `{args_json}`"
         )
 
-    world_mode = str(task.get("worldMode") or "").strip().lower()
     initial_world = task.get("initialWorld")
     if world_mode == "stateful" or (isinstance(initial_world, Mapping) and any(initial_world.values())):
         world_lines: list[str] = []
@@ -1769,11 +1995,14 @@ def build_spec_to_exec_row(
     spec_source: str = "deterministic",
     max_pseudocode_chars: int = 3500,
     max_trace_per_turn_chars: int = 3500,
+    unwrap_handover: bool = False,
+    prune_unused_scripted_tools: bool = False,
 ) -> dict[str, Any] | None:
     """Transform a real-OSS row into a replay-verifiable `spec_to_exec` SFT/RL row.
 
-    Returns None if the row is unsuitable (e.g. contains `context.handover`, mixed code.load + external
-    calls in the same turn, missing/cyclic completion, or fails the zero-source-leakage audit).
+    Returns None if the row is unsuitable (e.g. contains `context.handover` when `unwrap_handover=False`,
+    mixed code.load + external calls in the same turn, missing/cyclic completion, or fails the
+    zero-source-leakage audit).
     """
     orig_task = row.get("task")
     orig_messages = row.get("messages")
@@ -1786,7 +2015,10 @@ def build_spec_to_exec_row(
         return None
 
     orig_tools = _extract_tool_declarations(orig_messages)
-    filtered_tools = filter_spec_to_exec_tools(orig_tools)
+    if prune_unused_scripted_tools:
+        filtered_tools = prune_scripted_tool_declarations(orig_tools, orig_task, orig_messages)
+    else:
+        filtered_tools = filter_spec_to_exec_tools(orig_tools)
     filtered_tool_names = [
         str((t.get("function") if isinstance(t.get("function"), Mapping) else t).get("name") or "")
         for t in filtered_tools
@@ -1831,13 +2063,17 @@ def build_spec_to_exec_row(
     rebuilt_tail: list[dict[str, Any]] = []
     skipped_tool_call_ids: set[str] = set()
     skip_next_tool_count = 0
+    expect_compacted_user = False
     assistant_turn_idx = 0
     saw_final_completion = False
 
     for msg in orig_messages[start_idx:]:
         role = msg.get("role")
         if role == "user":
-            # Handover compaction inserts mid-episode user messages; skip handover rows.
+            if unwrap_handover and expect_compacted_user:
+                expect_compacted_user = False
+                continue
+            # Handover compaction inserts mid-episode user messages; skip handover rows unless unwrapped.
             return None
         if role == "tool":
             tc_id = msg.get("tool_call_id")
@@ -1854,7 +2090,17 @@ def build_spec_to_exec_row(
         tool_calls = msg.get("tool_calls") or []
         tc_names = _tool_call_names(msg)
         if any(n == "context.handover" for n in tc_names):
-            return None
+            if not unwrap_handover:
+                return None
+            if not all(n in CODE_BROWSE_TOOLS for n in tc_names):
+                return None
+            for tc in tool_calls:
+                if isinstance(tc, Mapping) and tc.get("id"):
+                    skipped_tool_call_ids.add(str(tc["id"]))
+                else:
+                    skip_next_tool_count += 1
+            expect_compacted_user = True
+            continue
 
         if tool_calls:
             # Pure code-browsing turn -> strip cleanly
@@ -1913,8 +2159,13 @@ def build_spec_to_exec_row(
 
     new_messages = prompt_prefix + rebuilt_tail
     new_task = copy.deepcopy(dict(orig_task))
+    if unwrap_handover or new_task.get("enableHandover"):
+        new_task["enableHandover"] = False
     new_task_meta = copy.deepcopy(dict(new_task.get("metadata") or {}))
     orig_row_meta = copy.deepcopy(dict(row.get("metadata") or {}))
+    if unwrap_handover or orig_row_meta.get("enableHandover"):
+        orig_row_meta["enableHandover"] = False
+        orig_row_meta.pop("handoverCount", None)
 
     spec_digest = spec_hash(spec_body)
     docstrings = extract_real_docstrings(source_text, language=lang, entry=orig_task.get("entry"))

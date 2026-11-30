@@ -1,0 +1,73 @@
+{
+  "schema": "wave18b-spec-to-exec-v2-manifest/v1",
+  "name": "Wave 18B Stateful-World 15-Language Real-OSS spec_to_exec v2",
+  "real_oss_only": true,
+  "sources": {
+    "wave17a": "/home/werg/tracing-js-self/runs/wave17a-real-io-polyglot/wave17a-real-io-polyglot-strace.jsonl",
+    "wave17b": "/home/werg/tracing-js-self/runs/wave17b-real-io-remaining8/wave17b-real-io-remaining8.jsonl"
+  },
+  "spec_distiller_model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "spec_cache": "/home/werg/.gemini/antigravity-cli/worktrees/7250c635-77bb-42a3-a808-87185a04059e/subagent-Wave-18B-18-Lang-Stateful-Spec-to-Exec-v2-Builder-self-93c60794/runs/wave18b-spec-to-exec-v2/spec_cache.json",
+  "replay_verification_rate": 1.0,
+  "replay_verified_rows": 328,
+  "replay_attempted_rows": 328,
+  "replay_pass_ratio": 1.0,
+  "preflight_65k": {
+    "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    "max_context_tokens": 65536,
+    "input_rows": 328,
+    "passed_rows": 328,
+    "dropped_rows": 0,
+    "pass_rate": 1.0,
+    "max_total_tokens": 7250,
+    "mean_total_tokens": 3969.4,
+    "max_prompt_tokens": 2668,
+    "mean_prompt_tokens": 1991.2,
+    "dropped_samples": []
+  },
+  "summary": {
+    "total_rows": 328,
+    "num_languages": 15,
+    "by_language": {
+      "awk": 20,
+      "bash": 20,
+      "c": 24,
+      "cpp": 24,
+      "haskell": 24,
+      "java": 24,
+      "jq": 20,
+      "lua": 20,
+      "perl": 20,
+      "racket": 24,
+      "rust": 24,
+      "sql": 20,
+      "tcl": 20,
+      "wasm": 20,
+      "zig": 24
+    },
+    "unique_families": 92,
+    "unique_source_hashes": 96,
+    "unique_oss_repos": 82,
+    "multi_variant_families": 82,
+    "counterfactual_pairs": 236,
+    "by_world_mode": {
+      "none": 20,
+      "readonly": 10,
+      "stateful": 298
+    },
+    "by_execution_kind": {
+      "call": 40,
+      "cli": 288
+    },
+    "by_spec_source": {
+      "deterministic": 16,
+      "inkling-2-mini": 312
+    },
+    "inkling_distilled_rate": 0.9512,
+    "side_effectful_rows": 308,
+    "side_effect_rate": 0.939
+  },
+  "audit_passed": true,
+  "file": "/home/werg/.gemini/antigravity-cli/worktrees/7250c635-77bb-42a3-a808-87185a04059e/subagent-Wave-18B-18-Lang-Stateful-Spec-to-Exec-v2-Builder-self-93c60794/runs/wave18b-spec-to-exec-v2/polyglot15-sft-rl.jsonl",
+  "elapsed_seconds": 434.56
+}
