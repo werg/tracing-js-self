@@ -47,6 +47,8 @@ test('student action parser allows natural prose, code snippets, and trailing pu
   assert.throws(() => parseStudentAction('```json\n' + complete(2) + '\n```\n```json\n' + complete(2) + '\n```'), /exactly one/);
   assert.throws(() => parseStudentAction('{"type":"call","operation":"demo.readNumber","arguments":[],"answer":3}'), /call action/);
   assert.throws(() => parseStudentAction('{"type":"complete","kind":"return","arguments":[],"value":2,"extra":1}'), /completion/);
+  assert.throws(() => parseStudentAction('{malformed json object}'), /Expected one JSON action/);
+  assert.equal(parseStudentAction('Done.\n\n{"kind":"return","value":42}.').value, 42);
 });
 
 test('readable exporter uses Inkling thinking blocks and native tool calls by default', async () => {

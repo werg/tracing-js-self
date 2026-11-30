@@ -1807,7 +1807,9 @@ export function parseStudentAction(input) {
     // Allow concise reasoning prose followed by a single trailing bare JSON completion object.
     const body = trimmed.replace(/[.!?]+$/, '').trimEnd();
     if (body.endsWith('}')) {
-      for (let pos = body.lastIndexOf('{'); pos >= 0; pos = body.lastIndexOf('{', pos - 1)) {
+      let attempts = 0;
+      for (let pos = body.lastIndexOf('{'); pos >= 0 && attempts < 64; pos = pos > 0 ? body.lastIndexOf('{', pos - 1) : -1) {
+        attempts++;
         try {
           const cand = JSON.parse(body.slice(pos));
           if (plain(cand) && (typeof cand.type === 'string' || ['cli', 'return', 'throw'].includes(cand.kind))) {

@@ -1930,8 +1930,10 @@ def parse_student_action(input_val: Any) -> dict[str, Any]:
     except Exception:
         body = re.sub(r"[.!?]+$", "", trimmed).rstrip()
         if body.endswith("}"):
+            attempts = 0
             pos = body.rfind("{")
-            while pos >= 0:
+            while pos >= 0 and attempts < 64:
+                attempts += 1
                 try:
                     cand = json.loads(body[pos:])
                     if isinstance(cand, dict) and (
@@ -1941,7 +1943,7 @@ def parse_student_action(input_val: Any) -> dict[str, Any]:
                         break
                 except Exception:
                     pass
-                pos = body.rfind("{", 0, pos)
+                pos = body.rfind("{", 0, pos) if pos > 0 else -1
         if action is None:
             raise TypeError("Expected one JSON action")
     return _validate_action_object(action)
